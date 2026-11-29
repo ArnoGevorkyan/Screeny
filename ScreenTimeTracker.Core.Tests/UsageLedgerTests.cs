@@ -148,6 +148,30 @@ public sealed class UsageLedgerTests
     }
 
     [TestMethod]
+    public void FriendlyName_InboxTool_UsesFileDescription()
+    {
+        Assert.AreEqual("Notepad", ApplicationProcessingHelper.FriendlyName("Notepad", "Microsoft® Windows® Operating System"));
+        Assert.AreEqual("Spotify", ApplicationProcessingHelper.FriendlyName(" ", "Spotify"));
+        Assert.IsNull(ApplicationProcessingHelper.FriendlyName(null, ""));
+    }
+
+    [TestMethod]
+    public void GetDetailRecordsWithLive_LegacyGenericWindowsName_ShowsProcessName()
+    {
+        using var db = OpenDatabase();
+        Assert.IsTrue(UsageSlice.TryCreate("cmd", "Microsoft® Windows® Operating System", "Fixture shell", Start, Start.AddSeconds(30), out var slice));
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
+
+        var visits = new List<AppUsageRecord>();
+        var apps = db.GetDetailRecordsWithLive(Start.Date, null, visits, requireHistory: true);
+        var range = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+
+        CollectionAssert.AreEqual(new[] { "cmd", "cmd", "cmd" },
+            apps.Concat(visits).Concat(range).Select(record => record.DisplayName).ToArray());
+        Assert.AreEqual("Microsoft® Windows® Operating System", range.Single().ApplicationName);
+    }
+
+    [TestMethod]
     public async Task Enqueue_BusyLedger_CommitsFailedHeadBeforeNextOffer()
     {
         using var db = OpenDatabase();
