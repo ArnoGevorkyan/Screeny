@@ -6,6 +6,14 @@ namespace ScreenTimeTracker.Helpers;
 
 internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Total, TimeSpan DailyAverage)
 {
+    internal static IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> RankApps(IEnumerable<AppUsageRecord> visits) =>
+        visits.GroupBy(r => ApplicationNameNormalizer.NormalizeProcessName(r.ProcessName), StringComparer.OrdinalIgnoreCase)
+            .Select(group => (ProcessName: group.Key,
+                Record: group.FirstOrDefault(r => r.WindowHandle != IntPtr.Zero) ?? group.First(),
+                Duration: group.Aggregate(TimeSpan.Zero, (sum, visit) => sum + visit.Duration)))
+            .OrderByDescending(app => app.Duration)
+            .ThenBy(app => app.ProcessName, StringComparer.OrdinalIgnoreCase);
+
     internal static DashboardUsage Calculate(IEnumerable<AppUsageRecord> records, DateTime start, DateTime end, DateTime now)
     {
         start = start.Date;

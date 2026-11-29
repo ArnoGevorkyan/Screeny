@@ -374,11 +374,6 @@ namespace ScreenTimeTracker
             _viewModel.CurrentTimePeriod = TimePeriod.Daily;
             UpdatePeriodCaptions();
 
-            if (UsageListView != null && UsageListView.ItemsSource == null)
-            {
-                UsageListView.ItemsSource = _usageRecords;
-            }
-
             CleanupSystemProcesses();
 
             RegisterPowerNotifications();
@@ -498,6 +493,9 @@ namespace ScreenTimeTracker
                 _viewModel.SelectedDate = start;
                 _viewModel.SelectedEndDate = end;
                 _viewModel.IsDateRangeSelected = end.HasValue;
+                RangeListMode.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
+                _viewModel.ShowAppTotals = end.HasValue && RangeListMode.SelectedIndex == 0;
+                _viewModel.RankedApps.Clear();
                 _viewModel.CurrentTimePeriod = end.HasValue ? TimePeriod.Weekly : TimePeriod.Daily;
                 _viewModel.CurrentChartViewMode = end.HasValue ? ChartViewMode.Daily : ChartViewMode.Hourly;
                 AveragePanel.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;

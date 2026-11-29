@@ -260,14 +260,13 @@ namespace ScreenTimeTracker
                     }
                 }
 
-                var mostUsed = visits
-                    .GroupBy(r => ApplicationNameNormalizer.NormalizeProcessName(r.ProcessName), StringComparer.OrdinalIgnoreCase)
-                    .Select(group => (ProcessName: group.Key,
-                        Record: group.FirstOrDefault(r => r.WindowHandle != IntPtr.Zero) ?? group.First(),
-                        Duration: TimeUtil.CalculateUniqueTotalTime(group)))
-                    .OrderByDescending(app => app.Duration)
-                    .ThenBy(app => app.ProcessName, StringComparer.OrdinalIgnoreCase)
-                    .FirstOrDefault();
+                var apps = DashboardUsage.RankApps(visits);
+                if (_viewModel.ShowAppTotals)
+                {
+                    apps = apps.ToList();
+                    UpdateRankedApps(apps);
+                }
+                var mostUsed = apps.FirstOrDefault();
 
                 if (mostUsed.Record is { } mostUsedApp)
                 {
@@ -419,6 +418,60 @@ namespace ScreenTimeTracker
                 _chartRefreshPending = false;
         }
 
+        private void RangeListMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (!_viewModel.IsDateRangeSelected || !CanRefreshHistory) return;
+            bool ranked = ((ComboBox)sender).SelectedIndex == 0;
+            if (ranked && _loadedDashboardVisits is { } loaded && GetCurrentViewDateRange() == (loaded.Start, loaded.End))
+            {
+                var usage = DashboardUsage.Calculate(loaded.Records, loaded.Start, loaded.End, DateTime.Now);
+                UpdateRankedApps(DashboardUsage.RankApps(usage.Visits));
+            }
+            _viewModel.ShowAppTotals = ranked;
+        }
+
+        private void UpdateRankedApps(IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps)
+        {
+            var displayed = _viewModel.RankedApps;
+            var existing = displayed.ToDictionary(row => row.ProcessName, StringComparer.OrdinalIgnoreCase);
+            int index = 0;
+            foreach (var app in apps)
+            {
+                if (!existing.TryGetValue(app.ProcessName, out var row))
+                {
+                    row = new AppUsageRecord
+                    {
+                        ProcessName = app.ProcessName,
+                        ProcessId = app.Record.ProcessId,
+                        WindowHandle = app.Record.WindowHandle,
+                        IsAggregate = true,
+                        _accumulatedDuration = app.Duration
+                    };
+                    row.LoadAppIconIfNeeded();
+                    displayed.Insert(index, row);
+                }
+                else
+                {
+                    if (!ReferenceEquals(displayed[index], row))
+                        displayed.Move(displayed.IndexOf(row), index);
+                    if (row.Duration != app.Duration)
+                    {
+                        row._accumulatedDuration = app.Duration;
+                        row.RaiseDurationChanged();
+                    }
+                    if (app.Record.WindowHandle != IntPtr.Zero &&
+                        (row.WindowHandle != app.Record.WindowHandle || row.ProcessId != app.Record.ProcessId))
+                    {
+                        row.WindowHandle = app.Record.WindowHandle;
+                        row.ProcessId = app.Record.ProcessId;
+                        row.LoadAppIconIfNeeded();
+                    }
+                }
+                index++;
+            }
+            while (displayed.Count > index) displayed.RemoveAt(displayed.Count - 1);
+        }
+
         private void DoIconRetry()
         {
             try
@@ -426,7 +479,7 @@ namespace ScreenTimeTracker
                 if (MostUsedAppIcon?.DataContext is AppUsageRecord displayed)
                     displayed.LoadAppIconIfNeeded();
 
-                foreach (var rec in _usageRecords)
+                foreach (var rec in _viewModel.ListedRecords)
                 {
                     rec.LoadAppIconIfNeeded();
                 }
