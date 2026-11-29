@@ -66,9 +66,5 @@ namespace ScreenTimeTracker.Models
         }
     }
 
-    internal readonly record struct StoredUsageSliceKey(string Date, string Process, string Start, string End)
-    {
-        public bool Matches(string date, string process, string start, string? end) =>
-            Process == process && Start == start && End == end && Date == date;
-    }
+    internal readonly record struct StoredUsageSliceKey(string Date, string Process, string Start, string End);
 }

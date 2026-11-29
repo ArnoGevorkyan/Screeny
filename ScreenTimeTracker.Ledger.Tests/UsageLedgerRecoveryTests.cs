@@ -3,31 +3,15 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using SQLitePCL;
+using ScreenTimeTracker.Tests;
 using System.Threading.Channels;
 
 namespace ScreenTimeTracker.Ledger.Tests;
 
 [TestClass]
 [DoNotParallelize]
-public sealed class UsageLedgerRecoveryTests
+public sealed class UsageLedgerRecoveryTests : LedgerFixture
 {
-    private static readonly DateTime Start = new(2026, 5, 20, 9, 0, 0);
-    private DirectoryInfo _directory = null!;
-    private string DatabasePath => Path.Combine(_directory.FullName, "fixture.db");
-
-    [ClassInitialize]
-    public static void Initialize(TestContext _) => Batteries_V2.Init();
-
-    [TestInitialize]
-    public void CreateTempDirectory() => _directory = Directory.CreateTempSubdirectory("screeny-ledger-");
-
-    [TestCleanup]
-    public void DeleteTempDirectory()
-    {
-        SqliteConnection.ClearAllPools();
-        _directory.Delete(recursive: true);
-    }
-
     [TestMethod]
     public async Task Enqueue_ReadOnlyPooledHandle_CommitsHeadOnOriginalLedgerBeforeReplay()
     {
@@ -313,22 +297,4 @@ public sealed class UsageLedgerRecoveryTests
     private sealed record StoredVisit(long Id,
         (string Process, string App, string Day, string Start, string End, long Milliseconds) Visit,
         long IsFocused, string LastUpdated);
-
-    private DatabaseService OpenDatabase()
-    {
-        var database = new DatabaseService(DatabasePath);
-        if (database.IsDatabaseInitialized())
-            return database;
-
-        database.Dispose();
-        throw new InvalidOperationException("Could not open the temporary SQLite ledger.");
-    }
-
-    private static UsageSlice CreateSlice(string processName, DateTime start, int seconds)
-    {
-        Assert.IsTrue(UsageSlice.TryCreate(
-            processName, "Fixture app", "Fixture document", start, start.AddSeconds(seconds), out var slice));
-        Assert.IsNotNull(slice);
-        return slice;
-    }
 }
