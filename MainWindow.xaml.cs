@@ -370,16 +370,9 @@ namespace ScreenTimeTracker
                 System.Diagnostics.Debug.WriteLine($"[LOG] Corrected to: {_viewModel.SelectedDate:yyyy-MM-dd}");
             }
 
-            SetUpUiElements();
-
             _viewModel.SelectedDate = DateTime.Today;
             _viewModel.CurrentTimePeriod = TimePeriod.Daily;
-            UpdateDatePickerButtonText();
-
-            if (DateDisplay != null)
-            {
-                DateDisplay.Text = "Today";
-            }
+            UpdatePeriodCaptions();
 
             if (UsageListView != null && UsageListView.ItemsSource == null)
             {
@@ -478,8 +471,6 @@ namespace ScreenTimeTracker
             }
         }
 
-        // SetUpUiElements implementation moved to MainWindow.UI.cs
-
         // Event handlers for DatePickerPopup events
         private async void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate)
         {
@@ -507,10 +498,11 @@ namespace ScreenTimeTracker
                 _viewModel.SelectedDate = start;
                 _viewModel.SelectedEndDate = end;
                 _viewModel.IsDateRangeSelected = end.HasValue;
-                UpdateDatePickerButtonText();
                 _viewModel.CurrentTimePeriod = end.HasValue ? TimePeriod.Weekly : TimePeriod.Daily;
                 _viewModel.CurrentChartViewMode = end.HasValue ? ChartViewMode.Daily : ChartViewMode.Hourly;
                 AveragePanel.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
+
+                UpdatePeriodCaptions();
 
                 await Task.Delay(50);
                 if (IsCurrentUsageView(revision) && IsDashboardVisible)

@@ -287,16 +287,6 @@ namespace ScreenTimeTracker
         {
             bool hasPreviousView = passive && _loadedDashboardVisits != null;
 
-            // Update header text (Today/Yesterday/etc.)
-            if (DateDisplay != null)
-            {
-                var today = DateTime.Today;
-                var yesterday = today.AddDays(-1);
-                if (date == today)      DateDisplay.Text = "Today";
-                else if (date == yesterday) DateDisplay.Text = "Yesterday";
-                else DateDisplay.Text = date.ToString("MMMM d");
-            }
-
             List<AppUsageRecord> records = new();
             List<AppUsageRecord>? hourlyRecords = null;
             var evidence = new UsageReportEvidence();
@@ -310,8 +300,6 @@ namespace ScreenTimeTracker
                         records = BuildRecords(() => _databaseService!.GetDashboardRecordsWithLive(startOfWeek, endOfWeek,
                             UsageReportSnapshot.Capture(_trackingService, _sliceWriter, startOfWeek, endOfWeek, includeLive: false), includeAllStoredRows: true)
                             ?? throw new InvalidOperationException("History storage is unavailable."));
-                        if (DateDisplay != null) DateDisplay.Text = $"{startOfWeek:MMM d} - {endOfWeek:MMM d}";
-                        SummaryTitle.Text = "Weekly Screen Time Summary";
                         AveragePanel.Visibility = Visibility.Visible;
                         break;
                     case TimePeriod.Daily:
@@ -320,7 +308,6 @@ namespace ScreenTimeTracker
                             ?? throw new InvalidOperationException("History storage is unavailable.");
                         records = report.Rows!;
                         hourlyRecords = report.Visits;
-                        SummaryTitle.Text      = "Daily Screen Time Summary";
                         AveragePanel.Visibility = Visibility.Collapsed;
                         break;
                 }

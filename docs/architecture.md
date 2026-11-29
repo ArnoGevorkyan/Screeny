@@ -18,7 +18,7 @@ The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. W
 
 ## Dashboard
 
-[MainWindow.xaml](../MainWindow.xaml) defines the dashboard. [MainViewModel.cs](../MainViewModel.cs) holds the selected dates, tracking status, and commands. The [date picker](../Helpers/DatePickerPopup.cs) supplies a day or a preset range, and [ChartHelper](../Helpers/ChartHelper.cs) draws the charts.
+[MainWindow.xaml](../MainWindow.xaml) defines the dashboard. [MainViewModel.cs](../MainViewModel.cs) holds the selected dates, tracking status, and commands. The [date picker](../Helpers/DatePickerPopup.cs) supplies a day or a preset range, and [ChartHelper](../Helpers/ChartHelper.cs) draws the charts. The window sets the date button and summary captions from the committed selection, not from a history read.
 
 Reports merge three sources at read time: SQLite rows, finalized slices still in the writer queue, and the open record. A row already in SQLite wins over its queued or open copy. The merge uses the same date, process, start, and end key as the writer. Reports never save usage.
 
