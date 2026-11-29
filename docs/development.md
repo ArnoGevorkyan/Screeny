@@ -41,6 +41,8 @@ Use a disposable Windows profile for checks that can affect saved history. For t
 
 For a selected-history read failure, verify that a UI Automation listener receives `LiveRegionChanged` from `HistoryStatus` with the retry text already set. Reading the text and its polite setting is not an event check. Test Narrator speech separately.
 
+To check older history, seed a disposable database with a finalized six-minute visit yesterday and a separate five-minute row for the same app with no end time. Pause tracking, select **Yesterday**, and check that the app list, headline, summary and Most Used all show six minutes, with one bar for the finalized visit. Read the database separately to confirm that neither stored row changed.
+
 ## Inspect dependencies
 
 Run these commands from the repository root to list direct references, check for updates, or audit direct and transitive dependencies:
