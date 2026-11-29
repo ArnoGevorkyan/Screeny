@@ -110,6 +110,44 @@ public sealed class UsageLedgerTests
     }
 
     [TestMethod]
+    public void GetDetailRecordsWithLive_StoredFriendlyNames_DisplaysThemByProcess()
+    {
+        using var db = OpenDatabase();
+        foreach (var (start, seconds) in new[] { (Start, 60), (Start.AddMinutes(5), 30) })
+        {
+            Assert.IsTrue(UsageSlice.TryCreate("msedge", "Microsoft Edge", "Fixture page", start, start.AddSeconds(seconds), out var slice));
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
+        }
+        using (var connection = new SqliteConnection($"Data Source={DatabasePath}"))
+        {
+            connection.Open();
+            using var legacy = connection.CreateCommand();
+            legacy.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused)
+                VALUES ($date, 'notepad', NULL, $start, $end, 20000, 0)
+                """;
+            legacy.Parameters.AddWithValue("$date", Start.ToString("yyyy-MM-dd"));
+            legacy.Parameters.AddWithValue("$start", Start.AddMinutes(10).ToString("o"));
+            legacy.Parameters.AddWithValue("$end", Start.AddMinutes(10).AddSeconds(20).ToString("o"));
+            legacy.ExecuteNonQuery();
+        }
+
+        var visits = new List<AppUsageRecord>();
+        var apps = db.GetDetailRecordsWithLive(Start.Date, null, visits, requireHistory: true);
+        var range = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+
+        CollectionAssert.AreEqual(
+            new[] { "msedge Microsoft Edge 00:01:30", "notepad notepad 00:00:20" },
+            apps.Select(app => $"{app.ProcessName} {app.DisplayName} {app.Duration}").ToArray());
+        CollectionAssert.AreEqual(
+            new[] { "Microsoft Edge", "Microsoft Edge", "notepad" },
+            visits.Select(visit => visit.DisplayName).ToArray());
+        CollectionAssert.AreEqual(
+            new[] { "Microsoft Edge", "Microsoft Edge", "notepad" },
+            range.Select(visit => visit.DisplayName).ToArray());
+    }
+
+    [TestMethod]
     public async Task Enqueue_BusyLedger_CommitsFailedHeadBeforeNextOffer()
     {
         using var db = OpenDatabase();

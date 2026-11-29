@@ -549,6 +549,7 @@ namespace ScreenTimeTracker.Services
                             try
                             {
                                 string processName = reader.GetString(reader.GetOrdinal("process_name"));
+                                string applicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName;
                                 var dbStartTime = DateTime.Parse(reader.GetString(reader.GetOrdinal("start_time")));
                                 DateTime? dbEndTime = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : DateTime.Parse(reader.GetString(reader.GetOrdinal("end_time")));
                                 var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
@@ -563,6 +564,7 @@ namespace ScreenTimeTracker.Services
                                         Id = reader.GetInt32(reader.GetOrdinal("id")),
                                         Date = date.Date,
                                         ProcessName = processName,
+                                        ApplicationName = applicationName,
                                         StartTime = dbStartTime,
                                         EndTime = dbEndTime,
                                         _accumulatedDuration = duration
@@ -594,7 +596,7 @@ namespace ScreenTimeTracker.Services
                                         Id = reader.GetInt32(reader.GetOrdinal("id")),
                                         IsAggregate = true,
                                         ProcessName = processName,
-                                        ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
+                                        ApplicationName = applicationName,
                                         Date = date, // Use date for the Date field
                                         StartTime = dbStartTime, // Use actual start time from database
                                         EndTime = dbEndTime,
@@ -878,7 +880,6 @@ namespace ScreenTimeTracker.Services
             return deleteCommitted;
         }
 
-#if !UNIT_TEST
         /// <summary>
         /// Gets detailed records for a date, optionally including live data
         /// (Replaces UsageAggregationService.GetDetailRecordsForDate)
@@ -994,7 +995,7 @@ namespace ScreenTimeTracker.Services
                     {
                         ProcessName = processName,
                         IsAggregate = true,
-                        ApplicationName = processName,
+                        ApplicationName = rec.ApplicationName,
                         _accumulatedDuration = rec.Duration,
                         Date = rec.Date != default ? rec.Date : (fallbackDate ?? DateTime.Today),
                         StartTime = rec.StartTime,
@@ -1009,7 +1010,6 @@ namespace ScreenTimeTracker.Services
         }
 
         #endregion
-#endif
 
         private static bool IsHourlyProcess(string processName)
             => !ProcessFilter.ShouldIgnoreProcess(Helpers.ApplicationNameNormalizer.NormalizeProcessName(processName));

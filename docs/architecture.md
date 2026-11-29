@@ -18,7 +18,7 @@ The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. W
 
 [MainWindow.xaml](../MainWindow.xaml) defines the dashboard. [MainViewModel.cs](../MainViewModel.cs) holds the selected dates, tracking status, and commands. The [date picker](../Helpers/DatePickerPopup.cs) supplies a selected day or preset range. The window updates the summaries and charts with [ChartHelper](../Helpers/ChartHelper.cs). When a view includes live usage, Screeny combines it with stored history at read time. For a selected range, the list, chart, and summary use the required visit read without a separate grouped read.
 
-For the app list, the daily query skips unfinished stored rows before grouping by process. The range view skips them when it builds the list from raw visits. Neither path deletes or rewrites these rows, and live records still use the existing overlay.
+For the app list, the daily query skips unfinished stored rows before grouping by process. The range view skips them when it builds the list from raw visits. Neither path deletes or rewrites these rows, and live records still use the existing overlay. The list and Most Used keep the process name as each app's identity and icon key, and show the saved application name. Rows saved without one show the process name.
 
 Hiding or minimizing the window suspends dashboard reads, redraws, and icon retries, not foreground tracking or queued history writes. Showing it again reloads the selected period once, even when tracking is paused, unless a read error is waiting for an explicit retry. A failed refresh keeps the last report for those dates. Short finalized visits count in the headline totals and active-day average even when the daily list filters out an app row.
 
