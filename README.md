@@ -18,6 +18,7 @@ Screeny tracks how much time you spend in the apps you use on Windows 11. Tracki
 - The app list shows each app's saved name, such as Microsoft Edge, rather than its process name.
 - Short visits count toward your screen time even when an app is omitted from the daily list.
 - Unfinished autosaves from older versions don't count as visits in the app list.
+- Finished visits that older versions saved as still focused count their saved length in the lists, chart and headline.
 - An empty selection stays on the chosen dates. If Screeny can’t read that history, choose the same dates again to retry.
 - Select the tracking status button to pause or resume tracking.
 - Keep Screeny open while it says **Saving delayed** so it can retry. **Some usage not saved** means your history is incomplete.

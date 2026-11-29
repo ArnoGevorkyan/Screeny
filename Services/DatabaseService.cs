@@ -537,7 +537,7 @@ namespace ScreenTimeTracker.Services
                 using var command = connection.CreateCommand();
                 {
                     SetReportCommand(command, @"
-                        SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated
+                        SELECT id, process_name, app_name, start_time, end_time, duration, last_updated
                         FROM app_usage
                         WHERE date = $date AND end_time IS NOT NULL
                         ORDER BY process_name, start_time;", snapshot.Pending);
@@ -563,9 +563,8 @@ namespace ScreenTimeTracker.Services
                                 var dbEndTime = DateTime.Parse(endText);
                                 var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
                                     !reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0));
-                                bool isFocused = !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1;
                                 DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
-                                bool addToChart = hourlyRecords != null && !isFocused && dbEndTime > dbStartTime && IsHourlyProcess(processName);
+                                bool addToChart = hourlyRecords != null && dbEndTime > dbStartTime && IsHourlyProcess(processName);
                                 if (addToChart)
                                 {
                                     hourlyRecords!.Add(new AppUsageRecord
@@ -584,12 +583,8 @@ namespace ScreenTimeTracker.Services
                                 {
                                     // Add the duration to the existing record
                                     existingRecord._accumulatedDuration += duration;
-                                    // How to handle IsFocused and LastUpdated for merged records? Take the latest?
                                     if (lastUpdated.HasValue && (!existingRecord.LastUpdated.HasValue || lastUpdated.Value > existingRecord.LastUpdated.Value))
-                                    {
                                         existingRecord.LastUpdated = lastUpdated;
-                                        existingRecord.IsFocused = isFocused; // Assume focus state from the latest update within the group
-                                    }
                                     if (dbStartTime < existingRecord.StartTime) existingRecord.StartTime = dbStartTime;
                                     if (dbEndTime > existingRecord.EndTime) existingRecord.EndTime = dbEndTime;
 
@@ -608,7 +603,6 @@ namespace ScreenTimeTracker.Services
                                         Date = date, // Use date for the Date field
                                         StartTime = dbStartTime, // Use actual start time from database
                                         EndTime = dbEndTime,
-                                        IsFocused = isFocused,
                                         LastUpdated = lastUpdated
                                     };
                                     
@@ -835,7 +829,7 @@ namespace ScreenTimeTracker.Services
                                         StartTime = DateTime.Parse(startText),
                                         EndTime = endText == null ? null : DateTime.Parse(endText),
                                         _accumulatedDuration = TimeSpan.FromMilliseconds(!reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0),
-                                        IsFocused = !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
+                                        IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
                                         LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
                                         Date = DateTime.Parse(dateText)
                                     };
