@@ -5,6 +5,7 @@ namespace ScreenTimeTracker.Services
         Saved,
         DuplicateIgnored,
         RetryableFailure,
-        FatalFailure
+        FatalFailure,
+        AccessFailure
     }
 }

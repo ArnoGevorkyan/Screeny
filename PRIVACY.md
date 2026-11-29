@@ -12,6 +12,8 @@ Screeny reads window titles to distinguish sessions. It looks up executable path
 
 Screeny saves history in an ordinary SQLite database, `screentime.db`, without app-level encryption. SQLite can create companion journal files. Screeny can also keep a renamed copy of a database it finds to be corrupt. For an unpackaged copy, these files are under `%LOCALAPPDATA%\ScreenTimeTracker`. Windows can redirect files for a packaged copy.
 
+When Windows provides a file identifier, Screeny uses it in memory to check that it reopens the original database. It does not save or upload that identifier.
+
 ## Diagnostic logs
 
 Screeny tries to append to `app_log.txt` in its app data folder. New startup entries can include timestamps, launch mode, and Windows and .NET version details. New startup and fatal error entries include the event, exception type, and error code. Screeny skips an entry if it cannot write the log or if the entry would take it over 1 MiB. It does not remove or sanitize existing logs. Older logs can still contain unredacted launch arguments, computer and folder names, exception messages, stack traces, and other exception details. Older versions could also write `Screeny_ErrorLog.txt` next to the executable; that file may still be present.

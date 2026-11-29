@@ -52,7 +52,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Remove="ScreenTimeTracker.Tests\**\*.cs" />
+    <Compile Remove="ScreenTimeTracker.Tests\**\*.cs;ScreenTimeTracker.Ledger.Tests\**\*.cs" />
     <None Remove="ScreenTimeTracker.Tests\**\*" />
     <Content Remove="ScreenTimeTracker.Tests\**\*" />
   </ItemGroup>

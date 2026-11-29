@@ -15,7 +15,15 @@ Use Windows 11 x64 for local development. Screeny is a WinUI 3 desktop app, so a
 
 ## Run the local tests
 
-A clean checkout has no test project. The `ScreenTimeTracker.Tests/` directory is [ignored](../.gitignore) and isn't part of the solution or CI. If your checkout has the local MSTest project, run:
+Run the focused ledger regression separately from the app build:
+
+```powershell
+dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
+```
+
+The test uses a temporary SQLite database and real Windows file sharing. It checks that the first finalized visit reaches disk before replay, and skips on non-Windows hosts. It doesn't launch WinUI or open the user's ledger.
+
+The optional `ScreenTimeTracker.Tests/` directory is [ignored](../.gitignore) and isn't part of the solution or CI. If your checkout has that local MSTest project, run:
 
 ```powershell
 dotnet test ScreenTimeTracker.Tests/ScreenTimeTracker.Tests.csproj
