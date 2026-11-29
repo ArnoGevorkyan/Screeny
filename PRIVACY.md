@@ -6,7 +6,7 @@ Screeny keeps usage history and diagnostic logs on your device. It does not uplo
 
 ## Usage history
 
-While tracking is on, Screeny checks which app is in the foreground and records periods of use or inactivity. A saved session includes a record ID, process name, display name, date, start and end times, duration, focus status, and the time Screeny saved the record. The display name comes from the executable's file description, or its product name when the description is empty.
+While tracking is on, Screeny checks which app is in the foreground and records periods of use or inactivity. A saved session includes a record ID, process name, display name, date, start and end times, duration, focus status, and the time Screeny saved the record. The display name comes from the executable's product name, or its file description when the product name is empty or the generic Windows name.
 
 Screeny reads window titles to distinguish sessions. It looks up executable paths to get app names and icons. Window titles, executable paths, process IDs, and window handles are used while Screeny runs and are not saved as usage fields. A title change can still start a new session, so its timing can show up in your history.
 

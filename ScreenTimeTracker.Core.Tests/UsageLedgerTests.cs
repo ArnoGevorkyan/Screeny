@@ -110,11 +110,21 @@ public sealed class UsageLedgerTests
     }
 
     [TestMethod]
-    public void FriendlyName_InboxTool_UsesFileDescription()
+    public void FriendlyName_ProductName_DescribesOnlyGenericWindowsTools()
     {
-        Assert.AreEqual("Notepad", ApplicationProcessingHelper.FriendlyName("Notepad", "Microsoft® Windows® Operating System"));
-        Assert.AreEqual("Spotify", ApplicationProcessingHelper.FriendlyName(" ", "Spotify"));
-        Assert.IsNull(ApplicationProcessingHelper.FriendlyName(null, ""));
+        const string generic = "Microsoft® Windows® Operating System";
+        CollectionAssert.AreEqual(
+            new[] { "Notepad", "Windows Command Processor", "Windows Terminal", "Microsoft Edge", "Google Chrome", "Spotify", null },
+            new[]
+            {
+                ApplicationProcessingHelper.FriendlyName(generic, "Notepad"),
+                ApplicationProcessingHelper.FriendlyName(generic, "Windows Command Processor"),
+                ApplicationProcessingHelper.FriendlyName("Windows Terminal", "Windows Terminal Host"),
+                ApplicationProcessingHelper.FriendlyName("Microsoft Edge", "Microsoft Edge"),
+                ApplicationProcessingHelper.FriendlyName("Google Chrome", "Google Chrome"),
+                ApplicationProcessingHelper.FriendlyName(" ", "Spotify"),
+                ApplicationProcessingHelper.FriendlyName(null, "")
+            });
     }
 
     [TestMethod]
