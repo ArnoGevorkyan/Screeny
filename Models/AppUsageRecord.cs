@@ -26,6 +26,8 @@ namespace ScreenTimeTracker.Models
         public IntPtr WindowHandle { get; set; }
         public bool IsFocused { get; set; }
         public string ApplicationName { get; set; } = string.Empty;
+        public string DisplayName =>
+            string.IsNullOrWhiteSpace(ApplicationName) || ApplicationName == ApplicationProcessingHelper.GenericWindowsProductName ? ProcessName : ApplicationName;
         public DateTime Date { get; set; }
         public DateTime? LastUpdated { get; set; }
         internal UsageSlice? FinalizedForReport { get; set; }

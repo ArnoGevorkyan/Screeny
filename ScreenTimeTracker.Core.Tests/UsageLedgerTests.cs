@@ -110,6 +110,24 @@ public sealed class UsageLedgerTests
     }
 
     [TestMethod]
+    public void FriendlyName_ProductName_DescribesOnlyGenericWindowsTools()
+    {
+        const string generic = "Microsoft® Windows® Operating System";
+        CollectionAssert.AreEqual(
+            new[] { "Notepad", "Windows Command Processor", "Windows Terminal", "Microsoft Edge", "Google Chrome", "Spotify", null },
+            new[]
+            {
+                ApplicationProcessingHelper.FriendlyName(generic, "Notepad"),
+                ApplicationProcessingHelper.FriendlyName(generic, "Windows Command Processor"),
+                ApplicationProcessingHelper.FriendlyName("Windows Terminal", "Windows Terminal Host"),
+                ApplicationProcessingHelper.FriendlyName("Microsoft Edge", "Microsoft Edge"),
+                ApplicationProcessingHelper.FriendlyName("Google Chrome", "Google Chrome"),
+                ApplicationProcessingHelper.FriendlyName(" ", "Spotify"),
+                ApplicationProcessingHelper.FriendlyName(null, "")
+            });
+    }
+
+    [TestMethod]
     public async Task Enqueue_BusyLedger_CommitsFailedHeadBeforeNextOffer()
     {
         using var db = OpenDatabase();

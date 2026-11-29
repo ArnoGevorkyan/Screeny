@@ -310,7 +310,7 @@ namespace ScreenTimeTracker
 
                 if (mostUsed.Record is { } mostUsedApp)
                 {
-                    if (MostUsedApp != null)       MostUsedApp.Text  = mostUsed.ProcessName;
+                    if (MostUsedApp != null)       MostUsedApp.Text  = mostUsedApp.DisplayName;
                     if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeUtil.FormatTimeSpan(mostUsed.Duration);
 
                     if (MostUsedAppIcon != null)
