@@ -13,23 +13,20 @@ Use Windows 11 x64 for local development. Screeny is a WinUI 3 desktop app, so a
 
    Pull requests to `master` run this command on a Windows runner. It restores packages and builds the [solution](../ScreenTimeTracker.sln) without generating or signing an MSIX. It doesn't install or launch the app.
 
-## Run the local tests
+## Run the tests
 
-Run the focused ledger regression separately from the app build:
+Run these commands from the repository root with the .NET 10 SDK. CI runs both in the same Windows job after the x64 build.
 
 ```powershell
+dotnet test ScreenTimeTracker.Core.Tests/ScreenTimeTracker.Core.Tests.csproj
 dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
 ```
 
-The test uses a temporary SQLite database and real Windows file sharing. It checks that the first finalized visit reaches disk before replay, and skips on non-Windows hosts. It doesn't launch WinUI or open the user's ledger.
+The portable core suite checks finalized-only writes, duplicate offers after reopening the ledger, selected-day totals, and retry order after a SQLite write lock. The ledger regression uses Windows file sharing to check that the first finalized visit reaches disk before replay. The ledger test skips on non-Windows hosts.
 
-The optional `ScreenTimeTracker.Tests/` directory is [ignored](../.gitignore) and isn't part of the solution or CI. If your checkout has that local MSTest project, run:
+Both projects use synthetic records and temporary SQLite databases, not the user's ledger. They don't launch WinUI or check native foreground hooks, idle or power messages, UI or tray behavior, packaged startup, or sustained SQLite contention.
 
-```powershell
-dotnet test ScreenTimeTracker.Tests/ScreenTimeTracker.Tests.csproj
-```
-
-These tests cover helper and model behavior without launching WinUI. They can't verify window bindings, tray interaction, power events, or packaged startup.
+If you have the optional local project in the [ignored](../.gitignore) `ScreenTimeTracker.Tests/` directory, also run `dotnet test ScreenTimeTracker.Tests/ScreenTimeTracker.Tests.csproj`. CI does not run it.
 
 ## Check packaged behavior
 
