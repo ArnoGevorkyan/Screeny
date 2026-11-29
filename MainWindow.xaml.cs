@@ -650,7 +650,6 @@ namespace ScreenTimeTracker
                         {
                             InvalidateUsageView();
                             _usageRecords.Clear();
-                            _viewModel.AggregatedRecords.Clear();
                             UpdateChartViewMode(new List<AppUsageRecord>());
                             ShowHistory(HistoryState.Ready);
                         }
