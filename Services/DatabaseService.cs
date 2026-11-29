@@ -585,58 +585,6 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-
-        /// <summary>
-        /// Gets usage data for a date range, for generating reports
-        /// </summary>
-        public List<(string ProcessName, TimeSpan TotalDuration)> GetUsageReportForDateRange(DateTime startDate, DateTime endDate)
-        {
-            if (!_initializedSuccessfully)
-            {
-                Debug.WriteLine("Database not initialized, skipping get usage report operation");
-                return new List<(string, TimeSpan)>();
-            }
-
-            var results = new List<(string, TimeSpan)>();
-            string startDateString = startDate.ToString("yyyy-MM-dd");
-            string endDateString   = endDate.ToString("yyyy-MM-dd");
-
-            try
-            {
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                const string sql = @"
-                    SELECT
-                        process_name,
-                        SUM(MIN(duration, @MaxVisitDurationMs)) AS total_ms
-                    FROM app_usage
-                    WHERE date >= @StartDate AND date <= @EndDate
-                    GROUP BY process_name;";
-
-                using (var cmd = new SqliteCommand(sql, connection))
-                {
-                    cmd.Parameters.AddWithValue("@MaxVisitDurationMs", (long)AppUsageRecord.MaxVisitDuration.TotalMilliseconds);
-                    cmd.Parameters.AddWithValue("@StartDate", startDateString);
-                    cmd.Parameters.AddWithValue("@EndDate",   endDateString);
-
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        var processName = reader.GetString(0);
-                        long totalMs    = reader.GetInt64(1);
-                        results.Add((processName, TimeSpan.FromMilliseconds(totalMs)));
-                    }
-                }
-
-                return results.OrderByDescending(r => r.Item2).ToList();
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"Error retrieving usage report: {ex.Message}");
-                throw;
-            }
-        }
-
         /// <summary>
         /// Cleans up expired records (optional feature for data retention policy)
         /// </summary>
@@ -890,47 +838,6 @@ namespace ScreenTimeTracker.Services
 
 #if !UNIT_TEST
         /// <summary>
-        /// Gets aggregated records for date range, optionally including live tracking data
-        /// (Replaces UsageAggregationService.GetAggregatedRecordsForDateRange)
-        /// </summary>
-        public List<AppUsageRecord> GetAggregatedRecordsWithLive(DateTime startDate, DateTime endDate, WindowTrackingService? trackingService, bool includeLiveRecords = true)
-        {
-            if (startDate > endDate) (startDate, endDate) = (endDate, startDate);
-
-            var aggregated = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
-
-            // Get database records and convert to AppUsageRecord format
-            var dbReport = GetUsageReportForDateRange(startDate, endDate);
-            var dbRecords = dbReport.Select(pair => new AppUsageRecord
-            {
-                ProcessName = pair.ProcessName,
-                IsAggregate = true,
-                _accumulatedDuration = pair.TotalDuration,
-                Date = startDate,
-                StartTime = startDate
-            });
-
-            // Aggregate database records
-            var dbAggregated = AggregateRecords(dbRecords, startDate);
-            foreach (var (processName, record) in dbAggregated)
-            {
-                aggregated[processName] = record;
-            }
-
-            // Merge live records if requested
-            if (includeLiveRecords && trackingService != null)
-            {
-                MergeLiveRecords(aggregated, trackingService, startDate, endDate);
-            }
-
-            return aggregated.Values
-                .Where(r => !Models.ProcessFilter.ShouldIgnoreProcess(r.ProcessName) && 
-                       !r.ProcessName.Equals(System.Diagnostics.Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase))
-                .OrderByDescending(r => r.Duration.TotalSeconds)
-                .ToList();
-        }
-
-        /// <summary>
         /// Gets detailed records for a date, optionally including live data
         /// (Replaces UsageAggregationService.GetDetailRecordsForDate)
         /// </summary>
@@ -1010,49 +917,6 @@ namespace ScreenTimeTracker.Services
         }
 
         #region Helper Methods
-
-        /// <summary>
-        /// Merges live tracking records into existing aggregated records dictionary
-        /// </summary>
-        private static void MergeLiveRecords(Dictionary<string, AppUsageRecord> aggregated, WindowTrackingService trackingService, DateTime startDate, DateTime endDate)
-        {
-            if (trackingService == null || endDate.Date < DateTime.Today) return;
-
-            var liveRecords = trackingService.GetRecords()
-                .Where(r => r.Date >= startDate && r.Date <= endDate && r.Duration.TotalSeconds > 0)
-                .ToList();
-
-            foreach (var liveRec in liveRecords)
-            {
-                var temp = new AppUsageRecord { ProcessName = liveRec.ProcessName, WindowTitle = liveRec.WindowTitle };
-                Helpers.ApplicationProcessingHelper.ProcessApplicationRecord(temp);
-                var processName = temp.ProcessName;
-
-                if (aggregated.TryGetValue(processName, out var existing))
-                {
-                    existing._accumulatedDuration += liveRec.Duration;
-                    existing.WindowHandle = liveRec.WindowHandle;
-                    if (!string.IsNullOrEmpty(liveRec.WindowTitle)) existing.WindowTitle = liveRec.WindowTitle;
-                    if (liveRec.StartTime < existing.StartTime) existing.StartTime = liveRec.StartTime;
-                }
-                else
-                {
-                    var newRecord = new AppUsageRecord
-                    {
-                        ProcessName = processName,
-                        IsAggregate = true,
-                        ApplicationName = processName,
-                        _accumulatedDuration = liveRec.Duration,
-                        Date = liveRec.Date,
-                        StartTime = liveRec.StartTime,
-                        EndTime = liveRec.EndTime,
-                        WindowHandle = liveRec.WindowHandle,
-                        WindowTitle = liveRec.WindowTitle
-                    };
-                    aggregated[processName] = newRecord;
-                }
-            }
-        }
 
         /// <summary>
         /// Aggregates records by process name, merging durations and handling duplicates
