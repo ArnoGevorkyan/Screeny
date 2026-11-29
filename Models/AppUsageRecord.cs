@@ -28,6 +28,7 @@ namespace ScreenTimeTracker.Models
         public string ApplicationName { get; set; } = string.Empty;
         public DateTime Date { get; set; }
         public DateTime? LastUpdated { get; set; }
+        internal UsageSlice? FinalizedForReport { get; set; }
         
 #if !UNIT_TEST
         private BitmapImage? _appIcon;
@@ -81,6 +82,7 @@ namespace ScreenTimeTracker.Models
         private DateTime _lastFocusTime;
         private bool _durationIsSnapshot;
         internal bool IsAggregate { get; init; }
+        internal List<StoredUsageSliceKey>? PendingReportKeys { get; set; }
         internal static readonly TimeSpan MaxVisitDuration = TimeSpan.FromHours(16);
 
         internal static TimeSpan BoundVisitDuration(TimeSpan duration) =>
