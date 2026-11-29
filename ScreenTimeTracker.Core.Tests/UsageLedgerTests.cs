@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using SQLitePCL;
@@ -89,16 +90,23 @@ public sealed class UsageLedgerTests
     }
 
     [TestMethod]
-    public void GetUsageReportForDateRange_ShortVisits_CountsOnlySelectedDay()
+    public void DashboardUsage_ShortVisits_CountsOnlySelectedDay()
     {
         using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-editor", Start.AddDays(-1), 9)));
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-editor", Start, 4)));
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-editor", Start.AddMinutes(1), 7)));
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-editor", Start.AddDays(1), 12)));
 
-        var report = db.GetUsageReportForDateRange(Start, Start);
-        Assert.HasCount(1, report);
-        Assert.AreEqual(("fixture-editor", TimeSpan.FromSeconds(11)), report[0]);
+        var visits = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+        Assert.HasCount(2, visits);
+        Assert.IsTrue(visits.All(visit => visit.Date == Start.Date));
+
+        var report = DashboardUsage.Calculate(visits, Start.Date, Start.Date, Start.AddDays(2));
+        Assert.AreEqual(TimeSpan.FromSeconds(11), report.Total);
+        CollectionAssert.AreEqual(
+            new[] { TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(7) },
+            report.Visits.Select(visit => visit.Duration).ToArray());
     }
 
     [TestMethod]
