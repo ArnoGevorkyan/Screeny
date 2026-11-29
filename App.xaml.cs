@@ -1,6 +1,5 @@
 using Microsoft.UI.Xaml;
 using System;
-using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using System.IO;
 using SQLitePCL;
@@ -86,10 +85,6 @@ public partial class App : Application
 
             InitializeComponent();
             WriteToLog("Application components initialized");
-
-            // Store the UI thread's dispatcher for use throughout the app
-            DispatcherHelper.Initialize(DispatcherQueue.GetForCurrentThread());
-            WriteToLog("Dispatcher initialized");
         }
         catch (Exception ex)
         {

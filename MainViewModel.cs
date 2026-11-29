@@ -109,7 +109,6 @@ namespace ScreenTimeTracker
         public ICommand StopTrackingCommand { get; }
         public ICommand ToggleTrackingCommand { get; }
         public ICommand PickDateCommand { get; }
-        public ICommand ToggleViewModeCommand { get; }
 
         public MainViewModel()
         {
@@ -118,7 +117,6 @@ namespace ScreenTimeTracker
 
             ToggleTrackingCommand = new RelayCommand(_ => OnToggleTrackingRequested?.Invoke(this, EventArgs.Empty));
             PickDateCommand      = new RelayCommand(_ => OnPickDateRequested?.Invoke(this, EventArgs.Empty));
-            ToggleViewModeCommand = new RelayCommand(_ => OnToggleViewModeRequested?.Invoke(this, EventArgs.Empty));
         }
 
         // Events raised when commands fire – MainWindow will subscribe for now
@@ -126,7 +124,6 @@ namespace ScreenTimeTracker
         public event EventHandler? OnStopTrackingRequested;
         public event EventHandler? OnToggleTrackingRequested;
         public event EventHandler? OnPickDateRequested;
-        public event EventHandler? OnToggleViewModeRequested;
 
         #region INotifyPropertyChanged
         public event PropertyChangedEventHandler? PropertyChanged;
