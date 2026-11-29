@@ -3,6 +3,7 @@ using ScreenTimeTracker.Models;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using SQLitePCL;
 using System.Diagnostics;
@@ -38,7 +39,8 @@ namespace ScreenTimeTracker.Services
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ScreenTimeTracker", "screentime.db");
         private readonly SqliteConnection _connection;
-        private bool _initializedSuccessfully = false;
+        private LedgerFileId? _ledgerFileId;
+        private volatile bool _initializedSuccessfully = false;
         private bool _disposed = false;
 
         /// <summary>
@@ -81,11 +83,13 @@ namespace ScreenTimeTracker.Services
                 }
 
                 var mode = createDatabase ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite;
-                var connectionString = CreateConnectionString(_dbPath, mode);
+                var connectionString = CreateConnectionString(_dbPath, mode, pooling: !createDatabase);
                 Debug.WriteLine($"Using connection string: {connectionString}");
 
                 _connection = new SqliteConnection(connectionString);
                 InitializeDatabase();
+                if (createDatabase)
+                    _connection.ConnectionString = CreateConnectionString(_dbPath, SqliteOpenMode.ReadWrite);
                 
                 Debug.WriteLine($"Database file exists after initialization: {File.Exists(_dbPath)}");
                 _initializedSuccessfully = true;
@@ -114,9 +118,34 @@ namespace ScreenTimeTracker.Services
             return new SqliteConnection(_connection.ConnectionString);
         }
 
-        private static void OpenConnection(SqliteConnection connection, int busyTimeoutMilliseconds = BusyTimeoutMilliseconds)
+        [StructLayout(LayoutKind.Sequential)]
+        private readonly record struct LedgerFileId(ulong Volume, Guid FileId);
+
+        [DllImport("e_sqlite3", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_file_control(SafeHandle db, string name, int operation, out IntPtr file);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool GetFileInformationByHandleEx(IntPtr file, int informationClass, out LedgerFileId id, uint size);
+
+        private static LedgerFileId? ReadFileId(SqliteConnection connection)
+        {
+            const int SqliteFcntlWin32GetHandle = 29;
+            const int FileIdInfo = 18;
+            return OperatingSystem.IsWindows()
+                && sqlite3_file_control(connection.Handle!, "main", SqliteFcntlWin32GetHandle, out var file) == raw.SQLITE_OK
+                && GetFileInformationByHandleEx(file, FileIdInfo, out var id, (uint)Marshal.SizeOf<LedgerFileId>())
+                ? id : null;
+        }
+
+        private void OpenConnection(SqliteConnection connection, int busyTimeoutMilliseconds = BusyTimeoutMilliseconds)
         {
             connection.Open();
+            if (_ledgerFileId.HasValue && ReadFileId(connection) != _ledgerFileId)
+            {
+                SqliteConnection.ClearPool(connection);
+                throw new IOException("The opened database is not the initialized ledger.");
+            }
+
             using var command = connection.CreateCommand();
             command.CommandText = $"PRAGMA busy_timeout = {busyTimeoutMilliseconds};";
             command.ExecuteNonQuery();
@@ -243,6 +272,7 @@ namespace ScreenTimeTracker.Services
             try
             {
                 OpenConnection(_connection);
+                _ledgerFileId = ReadFileId(_connection);
                 InitializeLedger();
                 ConfigureDatabasePragmas();
                 Debug.WriteLine("Database initialized successfully");
@@ -429,9 +459,9 @@ namespace ScreenTimeTracker.Services
                 return PersistenceResult.FatalFailure;
             }
 
+            using var connection = CreateConnection();
             try
             {
-                using var connection = CreateConnection();
                 connection.DefaultTimeout = 1;
                 OpenConnection(connection, busyTimeoutMilliseconds: 0);
 
@@ -450,6 +480,18 @@ namespace ScreenTimeTracker.Services
                 command.Parameters.AddWithValue("@LastUpdated", DateTime.UtcNow.ToString("o"));
 
                 return command.ExecuteNonQuery() == 0 ? PersistenceResult.DuplicateIgnored : PersistenceResult.Saved;
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is raw.SQLITE_READONLY or raw.SQLITE_CANTOPEN)
+            {
+                if (!_ledgerFileId.HasValue)
+                {
+                    _initializedSuccessfully = false;
+                    return PersistenceResult.FatalFailure;
+                }
+
+                if (ex.SqliteErrorCode == raw.SQLITE_READONLY)
+                    SqliteConnection.ClearPool(connection);
+                return PersistenceResult.AccessFailure;
             }
             catch (SqliteException ex) when (IsRetryableSqliteException(ex))
             {
