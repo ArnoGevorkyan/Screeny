@@ -3,6 +3,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using SQLitePCL;
+using System.Threading.Channels;
 
 namespace ScreenTimeTracker.Ledger.Tests;
 
@@ -62,7 +63,7 @@ public sealed class UsageLedgerRecoveryTests
 
         var firstHealth = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
         var drainedHealth = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var writer = new UsageSliceWriter(db, (health, drained) =>
+        var writer = new UsageSliceWriter(db, (health, drained, _) =>
         {
             firstHealth.TrySetResult(health);
             if (drained)
@@ -97,6 +98,129 @@ public sealed class UsageLedgerRecoveryTests
             stopped = writer.Stop();
         }
         Assert.AreEqual((0, false), stopped);
+    }
+
+    [TestMethod]
+    public async Task Reports_BusyVisitCommits_CountItOnceBeforeAndAfterDrain()
+    {
+        using var database = OpenDatabase();
+        var prior = CreateSlice("fixture-prior", Start.AddDays(-1), 9);
+        var seed = CreateSlice("fixture-seed", Start, 6);
+        var pending = CreateSlice("fixture-pending", Start.AddMinutes(1), 12);
+        Assert.AreEqual(PersistenceResult.Saved, database.SaveSliceWithResult(prior));
+        Assert.AreEqual(PersistenceResult.Saved, database.SaveSliceWithResult(seed));
+        var original = ReadRows();
+
+        using var locker = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false
+        }.ToString());
+        locker.Open();
+        using var transaction = locker.BeginTransaction(deferred: false);
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writer = new UsageSliceWriter(database, (health, complete, _) =>
+        {
+            if (health == PersistenceHealthStatus.RetryableIssue)
+                busy.TrySetResult();
+            if (complete)
+                drained.TrySetResult(health);
+        });
+        try
+        {
+            writer.Enqueue(pending);
+            await busy.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            var captured = new UsageReportSnapshot(writer.SnapshotPending(prior.Date, seed.Date), null, null);
+            Assert.HasCount(1, captured.Pending);
+            CollectionAssert.AreEqual(original, ReadRows());
+            CheckReports(captured);
+
+            transaction.Rollback();
+            Assert.AreEqual(PersistenceHealthStatus.Healthy, await drained.Task.WaitAsync(TimeSpan.FromSeconds(8)));
+            CheckReports(captured);
+            CheckReports(new(writer.SnapshotPending(prior.Date, seed.Date), null, null));
+
+            var committed = ReadRows();
+            Assert.HasCount(3, committed);
+            CollectionAssert.AreEqual(original, committed[..2]);
+            Assert.AreEqual(VisitFields(pending), committed[2].Visit);
+        }
+        finally
+        {
+            writer.Stop();
+        }
+
+        void CheckReports(UsageReportSnapshot snapshot)
+        {
+            var chart = new List<AppUsageRecord>();
+            var today = database.GetDetailRecordsWithLive(seed.Date, snapshot, chart, requireHistory: true);
+            var range = database.GetDashboardRecordsWithLive(prior.Date, seed.Date, snapshot, includeAllStoredRows: true);
+            Assert.IsNotNull(today);
+            Assert.IsNotNull(range);
+            var todayExpected = new[] { ("fixture-pending", 12d), ("fixture-seed", 6d) };
+            var rangeExpected = new[] { ("fixture-pending", 12d), ("fixture-prior", 9d), ("fixture-seed", 6d) };
+            CollectionAssert.AreEqual(todayExpected, Durations(today));
+            CollectionAssert.AreEqual(todayExpected, Durations(chart));
+            CollectionAssert.AreEqual(rangeExpected, Durations(range));
+        }
+
+        static (string, double)[] Durations(IEnumerable<AppUsageRecord> visits) =>
+            visits.OrderBy(visit => visit.ProcessName, StringComparer.Ordinal)
+                .Select(visit => (visit.ProcessName, visit.Duration.TotalSeconds)).ToArray();
+    }
+
+    [TestMethod]
+    public async Task Enqueue_SuccessUnderStickyHistoryIncomplete_ReportsNoRefusal()
+    {
+        using var database = OpenDatabase();
+        using var control = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        control.Open();
+        using var trigger = control.CreateCommand();
+        trigger.CommandText = """
+            CREATE TRIGGER refuse_fixture BEFORE INSERT ON app_usage
+            WHEN new.process_name = 'fixture-refused'
+            BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END;
+            """;
+        trigger.ExecuteNonQuery();
+
+        var completions = Channel.CreateUnbounded<(PersistenceHealthStatus Health, UsageSlice? Refused)>();
+        var writer = new UsageSliceWriter(database, (health, drained, refused) =>
+        {
+            if (drained)
+                completions.Writer.TryWrite((health, refused));
+        });
+        var rejected = CreateSlice("fixture-refused", Start, 12);
+        var accepted = CreateSlice("fixture-accepted", Start.AddMinutes(1), 8);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            writer.Enqueue(rejected);
+            var first = await completions.Reader.ReadAsync(timeout.Token);
+            Assert.AreEqual(PersistenceHealthStatus.HistoryIncomplete, first.Health);
+            Assert.AreSame(rejected, first.Refused);
+            Assert.IsTrue(writer.WasTerminallyRefused(rejected));
+
+            writer.Enqueue(accepted);
+            var second = await completions.Reader.ReadAsync(timeout.Token);
+            Assert.AreEqual(first.Health, second.Health);
+            Assert.IsNull(second.Refused);
+            Assert.IsFalse(writer.WasTerminallyRefused(accepted));
+            var rows = ReadRows();
+            Assert.HasCount(1, rows);
+            Assert.AreEqual(VisitFields(accepted), rows[0].Visit);
+        }
+        finally
+        {
+            writer.Stop();
+        }
     }
 
     private static int ReadOnly(string connectionString)

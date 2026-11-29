@@ -34,7 +34,7 @@ public sealed class UsageLedgerTests
     {
         using var db = OpenDatabase();
         using var tracker = new WindowTrackingService();
-        var writer = new UsageSliceWriter(db, (_, _) => { });
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
         tracker.UsageSliceFinalized += (_, slice) => writer.Enqueue(slice);
 
         try
@@ -114,7 +114,7 @@ public sealed class UsageLedgerTests
     {
         using var db = OpenDatabase();
         var retry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var writer = new UsageSliceWriter(db, (health, _) =>
+        var writer = new UsageSliceWriter(db, (health, _, _) =>
         {
             if (health == PersistenceHealthStatus.RetryableIssue)
                 retry.TrySetResult();

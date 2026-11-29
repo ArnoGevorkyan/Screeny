@@ -9,6 +9,7 @@ using SQLitePCL;
 using System.Diagnostics;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 
 namespace ScreenTimeTracker.Services
 {
@@ -470,11 +471,12 @@ namespace ScreenTimeTracker.Services
                                    ON CONFLICT(date, process_name, start_time, end_time) WHERE end_time IS NOT NULL DO NOTHING;";
 
                 using var command = new SqliteCommand(insertSql, connection);
-                command.Parameters.AddWithValue("@Date", slice.Date.ToString("yyyy-MM-dd"));
-                command.Parameters.AddWithValue("@ProcessName", slice.ProcessName);
+                var key = slice.StorageKey;
+                command.Parameters.AddWithValue("@Date", key.Date);
+                command.Parameters.AddWithValue("@ProcessName", key.Process);
                 command.Parameters.AddWithValue("@ApplicationName", slice.ApplicationName);
-                command.Parameters.AddWithValue("@StartTime", slice.StartTime.ToString("o"));
-                command.Parameters.AddWithValue("@EndTime", slice.EndTime.ToString("o"));
+                command.Parameters.AddWithValue("@StartTime", key.Start);
+                command.Parameters.AddWithValue("@EndTime", key.End);
                 command.Parameters.AddWithValue("@Duration", (long)slice.Duration.TotalMilliseconds);
                 command.Parameters.AddWithValue("@IsFocused", 0);
                 command.Parameters.AddWithValue("@LastUpdated", DateTime.UtcNow.ToString("o"));
@@ -513,8 +515,10 @@ namespace ScreenTimeTracker.Services
         /// <summary>
         /// Retrieves all app usage records for a specific date
         /// </summary>
-        public List<AppUsageRecord> GetRecordsForDate(DateTime date, List<AppUsageRecord>? hourlyRecords = null, bool requireHistory = false)
+        private List<AppUsageRecord> GetRecordsForDate(DateTime date, UsageReportSnapshot snapshot,
+            List<AppUsageRecord>? hourlyRecords, bool requireHistory, out bool representedOnChart)
         {
+            representedOnChart = false;
             if (!_initializedSuccessfully)
             {
                 if (requireHistory) throw new InvalidOperationException("History storage is unavailable.");
@@ -532,15 +536,17 @@ namespace ScreenTimeTracker.Services
                 
                 using var command = connection.CreateCommand();
                 {
-                    command.CommandText = @"
+                    SetReportCommand(command, @"
                         SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated
                         FROM app_usage
                         WHERE date = $date AND end_time IS NOT NULL
-                        ORDER BY process_name, start_time;"; // Order by start_time as well
+                        ORDER BY process_name, start_time;", snapshot.Pending);
                     command.Parameters.AddWithValue("$date", dateString);
                     
                     using (var reader = command.ExecuteReader())
                     {
+                        var finalizedKey = snapshot.Live?.FinalizedKey;
+                        bool representedLive = false;
                         // Dictionary to aggregate records with the same process name
                         var processGroups = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
                         
@@ -549,16 +555,18 @@ namespace ScreenTimeTracker.Services
                             try
                             {
                                 string processName = reader.GetString(reader.GetOrdinal("process_name"));
-                                var dbStartTime = DateTime.Parse(reader.GetString(reader.GetOrdinal("start_time")));
-                                DateTime? dbEndTime = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : DateTime.Parse(reader.GetString(reader.GetOrdinal("end_time")));
+                                var startText = reader.GetString(reader.GetOrdinal("start_time"));
+                                var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
+                                var dbStartTime = DateTime.Parse(startText);
+                                DateTime? dbEndTime = endText == null ? null : DateTime.Parse(endText);
                                 var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
                                     !reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0));
                                 bool isFocused = !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1;
                                 DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
-
-                                if (hourlyRecords != null && !isFocused && dbEndTime > dbStartTime && IsHourlyProcess(processName))
+                                bool addToChart = hourlyRecords != null && !isFocused && dbEndTime > dbStartTime && IsHourlyProcess(processName);
+                                if (addToChart)
                                 {
-                                    hourlyRecords.Add(new AppUsageRecord
+                                    hourlyRecords!.Add(new AppUsageRecord
                                     {
                                         Id = reader.GetInt32(reader.GetOrdinal("id")),
                                         Date = date.Date,
@@ -606,7 +614,20 @@ namespace ScreenTimeTracker.Services
                                     
                                     // Add to our dictionary
                                     processGroups[processName] = record;
+                                    existingRecord = record;
                                     Debug.WriteLine($"Added new record: {processName}, Duration: {record.Duration.TotalSeconds:F1}s, IsFocused: {record.IsFocused}");
+                                }
+                                if (finalizedKey is { } key && key.Matches(dateString, processName, startText, endText))
+                                {
+                                    representedLive = true;
+                                    representedOnChart |= addToChart;
+                                }
+                                if (snapshot.Evidence is { } evidence && endText != null)
+                                {
+                                    var storageKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
+                                    bool pending = snapshot.Pending.Length > 0 && reader.GetBoolean(reader.FieldCount - 1);
+                                    evidence.Observe(storageKey, pending);
+                                    if (pending) (existingRecord.PendingReportKeys ??= []).Add(storageKey);
                                 }
                             }
                             catch (Exception parseEx) when (!requireHistory)
@@ -616,6 +637,7 @@ namespace ScreenTimeTracker.Services
                         }
                         
                         // Convert dictionary values to our final list
+                        if (representedLive) snapshot.Live!.MarkRepresented();
                         return processGroups.Values.ToList();
                     }
                 }
@@ -761,7 +783,8 @@ namespace ScreenTimeTracker.Services
         public List<AppUsageRecord> GetRawRecordsForDateRange(DateTime startDate, DateTime endDate)
             => ReadRawRecordsForDateRange(startDate, endDate) ?? throw new InvalidOperationException("History storage is unavailable.");
 
-        private List<AppUsageRecord>? ReadRawRecordsForDateRange(DateTime startDate, DateTime endDate)
+        private List<AppUsageRecord>? ReadRawRecordsForDateRange(DateTime startDate, DateTime endDate, UsageSlice[]? pending = null,
+            UsageReportSnapshot.LiveVisit? live = null, UsageReportEvidence? evidence = null)
         {
             try
             {
@@ -791,28 +814,43 @@ namespace ScreenTimeTracker.Services
                     OpenConnection(connection);
                     using (var command = connection.CreateCommand())
                     {
-                        command.CommandText = sql;
+                        SetReportCommand(command, sql, pending);
                         command.Parameters.AddWithValue("@StartDate", startDateStr);
                         command.Parameters.AddWithValue("@EndDate", endDateStr);
 
                         using (var reader = command.ExecuteReader())
                         {
+                            var finalizedKey = live?.FinalizedKey;
                             while (reader.Read())
                             {
                                 try
                                 {
+                                    var processName = reader.GetString(reader.GetOrdinal("process_name"));
+                                    var startText = reader.GetString(reader.GetOrdinal("start_time"));
+                                    var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
+                                    var dateText = reader.GetString(reader.GetOrdinal("date"));
                                     var record = new AppUsageRecord
                                     {
                                         Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                        ProcessName = reader.GetString(reader.GetOrdinal("process_name")),
-                                        ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : reader.GetString(reader.GetOrdinal("process_name")),
-                                        StartTime = DateTime.Parse(reader.GetString(reader.GetOrdinal("start_time"))),
-                                        EndTime = !reader.IsDBNull(reader.GetOrdinal("end_time")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("end_time"))) : (DateTime?)null,
+                                        ProcessName = processName,
+                                        ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
+                                        StartTime = DateTime.Parse(startText),
+                                        EndTime = endText == null ? null : DateTime.Parse(endText),
                                         _accumulatedDuration = TimeSpan.FromMilliseconds(!reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0),
                                         IsFocused = !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
                                         LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
-                                        Date = DateTime.Parse(reader.GetString(reader.GetOrdinal("date")))
+                                        Date = DateTime.Parse(dateText)
                                     };
+                                    if (finalizedKey is { } key && !record.IsFocused && record.EndTime > record.StartTime &&
+                                        key.Matches(dateText, processName, startText, endText))
+                                        live!.MarkRepresented();
+                                    if (evidence != null && endText != null)
+                                    {
+                                        var storageKey = new StoredUsageSliceKey(dateText, processName, startText, endText);
+                                        bool isPending = pending is { Length: > 0 } && reader.GetBoolean(reader.FieldCount - 1);
+                                        evidence.Observe(storageKey, isPending);
+                                        if (isPending) record.PendingReportKeys = [storageKey];
+                                    }
                                     records.Add(record);
                                 }
                                 catch (Exception ex)
@@ -833,6 +871,41 @@ namespace ScreenTimeTracker.Services
                 System.Diagnostics.Debug.WriteLine(ex.StackTrace);
                 return null;
             }
+        }
+
+        private static void SetReportCommand(SqliteCommand command, string sql, UsageSlice[]? pending)
+        {
+            if (pending is not { Length: > 0 })
+            {
+                command.CommandText = sql;
+                return;
+            }
+
+            var rows = pending.DistinctBy(s => s.StorageKey)
+                .Select(s => new { date = s.StorageKey.Date, process = s.StorageKey.Process, app = s.ApplicationName,
+                    start = s.StorageKey.Start, end = s.StorageKey.End, duration = (long)s.Duration.TotalMilliseconds });
+
+            command.Parameters.AddWithValue("$pendingRows", JsonSerializer.Serialize(rows));
+            command.CommandText = """
+                WITH pending AS (
+                    SELECT value ->> '$.date' AS date, value ->> '$.process' AS process_name,
+                        value ->> '$.app' AS app_name, value ->> '$.start' AS start_time,
+                        value ->> '$.end' AS end_time, value ->> '$.duration' AS duration
+                    FROM json_each($pendingRows)
+                ),
+                report_usage AS (
+                    SELECT id, date, process_name, app_name, start_time, end_time, duration, is_focused, last_updated, 0 AS report_pending
+                    FROM app_usage
+                    UNION ALL
+                    SELECT -1, p.date, p.process_name, p.app_name, p.start_time, p.end_time, p.duration, 0, NULL, 1
+                    FROM pending AS p
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM app_usage AS a
+                        WHERE a.date = p.date AND a.process_name = p.process_name
+                          AND a.start_time = p.start_time AND a.end_time = p.end_time AND a.end_time IS NOT NULL
+                    )
+                )
+                """ + sql.Replace("FROM app_usage", ", report_pending FROM report_usage", StringComparison.Ordinal);
         }
 
         public List<AppUsageRecord> GetRecordsForDateRange(DateTime startDate, DateTime endDate)
@@ -878,84 +951,71 @@ namespace ScreenTimeTracker.Services
             return deleteCommitted;
         }
 
-#if !UNIT_TEST
+#if !UNIT_TEST || LEDGER_TEST
         /// <summary>
         /// Gets detailed records for a date, optionally including live data
         /// (Replaces UsageAggregationService.GetDetailRecordsForDate)
         /// </summary>
-        public List<AppUsageRecord> GetDetailRecordsWithLive(DateTime date, WindowTrackingService? trackingService, List<AppUsageRecord>? hourlyRecords = null, bool requireHistory = false)
+        internal List<AppUsageRecord>? GetDetailRecordsWithLive(DateTime date, UsageReportSnapshot snapshot,
+            List<AppUsageRecord>? hourlyRecords = null, bool requireHistory = false, bool onlyListIfMissing = false)
         {
-            var liveRecords = hourlyRecords == null ? null : GetLiveRecordsForDay(date, trackingService);
-            var dbRecords = GetRecordsForDate(date, hourlyRecords, requireHistory);
-            var aggregated = AggregateRecords(dbRecords, date);
-
-            if (hourlyRecords == null)
-                liveRecords = GetLiveRecordsForDay(date, trackingService);
-            else if (liveRecords != null)
-                liveRecords = liveRecords.Where(r => !HasFinalizedRecord(hourlyRecords, r)).ToList();
-
-            if (liveRecords != null)
+            var open = snapshot.Live?.UnrepresentedRecord;
+            var dbRecords = GetRecordsForDate(date, snapshot, hourlyRecords, requireHistory, out bool representedOnChart);
+            if (onlyListIfMissing && snapshot.Evidence?.HasMissing != true)
             {
-                var liveAggregated = AggregateRecords(liveRecords, date);
+                if (hourlyRecords != null && !representedOnChart && open != null)
+                    AddHourlyLiveRecord(hourlyRecords, open);
+                return null;
+            }
 
-                if (hourlyRecords != null)
-                    AddHourlyLiveRecords(hourlyRecords, liveRecords);
+            var aggregated = AggregateRecords(dbRecords, date);
+            if (snapshot.Live?.UnrepresentedRecord is { } liveRecord)
+            {
+                var liveAggregated = AggregateRecords([liveRecord], date);
                 
-                foreach (var (processName, liveRecord) in liveAggregated)
+                foreach (var (processName, liveAggregate) in liveAggregated)
                 {
+                    if (snapshot.Evidence is { } evidence)
+                        evidence.ListedOpenVisit = (processName, liveRecord.StartTime);
                     if (aggregated.TryGetValue(processName, out var existing))
                     {
-                        existing._accumulatedDuration += liveRecord.Duration;
-                        existing.WindowHandle = liveRecord.WindowHandle;
-                        if (!string.IsNullOrEmpty(liveRecord.WindowTitle)) existing.WindowTitle = liveRecord.WindowTitle;
+                        existing._accumulatedDuration += liveAggregate.Duration;
+                        existing.WindowHandle = liveAggregate.WindowHandle;
+                        if (!string.IsNullOrEmpty(liveAggregate.WindowTitle)) existing.WindowTitle = liveAggregate.WindowTitle;
                     }
                     else
                     {
-                        aggregated[processName] = liveRecord;
+                        aggregated[processName] = liveAggregate;
                     }
                 }
             }
 
+            if (hourlyRecords != null && !representedOnChart && open != null)
+                AddHourlyLiveRecord(hourlyRecords, open);
             return aggregated.Values.OrderByDescending(r => r.Duration.TotalSeconds).ToList();
         }
 
-        public List<AppUsageRecord>? GetHourlyRecordsWithLive(DateTime date, WindowTrackingService? trackingService)
-            => GetDashboardRecordsWithLive(date, date, trackingService);
-
-        public List<AppUsageRecord>? GetDashboardRecordsWithLive(DateTime start, DateTime end, WindowTrackingService? trackingService, bool includeAllStoredRows = false)
+        internal List<AppUsageRecord>? GetDashboardRecordsWithLive(DateTime start, DateTime end, UsageReportSnapshot snapshot,
+            bool includeAllStoredRows = false, bool onlyListIfMissing = false)
         {
-            var today = DateTime.Today;
-            var liveRecords = start.Date <= today && today <= end.Date ? GetLiveRecordsForDay(today, trackingService) : null;
-            var records = ReadRawRecordsForDateRange(start, end);
+            var records = ReadRawRecordsForDateRange(start, end, snapshot.Pending, snapshot.Live, snapshot.Evidence);
             if (records == null) return null;
-            if (!includeAllStoredRows)
+            if (!includeAllStoredRows || (onlyListIfMissing && snapshot.Evidence?.HasMissing != true))
                 records.RemoveAll(r => r.IsFocused || !(r.EndTime > r.StartTime) || !IsHourlyProcess(r.ProcessName));
 
-            if (liveRecords != null)
-                AddHourlyLiveRecords(records, liveRecords.Where(r => !HasFinalizedRecord(records, r)));
+            if (snapshot.Live?.UnrepresentedRecord is { } liveRecord)
+                AddHourlyLiveRecord(records, liveRecord);
 
             return records;
         }
 
-        private static IEnumerable<AppUsageRecord>? GetLiveRecordsForDay(DateTime date, WindowTrackingService? trackingService)
-            => date.Date == DateTime.Today && trackingService != null
-                ? trackingService.GetRecords().Where(r => r.IsFromDate(date))
-                : null;
-
-        private static bool HasFinalizedRecord(List<AppUsageRecord> records, AppUsageRecord liveRecord)
-            => records.Any(r => r.StartTime == liveRecord.StartTime && !r.IsFocused && r.EndTime > r.StartTime &&
-                string.Equals(r.ProcessName, liveRecord.ProcessName, StringComparison.OrdinalIgnoreCase));
-
-        private static void AddHourlyLiveRecords(List<AppUsageRecord> records, IEnumerable<AppUsageRecord> liveRecords)
+        private static void AddHourlyLiveRecord(List<AppUsageRecord> records, AppUsageRecord record)
         {
-            foreach (var record in liveRecords)
-            {
-                var duration = record.Duration;
-                if ((record.EndTime == null && duration.TotalSeconds < 5) || !IsHourlyProcess(record.ProcessName)) continue;
+            var duration = record.Duration;
+            if ((record.EndTime == null && duration.TotalSeconds < 5) || !IsHourlyProcess(record.ProcessName)) return;
 
-                record.EndTime ??= record.StartTime + duration;
-                records.Add(record);
-            }
+            record.EndTime ??= record.StartTime + duration;
+            records.Add(record);
         }
 
         #region Helper Methods
@@ -981,6 +1041,8 @@ namespace ScreenTimeTracker.Services
 
                 if (aggregated.TryGetValue(processName, out var existing))
                 {
+                    if (rec.PendingReportKeys is { } keys)
+                        (existing.PendingReportKeys ??= []).AddRange(keys);
                     existing._accumulatedDuration += rec.Duration;
                     if (rec.StartTime < existing.StartTime) existing.StartTime = rec.StartTime;
                     if (rec.EndTime.HasValue)
@@ -994,6 +1056,7 @@ namespace ScreenTimeTracker.Services
                     {
                         ProcessName = processName,
                         IsAggregate = true,
+                        PendingReportKeys = rec.PendingReportKeys,
                         ApplicationName = processName,
                         _accumulatedDuration = rec.Duration,
                         Date = rec.Date != default ? rec.Date : (fallbackDate ?? DateTime.Today),
