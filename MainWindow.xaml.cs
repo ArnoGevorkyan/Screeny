@@ -167,11 +167,6 @@ namespace ScreenTimeTracker
             _trackingService.UsageSliceFinalized += TrackingService_UsageSliceFinalized;
             
 
-            // Handle window closing
-            this.Closed += (sender, args) =>
-            {
-                Dispose();
-            };
 
             // In WinUI 3, use a loaded handler directly in the constructor
             FrameworkElement root = (FrameworkElement)Content;
@@ -204,14 +199,6 @@ namespace ScreenTimeTracker
             _viewModel.OnPickDateRequested         += (_, __) =>
             {
                 _datePickerPopup?.ShowDatePicker(DatePickerButton, _viewModel.SelectedDate, _viewModel.SelectedEndDate, _viewModel.IsDateRangeSelected);
-            };
-            _viewModel.OnToggleViewModeRequested   += (_, __) =>
-            {
-                if (_viewModel.CurrentChartViewMode == ChartViewMode.Hourly)
-                    _viewModel.CurrentChartViewMode = ChartViewMode.Daily;
-                else
-                    _viewModel.CurrentChartViewMode = ChartViewMode.Hourly;
-                DoChartRefresh();
             };
 
         }
@@ -384,7 +371,6 @@ namespace ScreenTimeTracker
             }
 
             SetUpUiElements();
-            CheckFirstRun();
 
             _viewModel.SelectedDate = DateTime.Today;
             _viewModel.CurrentTimePeriod = TimePeriod.Daily;
@@ -493,13 +479,6 @@ namespace ScreenTimeTracker
         }
 
         // SetUpUiElements implementation moved to MainWindow.UI.cs
-
-        // New method to handle initialization after window is loaded
-        private void CheckFirstRun()
-        {
-            // Welcome message has been removed as requested
-            System.Diagnostics.Debug.WriteLine("First run check - welcome message disabled");
-        }
 
         // Event handlers for DatePickerPopup events
         private async void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate)
