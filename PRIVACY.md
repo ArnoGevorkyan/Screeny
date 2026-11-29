@@ -1,6 +1,6 @@
 # Privacy Policy for Screeny
 
-*Last updated: November 27, 2026*
+*Last updated: November 29, 2026*
 
 Screeny keeps usage history and diagnostic logs on your device. It does not upload those files, send telemetry, or provide cloud sync or cloud backup.
 
@@ -13,6 +13,8 @@ Screeny reads window titles to distinguish sessions. It looks up executable path
 Screeny saves history in an ordinary SQLite database, `screentime.db`, without app-level encryption. SQLite can create companion journal files. Screeny can also keep a renamed copy of a database it finds to be corrupt. For an unpackaged copy, these files are under `%LOCALAPPDATA%\ScreenTimeTracker`. Windows can redirect files for a packaged copy.
 
 When Windows provides a file identifier, Screeny uses it in memory to check that it reopens the original database. It does not save or upload that identifier.
+
+Older versions could save an unfinished visit without an end time. Screeny leaves those rows in the local database but omits them from the app list.
 
 ## Diagnostic logs
 

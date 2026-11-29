@@ -358,7 +358,7 @@ namespace ScreenTimeTracker
 
                 var visits = records.Select(r => r.CreateSnapshot()).ToList();
                 _usageRecords.Clear();
-                foreach (var rec in records.OrderByDescending(r => r.Duration))
+                foreach (var rec in records.Where(r => r.Id == 0 || r.EndTime.HasValue).OrderByDescending(r => r.Duration))
                 {
                     if (rec.Id == 0 && rec.IsFocused)
                     {

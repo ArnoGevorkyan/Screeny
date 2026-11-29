@@ -535,7 +535,7 @@ namespace ScreenTimeTracker.Services
                     command.CommandText = @"
                         SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated
                         FROM app_usage
-                        WHERE date = $date
+                        WHERE date = $date AND end_time IS NOT NULL
                         ORDER BY process_name, start_time;"; // Order by start_time as well
                     command.Parameters.AddWithValue("$date", dateString);
                     

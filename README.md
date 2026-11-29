@@ -16,6 +16,7 @@ Screeny tracks how much time you spend in the apps you use on Windows 11. Tracki
 - Open Screeny to start tracking time for the app in focus.
 - In the date picker, choose a day and select **Done**, or select a preset such as **Last 7 days**. The chart groups usage by hour for a single day and by day for a range.
 - Short visits count toward your screen time even when an app is omitted from the daily list.
+- Unfinished autosaves from older versions don't count as visits in the app list.
 - An empty selection stays on the chosen dates. If Screeny can’t read that history, choose the same dates again to retry.
 - Select the tracking status button to pause or resume tracking.
 - Keep Screeny open while it says **Saving delayed** so it can retry. **Some usage not saved** means your history is incomplete.
