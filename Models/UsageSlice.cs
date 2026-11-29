@@ -1,14 +1,28 @@
 namespace ScreenTimeTracker.Models
 {
-    public sealed record UsageSlice(
-        string ProcessName,
-        string ApplicationName,
-        string WindowTitle,
-        DateTime StartTime,
-        DateTime EndTime,
-        TimeSpan Duration,
-        DateTime Date)
+    public sealed record UsageSlice
     {
+        private UsageSlice(string processName, string applicationName, string windowTitle,
+            DateTime startTime, DateTime endTime, TimeSpan duration)
+        {
+            ProcessName = processName;
+            ApplicationName = applicationName;
+            WindowTitle = windowTitle;
+            StartTime = startTime;
+            EndTime = endTime;
+            Duration = duration;
+            StorageKey = new(Date.ToString("yyyy-MM-dd"), ProcessName, StartTime.ToString("o"), EndTime.ToString("o"));
+        }
+
+        public string ProcessName { get; }
+        public string ApplicationName { get; init; }
+        public string WindowTitle { get; init; }
+        public DateTime StartTime { get; }
+        public DateTime EndTime { get; }
+        public TimeSpan Duration { get; }
+        public DateTime Date => StartTime.Date;
+        internal StoredUsageSliceKey StorageKey { get; }
+
         public static bool TryCreate(
             string processName,
             string applicationName,
@@ -46,10 +60,15 @@ namespace ScreenTimeTracker.Models
                 windowTitle?.Trim() ?? string.Empty,
                 startTime,
                 endTime,
-                duration,
-                startTime.Date);
+                duration);
 
             return true;
         }
+    }
+
+    internal readonly record struct StoredUsageSliceKey(string Date, string Process, string Start, string End)
+    {
+        public bool Matches(string date, string process, string start, string? end) =>
+            Process == process && Start == start && End == end && Date == date;
     }
 }

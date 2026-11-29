@@ -21,12 +21,19 @@ namespace ScreenTimeTracker
         private int _chartRevision;
         private bool _chartRefreshPending;
         private bool _chartRefreshRequested;
+        private bool _reconcilingReport;
+        private readonly HashSet<StoredUsageSliceKey> _unconfirmedReportSlices = [];
+        private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
+        private (string Process, DateTime Start)? _listedOpenVisit;
         private volatile bool _dashboardVisible;
         private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
 
         private int InvalidateUsageView()
         {
             _loadedDashboardVisits = null;
+            _unconfirmedReportSlices.Clear();
+            _terminalReportSlices.Clear();
+            _listedOpenVisit = null;
             return ++_usageViewRevision;
         }
 
@@ -379,6 +386,9 @@ namespace ScreenTimeTracker
             if (_tickCount % 15 == 0) _isChartDirty = true;
         }
 
+        private bool CanRefreshAfterDrain => !_exitCommitted &&
+            (_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) == 0;
+
         private void DoChartRefresh()
         {
             if (_disposed || !_dashboardVisible || !CanRefreshHistory) return;
@@ -407,19 +417,39 @@ namespace ScreenTimeTracker
                         _viewModel.CurrentChartViewMode != mode)
                         return;
 
-                    var visits = _databaseService is { } database
-                        ? await Task.Run(() => !_dashboardVisible || !IsCurrentUsageView(revision) ? null
-                            : mode == ChartViewMode.Hourly
-                                ? database.GetHourlyRecordsWithLive(start, _trackingService)
-                                : database.GetDashboardRecordsWithLive(start, end, _trackingService))
-                        : null;
+                    var refused = _terminalReportSlices.ToArray();
+                    var evidence = _unconfirmedReportSlices.Count > 0 ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
+                    var reconcile = refused.Length > 0;
+                    if (reconcile && !CanRefreshAfterDrain) return;
+                    _reconcilingReport = reconcile;
+                    var isRange = _viewModel.IsDateRangeSelected;
+                    var readEnd = mode == ChartViewMode.Hourly ? start : end;
+                    var report = await Task.Run<(List<AppUsageRecord>? Rows, List<AppUsageRecord>? Visits)>(() =>
+                    {
+                        if (!_dashboardVisible || !IsCurrentUsageView(revision) || _databaseService is not { } database)
+                            return (null, null);
+                        if (reconcile)
+                        {
+                            var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: true);
+                            return full is { } present ? (present.Rows, present.Visits) : (null, null);
+                        }
+                        var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, readEnd, evidence: evidence);
+                        return (null, database.GetDashboardRecordsWithLive(start, readEnd, snapshot));
+                    });
 
                     if (!IsCurrentUsageView(revision) || !CanRefreshHistory || _chartRefreshRequested ||
+                        (reconcile && !CanRefreshAfterDrain) ||
                         _chartRevision != chartRevision || GetCurrentViewDateRange() != (start, end) ||
                         _viewModel.CurrentChartViewMode != mode)
                         return;
 
-                    if (visits != null) UpdateUsageChart(visits);
+                    if (report.Visits == null) return;
+                    _terminalReportSlices.ExceptWith(refused);
+                    if (report.Rows != null)
+                        PublishReportRows(report.Rows, evidence!, isRange);
+                    else if (evidence != null)
+                        _unconfirmedReportSlices.ExceptWith(evidence.Committed);
+                    UpdateUsageChart(report.Visits);
                 }
                 catch (Exception ex)
                 {
@@ -427,6 +457,7 @@ namespace ScreenTimeTracker
                 }
                 finally
                 {
+                    _reconcilingReport = false;
                     _chartRefreshPending = false;
                     if (_chartRefreshRequested && !_disposed)
                         DoChartRefresh();
@@ -495,8 +526,18 @@ namespace ScreenTimeTracker
             var existing = _usageRecords.FirstOrDefault(r =>
                 r.ProcessName.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase) &&
                 (!_viewModel.IsDateRangeSelected || r.StartTime == record.StartTime));
-            if (_viewModel.IsDateRangeSelected && existing is { Id: > 0 }) return;
+            if (_viewModel.IsDateRangeSelected && existing is { Id: not 0 }) return;
             bool isFocused = record.IsFocused && _trackingService?.IsTracking == true;
+            var finalized = record.FinalizedForReport;
+            record.FinalizedForReport = null;
+            bool focusChanged = existing != null && existing.IsFocused != isFocused;
+            bool contributes = existing == null || focusChanged;
+            if (finalized != null && _listedOpenVisit is { } listed &&
+                listed.Start == record.StartTime && listed.Process.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase))
+            {
+                contributes = true;
+                _listedOpenVisit = null;
+            }
             if (isFocused)
             {
                 foreach (var row in _usageRecords)
@@ -517,11 +558,13 @@ namespace ScreenTimeTracker
 
                 if (existing.StartTime == record.StartTime && record.EndTime.HasValue)
                 {
+                    contributes |= existing.Duration != record.Duration || existing.EndTime != record.EndTime;
                     existing._accumulatedDuration = record.Duration;
                     existing.EndTime = record.EndTime;
                 }
                 else if (!existing.IsFocused && record.Duration > existing.Duration)
                 {
+                    contributes = true;
                     existing._accumulatedDuration = record.Duration;
                 }
 
@@ -530,7 +573,19 @@ namespace ScreenTimeTracker
                 existing.RaiseDurationChanged();
             }
 
+            if (!record.EndTime.HasValue && contributes)
+                _listedOpenVisit = (record.ProcessName, record.StartTime);
+
             _isChartDirty = true;
+            if (_reconcilingReport && (existing == null || focusChanged || (finalized != null && contributes)))
+                _chartRefreshRequested = true;
+            if (finalized != null && contributes)
+            {
+                _unconfirmedReportSlices.Add(finalized.StorageKey);
+                if (_sliceWriter.WasTerminallyRefused(finalized) && _terminalReportSlices.Add(finalized.StorageKey) &&
+                    !_viewModel.IsTracking && !_reconcilingReport && CanRefreshAfterDrain)
+                    DoChartRefresh();
+            }
         }
 
         // Helper: rebuild live records list for today (used on initial load)
@@ -539,7 +594,9 @@ namespace ScreenTimeTracker
             try
             {
                 var visits = new List<AppUsageRecord>();
-                var live = _databaseService?.GetDetailRecordsWithLive(DateTime.Today, _trackingService, visits) ?? new List<AppUsageRecord>();
+                var today = DateTime.Today;
+                var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, today, today);
+                var live = _databaseService?.GetDetailRecordsWithLive(today, snapshot, visits) ?? new List<AppUsageRecord>();
                 _usageRecords.Clear();
                 foreach (var r in live.OrderByDescending(r => r.Duration))
                 {
@@ -562,8 +619,9 @@ namespace ScreenTimeTracker
             _sliceWriter.Enqueue(slice);
         }
 
-        private void ReportPersistenceHealth(PersistenceHealthStatus health, bool drained)
+        private void ReportPersistenceHealth(PersistenceHealthStatus health, bool drained, UsageSlice? refused)
         {
+            var revision = _usageViewRevision;
             try
             {
                 DispatcherQueue.TryEnqueue(() =>
@@ -579,9 +637,19 @@ namespace ScreenTimeTracker
                             _viewModel.PersistenceHealth = health;
                         }
 
-                        if (drained && !_viewModel.IsTracking &&
-                            (_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) == 0)
-                            DoChartRefresh();
+                        bool wasShown = refused != null && _unconfirmedReportSlices.Contains(refused.StorageKey);
+                        bool shownLoss = wasShown && _terminalReportSlices.Add(refused!.StorageKey);
+                        if (IsCurrentUsageView(revision) && CanRefreshAfterDrain)
+                        {
+                            bool refreshForLoss = shownLoss;
+                            if (!wasShown && _reconcilingReport && refused != null)
+                            {
+                                var (start, end) = GetCurrentViewDateRange();
+                                refreshForLoss = refused.Date >= start && refused.Date <= end;
+                            }
+                            if (refreshForLoss || (drained && !_viewModel.IsTracking))
+                                DoChartRefresh();
+                        }
                     }
                     catch (Exception ex)
                     {

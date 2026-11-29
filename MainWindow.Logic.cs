@@ -299,6 +299,7 @@ namespace ScreenTimeTracker
 
             List<AppUsageRecord> records = new();
             List<AppUsageRecord>? hourlyRecords = null;
+            var evidence = new UsageReportEvidence();
             try
             {
                 switch (_viewModel.CurrentTimePeriod)
@@ -306,28 +307,25 @@ namespace ScreenTimeTracker
                     case TimePeriod.Weekly:
                         var startOfWeek = date.AddDays(-(int)date.DayOfWeek);
                         var endOfWeek   = startOfWeek.AddDays(6);
-                        records = BuildRecords(() => _databaseService!.GetRawRecordsForDateRange(startOfWeek, endOfWeek));
+                        records = BuildRecords(() => _databaseService!.GetDashboardRecordsWithLive(startOfWeek, endOfWeek,
+                            UsageReportSnapshot.Capture(_trackingService, _sliceWriter, startOfWeek, endOfWeek, includeLive: false), includeAllStoredRows: true)
+                            ?? throw new InvalidOperationException("History storage is unavailable."));
                         if (DateDisplay != null) DateDisplay.Text = $"{startOfWeek:MMM d} - {endOfWeek:MMM d}";
                         SummaryTitle.Text = "Weekly Screen Time Summary";
                         AveragePanel.Visibility = Visibility.Visible;
                         break;
                     case TimePeriod.Daily:
                     default:
-                        hourlyRecords = new List<AppUsageRecord>();
-                        records = BuildRecords(() => _databaseService!.GetDetailRecordsWithLive(date, _trackingService, hourlyRecords, requireHistory: true));
+                        var report = Task.Run(() => ReadSelectedReport(date, date, isRange: false, includeLive: true, evidence)).Result
+                            ?? throw new InvalidOperationException("History storage is unavailable.");
+                        records = report.Rows!;
+                        hourlyRecords = report.Visits;
                         SummaryTitle.Text      = "Daily Screen Time Summary";
                         AveragePanel.Visibility = Visibility.Collapsed;
                         break;
                 }
 
-                _usageRecords.Clear();
-                foreach (var rec in records.OrderByDescending(r => r.Duration))
-                {
-                    rec.LoadAppIconIfNeeded();
-                    _usageRecords.Add(rec);
-                }
-
-                CleanupSystemProcesses();
+                PublishReportRows(records, evidence, isRange: false);
 
                 if (hasPreviousView) UpdateUsageChart(hourlyRecords ?? records);
                 else UpdateChartViewMode(hourlyRecords ?? records);
@@ -350,28 +348,11 @@ namespace ScreenTimeTracker
         {
             try
             {
-                // Use raw records rather than per-process aggregates so the daily chart gets correct totals
-                var records = BuildRecords(() => restoring
-                    ? _databaseService!.GetDashboardRecordsWithLive(startDate, endDate, _trackingService, includeAllStoredRows: true)
-                        ?? throw new InvalidOperationException("History storage is unavailable.")
-                    : _databaseService!.GetRawRecordsForDateRange(startDate, endDate));
-
-                var visits = records.Select(r => r.CreateSnapshot()).ToList();
-                _usageRecords.Clear();
-                foreach (var rec in records.Where(r => r.Id == 0 || r.EndTime.HasValue).OrderByDescending(r => r.Duration))
-                {
-                    if (rec.Id == 0 && rec.IsFocused)
-                    {
-                        rec.EndTime = null;
-                        rec.SetFocus(true);
-                    }
-                    rec.LoadAppIconIfNeeded();
-                    _usageRecords.Add(rec);
-                }
-
-                // Update UI helpers
-                CleanupSystemProcesses();
-                UpdateViewModeAndChartForDateRange(visits);
+                var evidence = new UsageReportEvidence();
+                var report = Task.Run(() => ReadSelectedReport(startDate, endDate, isRange: true, includeLive: restoring, evidence)).Result
+                    ?? throw new InvalidOperationException("History storage is unavailable.");
+                PublishReportRows(report.Rows!, evidence, isRange: true);
+                UpdateViewModeAndChartForDateRange(report.Visits);
                 ShowHistory(HistoryState.Ready);
             }
             catch (Exception ex)
@@ -383,6 +364,51 @@ namespace ScreenTimeTracker
                     return;
                 }
                 ShowHistory(HistoryState.Failed);
+            }
+        }
+
+        private (List<AppUsageRecord>? Rows, List<AppUsageRecord> Visits)? ReadSelectedReport(
+            DateTime start, DateTime end, bool isRange, bool includeLive, UsageReportEvidence evidence, bool onlyListIfMissing = false)
+        {
+            if (_databaseService is not { } database) return null;
+            var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, end, includeLive, evidence);
+            List<AppUsageRecord> visits = [];
+            var records = isRange
+                ? database.GetDashboardRecordsWithLive(start, end, snapshot, includeAllStoredRows: true, onlyListIfMissing: onlyListIfMissing)
+                : database.GetDetailRecordsWithLive(start, snapshot, visits, requireHistory: true, onlyListIfMissing: onlyListIfMissing);
+            if (isRange && records == null) return null;
+            if (onlyListIfMissing && !evidence.HasMissing)
+                return (null, isRange ? records! : visits);
+            if (records == null) return null;
+            if (isRange)
+                foreach (var record in records)
+                    ApplicationProcessingHelper.ProcessApplicationRecord(record);
+            return (records, isRange ? records.Select(record => record.CreateSnapshot()).ToList() : visits);
+        }
+
+        private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange)
+        {
+            _usageRecords.Clear();
+            foreach (var record in records.Where(r => !isRange || r.Id == 0 || r.EndTime.HasValue).OrderByDescending(r => r.Duration))
+            {
+                if (isRange && record.Id == 0 && record.IsFocused)
+                {
+                    record.EndTime = null;
+                    record.SetFocus(true);
+                }
+                record.LoadAppIconIfNeeded();
+                _usageRecords.Add(record);
+            }
+
+            CleanupSystemProcesses();
+            _unconfirmedReportSlices.Clear();
+            _terminalReportSlices.Clear();
+            _listedOpenVisit = evidence.ListedOpenVisit;
+            foreach (var row in _usageRecords)
+            {
+                if (row.PendingReportKeys is not { } keys) continue;
+                _unconfirmedReportSlices.UnionWith(keys);
+                row.PendingReportKeys = null;
             }
         }
 

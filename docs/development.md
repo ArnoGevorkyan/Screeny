@@ -22,7 +22,7 @@ dotnet test ScreenTimeTracker.Core.Tests/ScreenTimeTracker.Core.Tests.csproj
 dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
 ```
 
-The portable core suite checks finalized-only writes, duplicate offers after reopening the ledger, selected-day totals, saved app names in the daily and range lists, file descriptions as names for new rows, the process-name fallback for generic Windows names, and retry order after a SQLite write lock. The ledger regression uses Windows file sharing to check that the first finalized visit reaches disk before replay. The ledger test skips on non-Windows hosts.
+The portable core suite checks finalized-only writes, duplicate offers after reopening the ledger, selected-day totals, file descriptions as names for new rows, and retry order after a SQLite write lock. The ledger suite checks that a blocked visit counts once in Today and date ranges before and after commit, that a successful save does not report a new loss when history is already incomplete, and that the daily and range lists show saved app names, with the process name for rows saved without one or with the generic Windows name. The Windows-only ledger case uses real file sharing to check that the first finalized visit reaches the original ledger before replay.
 
 Both projects use synthetic records and temporary SQLite databases, not the user's ledger. They don't launch WinUI or check native foreground hooks, idle or power messages, UI or tray behavior, packaged startup, or sustained SQLite contention.
 
