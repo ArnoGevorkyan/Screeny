@@ -261,6 +261,37 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
         Assert.AreEqual("Microsoft® Windows® Operating System", range.Single().ApplicationName);
     }
 
+    [TestMethod]
+    public void GetDetailRecordsWithLive_LegacyFocusedFinishedRow_CountsStoredDuration()
+    {
+        using var db = OpenDatabase();
+        using (var connection = new SqliteConnection($"Data Source={DatabasePath}"))
+        {
+            connection.Open();
+            using var legacy = connection.CreateCommand();
+            legacy.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused, last_updated)
+                VALUES ($date, 'notepad', 'Notepad', $start, $end, 600000, 1, $end)
+                """;
+            legacy.Parameters.AddWithValue("$date", Start.ToString("yyyy-MM-dd"));
+            legacy.Parameters.AddWithValue("$start", Start.ToString("o"));
+            legacy.Parameters.AddWithValue("$end", Start.AddMinutes(10).ToString("o"));
+            legacy.ExecuteNonQuery();
+        }
+        var stored = ReadRows();
+
+        var visits = new List<AppUsageRecord>();
+        var apps = db.GetDetailRecordsWithLive(Start.Date, new UsageReportSnapshot([], null, null), visits, requireHistory: true)!;
+        var range = db.GetDashboardRecordsWithLive(Start.Date, Start.Date, new UsageReportSnapshot([], null, null), includeAllStoredRows: true)!;
+
+        var tenMinutes = TimeSpan.FromMinutes(10);
+        Assert.AreEqual(tenMinutes, apps.Single().Duration);
+        Assert.AreEqual(tenMinutes, visits.Single().Duration);
+        Assert.AreEqual(tenMinutes, range.Single().Duration);
+        Assert.IsFalse(range.Single().IsFocused);
+        CollectionAssert.AreEqual(stored, ReadRows());
+    }
+
     private static int ReadOnly(string connectionString)
     {
         using var connection = new SqliteConnection(connectionString);
