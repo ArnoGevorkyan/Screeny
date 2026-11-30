@@ -8,9 +8,9 @@
 
 ## Local history
 
-[MainWindow.UI.cs](../MainWindow.UI.cs) sends finalized slices to [UsageSliceWriter](../Services/UsageSliceWriter.cs). The writer queues slices in memory and retries a busy database. When SQLite reports read-only or cannot open the identified ledger, the writer keeps the oldest pending slice for up to eight delayed retries, then reports unsaved usage if recovery fails. Closing the process can lose pending slices. Open records are never written as history.
+[MainWindow.UI.cs](../MainWindow.UI.cs) sends finalized slices to [UsageSliceWriter](../Services/UsageSliceWriter.cs). The writer queues slices in memory and retries a busy database. When SQLite reports read-only or cannot open the ledger, the writer keeps the oldest pending slice for up to eight delayed retries, then reports unsaved usage if recovery fails. Closing the process can lose pending slices. Open records are never written as history.
 
-[DatabaseService](../Services/DatabaseService.cs) owns the SQLite schema, migrations, and history queries. After initialization, it opens the database without creating a replacement and checks the opened file against the original Windows file ID when available. Each saved row holds the process name, application name, interval times, and duration. The tracker reads the foreground window title, but the SQLite insert doesn't store it.
+[DatabaseService](../Services/DatabaseService.cs) owns the SQLite schema, migrations, and history queries. After initialization, it opens the database without creating a replacement and checks the opened file against the original Windows file ID when available. FAT32 and exFAT volumes don't provide one, so there Screeny reopens the same path without that check. Each saved row holds the process name, application name, interval times, and duration. The tracker reads the foreground window title, but the SQLite insert doesn't store it.
 
 The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. Windows can redirect that path for packaged installs. Usage history stays on the device.
 

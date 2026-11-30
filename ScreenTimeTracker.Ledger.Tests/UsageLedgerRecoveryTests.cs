@@ -85,6 +85,47 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
     }
 
     [TestMethod]
+    public async Task Enqueue_TemporarilyReadOnlyLedger_SavesQueuedAndLaterVisits()
+    {
+        using var db = OpenDatabase();
+        var seed = CreateSlice("fixture-seed", Start, 4);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(seed));
+        SqliteConnection.ClearAllPools();
+
+        var first = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writer = new UsageSliceWriter(db, (health, _, _) => first.TrySetResult(health));
+        var blocked = CreateSlice("fixture-blocked", Start.AddMinutes(1), 8);
+        var later = CreateSlice("fixture-later", Start.AddMinutes(2), 5);
+        (int Pending, bool Lost) stopped;
+        File.SetAttributes(DatabasePath, FileAttributes.ReadOnly);
+        try
+        {
+            writer.Enqueue(blocked);
+            Assert.AreEqual(PersistenceHealthStatus.RetryableIssue, await first.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            RestoreWriteAccess();
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+
+            writer.Enqueue(later);
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+            CollectionAssert.AreEqual(new[] { VisitFields(seed), VisitFields(blocked), VisitFields(later) },
+                ReadRows().Select(row => row.Visit).ToArray());
+            Assert.IsTrue(db.IsDatabaseInitialized());
+        }
+        finally
+        {
+            RestoreWriteAccess();
+            stopped = writer.Stop();
+        }
+        Assert.AreEqual((0, false), stopped);
+
+        void RestoreWriteAccess()
+        {
+            foreach (var file in new[] { DatabasePath, DatabasePath + "-wal", DatabasePath + "-shm" })
+                if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal);
+        }
+    }
+
+    [TestMethod]
     public async Task Reports_BusyVisitCommits_CountItOnceBeforeAndAfterDrain()
     {
         using var database = OpenDatabase();
