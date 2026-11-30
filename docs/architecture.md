@@ -10,7 +10,7 @@
 
 [MainWindow.UI.cs](../MainWindow.UI.cs) sends finalized slices to [UsageSliceWriter](../Services/UsageSliceWriter.cs). The writer queues slices in memory, retries a busy database, and retries read-only or unopenable database errors up to eight times before it reports unsaved usage. The writer's health drives the **Saving delayed** and **Some usage not saved** status text. Slices still queued when the process ends are lost. Open records are never written as history.
 
-[DatabaseService](../Services/DatabaseService.cs) owns the SQLite schema, migrations, and history queries. After initialization, it opens the database without creating a replacement and, when Windows provides a file ID, checks that it reopened the same file. Each row holds the process name, application name, interval times, and duration. Window titles are not stored.
+[DatabaseService](../Services/DatabaseService.cs) owns the SQLite schema, migrations, and history queries. After initialization, it opens the database without creating a replacement and, when Windows provides a file ID, checks that it reopened the same file. FAT32 and exFAT volumes have no file ID, so there it reopens the same path without the check. Each row holds the process name, application name, interval times, and duration. Window titles are not stored.
 
 The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. Windows can redirect that path for packaged installs.
 
@@ -20,7 +20,7 @@ The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. W
 
 Reports merge three sources at read time: SQLite rows, finalized slices still in the writer queue, and the open record. A row already in SQLite wins over its queued or open copy. The merge uses the same date, process, start, and end key as the writer. Reports never save usage.
 
-The app list skips stored rows without an end time and never rewrites them. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. Headline totals and the active-day average include short visits that the daily list filters out.
+The app list skips stored rows without an end time and never rewrites them. A row with an end time counts its stored duration, even when an older version saved it with `is_focused = 1`. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. Headline totals and the active-day average include short visits that the daily list filters out.
 
 Hiding or minimizing the window pauses dashboard reads and redraws, but not tracking or history writes. Showing the window again reloads the selected dates once, unless a read error is waiting for the user to retry.
 

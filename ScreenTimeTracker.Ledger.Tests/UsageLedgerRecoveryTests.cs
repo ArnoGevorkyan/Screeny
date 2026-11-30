@@ -85,6 +85,47 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
     }
 
     [TestMethod]
+    public async Task Enqueue_TemporarilyReadOnlyLedger_SavesQueuedAndLaterVisits()
+    {
+        using var db = OpenDatabase();
+        var seed = CreateSlice("fixture-seed", Start, 4);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(seed));
+        SqliteConnection.ClearAllPools();
+
+        var first = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writer = new UsageSliceWriter(db, (health, _, _) => first.TrySetResult(health));
+        var blocked = CreateSlice("fixture-blocked", Start.AddMinutes(1), 8);
+        var later = CreateSlice("fixture-later", Start.AddMinutes(2), 5);
+        (int Pending, bool Lost) stopped;
+        File.SetAttributes(DatabasePath, FileAttributes.ReadOnly);
+        try
+        {
+            writer.Enqueue(blocked);
+            Assert.AreEqual(PersistenceHealthStatus.RetryableIssue, await first.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+            RestoreWriteAccess();
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+
+            writer.Enqueue(later);
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+            CollectionAssert.AreEqual(new[] { VisitFields(seed), VisitFields(blocked), VisitFields(later) },
+                ReadRows().Select(row => row.Visit).ToArray());
+            Assert.IsTrue(db.IsDatabaseInitialized());
+        }
+        finally
+        {
+            RestoreWriteAccess();
+            stopped = writer.Stop();
+        }
+        Assert.AreEqual((0, false), stopped);
+
+        void RestoreWriteAccess()
+        {
+            foreach (var file in new[] { DatabasePath, DatabasePath + "-wal", DatabasePath + "-shm" })
+                if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal);
+        }
+    }
+
+    [TestMethod]
     public async Task Reports_BusyVisitCommits_CountItOnceBeforeAndAfterDrain()
     {
         using var database = OpenDatabase();
@@ -259,6 +300,37 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
         CollectionAssert.AreEqual(new[] { "cmd", "cmd", "cmd" },
             apps.Concat(visits).Concat(range).Select(record => record.DisplayName).ToArray());
         Assert.AreEqual("Microsoft® Windows® Operating System", range.Single().ApplicationName);
+    }
+
+    [TestMethod]
+    public void GetDetailRecordsWithLive_LegacyFocusedFinishedRow_CountsStoredDuration()
+    {
+        using var db = OpenDatabase();
+        using (var connection = new SqliteConnection($"Data Source={DatabasePath}"))
+        {
+            connection.Open();
+            using var legacy = connection.CreateCommand();
+            legacy.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused, last_updated)
+                VALUES ($date, 'notepad', 'Notepad', $start, $end, 600000, 1, $end)
+                """;
+            legacy.Parameters.AddWithValue("$date", Start.ToString("yyyy-MM-dd"));
+            legacy.Parameters.AddWithValue("$start", Start.ToString("o"));
+            legacy.Parameters.AddWithValue("$end", Start.AddMinutes(10).ToString("o"));
+            legacy.ExecuteNonQuery();
+        }
+        var stored = ReadRows();
+
+        var visits = new List<AppUsageRecord>();
+        var apps = db.GetDetailRecordsWithLive(Start.Date, new UsageReportSnapshot([], null, null), visits, requireHistory: true)!;
+        var range = db.GetDashboardRecordsWithLive(Start.Date, Start.Date, new UsageReportSnapshot([], null, null), includeAllStoredRows: true)!;
+
+        var tenMinutes = TimeSpan.FromMinutes(10);
+        Assert.AreEqual(tenMinutes, apps.Single().Duration);
+        Assert.AreEqual(tenMinutes, visits.Single().Duration);
+        Assert.AreEqual(tenMinutes, range.Single().Duration);
+        Assert.IsFalse(range.Single().IsFocused);
+        CollectionAssert.AreEqual(stored, ReadRows());
     }
 
     private static int ReadOnly(string connectionString)
