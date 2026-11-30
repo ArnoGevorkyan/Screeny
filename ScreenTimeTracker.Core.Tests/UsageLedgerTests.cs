@@ -219,14 +219,13 @@ public sealed class UsageLedgerTests : LedgerFixture
     }
 
     [TestMethod]
-    public async Task StartTracking_MediaCheckUnavailable_LogsOnce()
+    public void IsAnyMediaPlaying_MediaCheckUnavailable_LogsOnce()
     {
         using var tracker = new WindowTrackingService();
         int before = Logged("Media playback check failed: PlatformNotSupportedException");
 
-        tracker.StartTracking();
-        await Task.Delay(2000);
-        tracker.StopTracking();
+        for (int tick = 0; tick < 3; tick++)
+            Assert.IsFalse(tracker.IsAnyMediaPlayingForTest());
 
         Assert.AreEqual(before + 1, Logged("Media playback check failed: PlatformNotSupportedException"));
     }

@@ -503,6 +503,8 @@ namespace ScreenTimeTracker.Services
                 return ApplyIdleObservation(currentlyIdle, now, _trackingGeneration, NextObservation());
             }
         }
+
+        internal bool IsAnyMediaPlayingForTest() => IsAnyMediaPlaying();
 #endif
 
         private void ThrowIfDisposed()
