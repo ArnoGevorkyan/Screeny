@@ -34,7 +34,8 @@ namespace ScreenTimeTracker.Helpers
                     }
                 }
             }
-            catch { /* best-effort – ignore failures (permissions, 32/64-bit, etc.) */ }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or
+                System.ComponentModel.Win32Exception or System.IO.FileNotFoundException) { }
 
             record.ProcessName = stableProcessName;
             if (string.IsNullOrWhiteSpace(record.ApplicationName))

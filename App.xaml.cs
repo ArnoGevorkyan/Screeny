@@ -143,7 +143,7 @@ public partial class App : Application
 
             return false;
         }
-        catch (Exception ex)
+        catch (System.ComponentModel.Win32Exception ex)
         {
             LogException("Error detecting startup mode", ex);
             return false;
@@ -177,7 +177,7 @@ public partial class App : Application
                 return true;
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             LogException("Error checking first run", ex);
             return false; // Assume not first run on error to avoid showing window unnecessarily
@@ -258,7 +258,7 @@ public partial class App : Application
         }
     }
 
-    private static bool LogException(string eventName, Exception ex)
+    internal static bool LogException(string eventName, Exception ex)
     {
         string entry = $"{eventName}: {ex.GetType().Name} (0x{ex.HResult:X8})";
         if (ex.InnerException is Exception cause)

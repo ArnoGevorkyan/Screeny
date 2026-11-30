@@ -124,31 +124,23 @@ namespace ScreenTimeTracker.Helpers
 
         private void LoadIconFromFile()
         {
-            try
+            // Construct the absolute path to the icon file
+            string iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "screeny icon.ico");
+
+            if (!System.IO.File.Exists(iconPath))
             {
-                // Construct the absolute path to the icon file
-                 string iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "screeny icon.ico");
-
-                 if (!System.IO.File.Exists(iconPath))
-                 {
-                     _hIcon = IntPtr.Zero;
-                     return;
-                 }
-
-                // Load the icon using LoadImage for file loading support
-                _hIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE | LR_SHARED);
-
-                if (_hIcon == IntPtr.Zero)
-                {
-                    int error = Marshal.GetLastWin32Error();
-                    Debug.WriteLine($"ERROR: Failed to load tray icon. Error code: {error}");
-                    // Optionally, try loading a default system icon as fallback
-                }
+                _hIcon = IntPtr.Zero;
+                return;
             }
-            catch (Exception ex)
+
+            // Load the icon using LoadImage for file loading support
+            _hIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE | LR_SHARED);
+
+            if (_hIcon == IntPtr.Zero)
             {
-                 Debug.WriteLine($"EXCEPTION loading icon: {ex.Message}");
-                 _hIcon = IntPtr.Zero;
+                int error = Marshal.GetLastWin32Error();
+                Debug.WriteLine($"ERROR: Failed to load tray icon. Error code: {error}");
+                // Optionally, try loading a default system icon as fallback
             }
         }
 
