@@ -112,6 +112,20 @@ public sealed class UsageLedgerTests : LedgerFixture
     }
 
     [TestMethod]
+    public void ToString_ListRow_NamesAppAndDuration()
+    {
+        var row = new AppUsageRecord
+        {
+            ProcessName = "msedge",
+            ApplicationName = "Microsoft Edge",
+            IsAggregate = true,
+            _accumulatedDuration = new TimeSpan(1, 2, 3)
+        };
+
+        Assert.AreEqual("Microsoft Edge, 1h 2m 3s", row.ToString());
+    }
+
+    [TestMethod]
     public async Task Enqueue_BusyLedger_CommitsFailedHeadBeforeNextOffer()
     {
         using var db = OpenDatabase();
