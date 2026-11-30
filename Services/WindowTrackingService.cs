@@ -311,6 +311,22 @@ namespace ScreenTimeTracker.Services
             }
         }
 
+        private (AppUsageRecord Record, DateTime Start, TaskCompletionSource<UsageSlice?> Completion)? _reportingVisit;
+
+        internal UsageReportSnapshot.LiveVisit? CaptureLiveVisit(DateTime today)
+        {
+            lock (_lockObject)
+            {
+                var record = _idleRecord ?? _currentRecord;
+                if (record == null || !record.IsFromDate(today)) return null;
+
+                if (_reportingVisit is not { } visit || !ReferenceEquals(visit.Record, record) || visit.Start != record.StartTime)
+                    _reportingVisit = visit = (record, record.StartTime, new(TaskCreationOptions.RunContinuationsAsynchronously));
+
+                return new(record.CreateSnapshot(), visit.Completion.Task);
+            }
+        }
+
         private void PublishUsageRecord(AppUsageRecord record)
         {
             UsageRecordUpdated?.Invoke(this, record.CreateSnapshot());
@@ -321,30 +337,36 @@ namespace ScreenTimeTracker.Services
             var startTime = FinalizeCompletedDays(record, endTime);
             if (startTime != record.StartTime && startTime == endTime) return;
 
-            var duration = FinalizeSegment(record, startTime, endTime);
+            var slice = FinalizeSegment(record, startTime, endTime);
             var ended = record.CreateSnapshot();
             ended.StartTime = startTime;
             ended.Date = startTime.Date;
             ended.IsFocused = false;
             ended.EndTime = endTime;
-            ended._accumulatedDuration = duration;
+            ended._accumulatedDuration = slice?.Duration ?? TimeSpan.Zero;
+            if (slice?.Duration.TotalMilliseconds >= 1) ended.FinalizedForReport = slice;
             UsageRecordUpdated?.Invoke(this, ended);
         }
 
-        private TimeSpan FinalizeSegment(AppUsageRecord record, DateTime startTime, DateTime endTime)
+        private UsageSlice? FinalizeSegment(AppUsageRecord record, DateTime startTime, DateTime endTime)
         {
-            if (!UsageSlice.TryCreate(
+            UsageSlice.TryCreate(
                 record.ProcessName,
                 record.ApplicationName,
                 record.WindowTitle,
                 startTime,
                 endTime,
-                out var slice) || slice == null)
-                return TimeSpan.Zero;
+                out var slice);
 
-            if (slice.Duration.TotalMilliseconds >= 1)
+            if (_reportingVisit is { } visit && ReferenceEquals(record, visit.Record) && visit.Start == startTime)
+            {
+                _reportingVisit = null;
+                visit.Completion.SetResult(slice);
+            }
+
+            if (slice?.Duration.TotalMilliseconds >= 1)
                 UsageSliceFinalized?.Invoke(this, slice);
-            return slice.Duration;
+            return slice;
         }
 
         private DateTime FinalizeCompletedDays(AppUsageRecord record, DateTime now)

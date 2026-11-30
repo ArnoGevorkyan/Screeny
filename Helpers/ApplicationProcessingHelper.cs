@@ -17,7 +17,7 @@ namespace ScreenTimeTracker.Helpers
             
             var stableProcessName = ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName);
 
-            // Try to use the executable's ProductName as a friendly display label.
+            // Try to use the executable's ProductName, or its FileDescription for generic Windows tools, as a friendly display label.
             try
             {
                 if (record.ProcessId > 0)
@@ -27,9 +27,9 @@ namespace ScreenTimeTracker.Helpers
                     if (!string.IsNullOrWhiteSpace(modulePath))
                     {
                         var info = System.Diagnostics.FileVersionInfo.GetVersionInfo(modulePath);
-                        if (!string.IsNullOrWhiteSpace(info.ProductName))
+                        if (FriendlyName(info.ProductName, info.FileDescription) is { } name)
                         {
-                            record.ApplicationName = info.ProductName;
+                            record.ApplicationName = name;
                         }
                     }
                 }
@@ -42,6 +42,12 @@ namespace ScreenTimeTracker.Helpers
                 record.ApplicationName = stableProcessName;
             }
         }
-        
+
+        private const string GenericWindowsProductName = "Microsoft® Windows® Operating System";
+
+        internal static string? FriendlyName(string? productName, string? fileDescription) =>
+            !string.IsNullOrWhiteSpace(productName) && productName != GenericWindowsProductName ? productName
+            : !string.IsNullOrWhiteSpace(fileDescription) ? fileDescription
+            : null;
     }
 }

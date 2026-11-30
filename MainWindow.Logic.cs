@@ -104,6 +104,7 @@ namespace ScreenTimeTracker
                 if (_appWindow != null)
                 {
                     _appWindow.Closing -= AppWindow_Closing;
+                    _appWindow.Changed -= AppWindow_Changed;
                 }
 
                 // Stop services
@@ -146,8 +147,6 @@ namespace ScreenTimeTracker
         {
             try
             {
-                CleanupSystemProcesses();
-
                 _autoSaveCycleCount++;
                 if (_autoSaveCycleCount >= 12 && _databaseService != null)
                 {
@@ -165,14 +164,16 @@ namespace ScreenTimeTracker
                     });
                 }
 
+                if (!CanRefreshHistory) return;
+                CleanupSystemProcesses();
                 if (_viewModel.SelectedDate.Date == DateTime.Now.Date && _viewModel.CurrentTimePeriod == TimePeriod.Daily)
                 {
-                    LoadRecordsForDate(_viewModel.SelectedDate);
+                    ++_usageViewRevision;
+                    LoadRecordsForDate(_viewModel.SelectedDate, passive: true);
                 }
                 else
                 {
                     UpdateUsageChart();
-                    UpdateSummaryTab(_usageRecords);
                 }
             }
             catch (Exception ex)
@@ -269,7 +270,7 @@ namespace ScreenTimeTracker
 
             if ((_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) != 0) return;
 
-            if (!_trackingService.IsTracking) CleanupSystemProcesses();
+            if (!_trackingService.IsTracking && CanRefreshHistory) CleanupSystemProcesses();
             DoChartRefresh();
         }
 
@@ -282,15 +283,9 @@ namespace ScreenTimeTracker
         }
 
         // ---------------- Data loading logic ----------------
-        private void LoadRecordsForDate(DateTime date)
+        private void LoadRecordsForDate(DateTime date, bool passive = false)
         {
-            if (date > DateTime.Today) date = DateTime.Today;
-
-            _viewModel.SelectedDate = date;
-            _viewModel.SelectedEndDate = null;
-            _viewModel.IsDateRangeSelected = false;
-
-            _usageRecords.Clear();
+            bool hasPreviousView = passive && _loadedDashboardVisits != null;
 
             // Update header text (Today/Yesterday/etc.)
             if (DateDisplay != null)
@@ -304,6 +299,7 @@ namespace ScreenTimeTracker
 
             List<AppUsageRecord> records = new();
             List<AppUsageRecord>? hourlyRecords = null;
+            var evidence = new UsageReportEvidence();
             try
             {
                 switch (_viewModel.CurrentTimePeriod)
@@ -311,140 +307,109 @@ namespace ScreenTimeTracker
                     case TimePeriod.Weekly:
                         var startOfWeek = date.AddDays(-(int)date.DayOfWeek);
                         var endOfWeek   = startOfWeek.AddDays(6);
-                        records = BuildRecords(() => _databaseService!.GetRawRecordsForDateRange(startOfWeek, endOfWeek));
-
-                        var aggregatedWeekly = _databaseService?.GetAggregatedRecordsWithLive(startOfWeek, endOfWeek, _trackingService, includeLiveRecords: false) ?? new List<AppUsageRecord>();
-                        _viewModel.AggregatedRecords.Clear();
-                        foreach (var r in aggregatedWeekly) _viewModel.AggregatedRecords.Add(r);
+                        records = BuildRecords(() => _databaseService!.GetDashboardRecordsWithLive(startOfWeek, endOfWeek,
+                            UsageReportSnapshot.Capture(_trackingService, _sliceWriter, startOfWeek, endOfWeek, includeLive: false), includeAllStoredRows: true)
+                            ?? throw new InvalidOperationException("History storage is unavailable."));
                         if (DateDisplay != null) DateDisplay.Text = $"{startOfWeek:MMM d} - {endOfWeek:MMM d}";
                         SummaryTitle.Text = "Weekly Screen Time Summary";
                         AveragePanel.Visibility = Visibility.Visible;
                         break;
                     case TimePeriod.Daily:
                     default:
-                        hourlyRecords = new List<AppUsageRecord>();
-                        records = BuildRecords(() => _databaseService!.GetDetailRecordsWithLive(date, _trackingService, hourlyRecords));
-                        _viewModel.AggregatedRecords.Clear();
-                        foreach (var r in records) _viewModel.AggregatedRecords.Add(r);
+                        var report = Task.Run(() => ReadSelectedReport(date, date, isRange: false, includeLive: true, evidence)).Result
+                            ?? throw new InvalidOperationException("History storage is unavailable.");
+                        records = report.Rows!;
+                        hourlyRecords = report.Visits;
                         SummaryTitle.Text      = "Daily Screen Time Summary";
                         AveragePanel.Visibility = Visibility.Collapsed;
                         break;
                 }
 
-                if (records.Count == 0 && hourlyRecords is not { Count: > 0 } && date.Date != DateTime.Today)
-                {
-                    DispatcherQueue?.TryEnqueue(async () =>
-                    {
-                        if (Content != null)
-                        {
-                            var dlg = new ContentDialog
-                            {
-                                Title = "No Data Available",
-                                Content = $"No usage data found for {DateDisplay?.Text ?? "the selected date"}.",
-                                CloseButtonText = "OK",
-                                XamlRoot = Content.XamlRoot
-                            };
+                PublishReportRows(records, evidence, isRange: false);
 
-                            // Snap immediately to today *before* showing the dialog so live data is displayed under the correct day even if the user never presses OK.
-                            if (date.Date != DateTime.Today)
-                            {
-                                _viewModel.SelectedDate = DateTime.Today;
-                                _viewModel.SelectedEndDate = null;
-                                _viewModel.IsDateRangeSelected = false;
-
-                                UpdateDatePickerButtonText(); // defined in UI partial
-                                LoadRecordsForDate(DateTime.Today);
-                            }
-
-                            await dlg.ShowAsync();
-                        }
-                    });
-                }
-
-                foreach (var rec in records.OrderByDescending(r => r.Duration))
-                {
-                    rec.LoadAppIconIfNeeded();
-                    _usageRecords.Add(rec);
-                }
-
-                CleanupSystemProcesses();
-
-                DispatcherQueue?.TryEnqueue(() =>
-                {
-                    // Binding handles ItemsSource updates
-                    _isReloading = false;
-                });
-
-                UpdateSummaryTab(_usageRecords.ToList());
-                UpdateChartViewMode(hourlyRecords);
+                if (hasPreviousView) UpdateUsageChart(hourlyRecords ?? records);
+                else UpdateChartViewMode(hourlyRecords ?? records);
+                ShowHistory(HistoryState.Ready);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Error loading records: {ex.Message}");
-                DispatcherQueue?.TryEnqueue(async () =>
+                if (hasPreviousView)
                 {
-                    if (Content != null)
-                    {
-                        var dlg = new ContentDialog
-                        {
-                            Title = "Error Loading Data",
-                            Content = $"Failed to load screen time data: {ex.Message}",
-                            CloseButtonText = "OK",
-                            XamlRoot = Content.XamlRoot
-                        }; await dlg.ShowAsync();
-                    }
-                });
+                    RestoreCachedDashboard();
+                    return;
+                }
+                ShowHistory(HistoryState.Failed);
             }
         }
 
         // ---------------- Date range loading logic ----------------
-        private void LoadRecordsForDateRange(DateTime startDate, DateTime endDate)
+        private void LoadRecordsForDateRange(DateTime startDate, DateTime endDate, bool restoring = false)
         {
-            // Ensure valid input range
-            if (startDate > endDate)
-            {
-                var temp = startDate;
-                startDate = endDate;
-                endDate   = temp;
-            }
-
-            _viewModel.SelectedDate = startDate;
-            _viewModel.SelectedEndDate = endDate;
-            _viewModel.IsDateRangeSelected = true;
-            _usageRecords.Clear();
-
             try
             {
-                // Use raw records rather than per-process aggregates so the daily chart gets correct totals
-                var records = BuildRecords(() => _databaseService!.GetRawRecordsForDateRange(startDate, endDate));
-
-                // For list view we want the granular list (allRecords)
-                foreach (var rec in records.OrderByDescending(r => r.Duration))
-                {
-                    rec.LoadAppIconIfNeeded();
-                    _usageRecords.Add(rec);
-                }
-
-                // Build aggregated list for summary tab and average
-                var aggregated = _databaseService?.GetAggregatedRecordsWithLive(startDate, endDate, _trackingService, includeLiveRecords: false) ?? new List<AppUsageRecord>();
-
-                // Update UI helpers
-                CleanupSystemProcesses();
-                UpdateAveragePanel(aggregated, startDate, endDate);
-                UpdateViewModeAndChartForDateRange(startDate, endDate, aggregated);
-                _isReloading = false;
-
-                // Publish aggregated list to ViewModel
-                _viewModel.AggregatedRecords.Clear();
-                foreach (var rec in aggregated) _viewModel.AggregatedRecords.Add(rec);
+                var evidence = new UsageReportEvidence();
+                var report = Task.Run(() => ReadSelectedReport(startDate, endDate, isRange: true, includeLive: restoring, evidence)).Result
+                    ?? throw new InvalidOperationException("History storage is unavailable.");
+                PublishReportRows(report.Rows!, evidence, isRange: true);
+                UpdateViewModeAndChartForDateRange(report.Visits);
+                ShowHistory(HistoryState.Ready);
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"Error loading records for date range: {ex.Message}");
-                ShowErrorDialog($"Failed to load screen time data: {ex.Message}");
+                if (restoring && _loadedDashboardVisits != null)
+                {
+                    RestoreCachedDashboard();
+                    return;
+                }
+                ShowHistory(HistoryState.Failed);
+            }
+        }
+
+        private (List<AppUsageRecord>? Rows, List<AppUsageRecord> Visits)? ReadSelectedReport(
+            DateTime start, DateTime end, bool isRange, bool includeLive, UsageReportEvidence evidence, bool onlyListIfMissing = false)
+        {
+            if (_databaseService is not { } database) return null;
+            var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, end, includeLive, evidence);
+            List<AppUsageRecord> visits = [];
+            var records = isRange
+                ? database.GetDashboardRecordsWithLive(start, end, snapshot, includeAllStoredRows: true, onlyListIfMissing: onlyListIfMissing)
+                : database.GetDetailRecordsWithLive(start, snapshot, visits, requireHistory: true, onlyListIfMissing: onlyListIfMissing);
+            if (isRange && records == null) return null;
+            if (onlyListIfMissing && !evidence.HasMissing)
+                return (null, isRange ? records! : visits);
+            if (records == null) return null;
+            if (isRange)
+                foreach (var record in records)
+                    ApplicationProcessingHelper.ProcessApplicationRecord(record);
+            return (records, isRange ? records.Select(record => record.CreateSnapshot()).ToList() : visits);
+        }
+
+        private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange)
+        {
+            _usageRecords.Clear();
+            foreach (var record in records.Where(r => !isRange || r.Id == 0 || r.EndTime.HasValue).OrderByDescending(r => r.Duration))
+            {
+                if (isRange && record.Id == 0 && record.IsFocused)
+                {
+                    record.EndTime = null;
+                    record.SetFocus(true);
+                }
+                record.LoadAppIconIfNeeded();
+                _usageRecords.Add(record);
             }
 
-            DispatcherQueue?.TryEnqueue(() => { _isReloading = false; });
+            CleanupSystemProcesses();
+            _unconfirmedReportSlices.Clear();
+            _terminalReportSlices.Clear();
+            _listedOpenVisit = evidence.ListedOpenVisit;
+            foreach (var row in _usageRecords)
+            {
+                if (row.PendingReportKeys is not { } keys) continue;
+                _unconfirmedReportSlices.UnionWith(keys);
+                row.PendingReportKeys = null;
+            }
         }
 
         /// <summary>
@@ -478,66 +443,6 @@ namespace ScreenTimeTracker
                 total += span.End - span.Start;
 
             return total;
-        }
-
-        // ---------------- Helper: Load single-day records without UI refresh ----------------
-        private List<AppUsageRecord> LoadRecordsForSpecificDay(DateTime date, bool updateUI = true)
-        {
-            if (_databaseService == null)
-            {
-                System.Diagnostics.Debug.WriteLine("ERROR: _databaseService is null in LoadRecordsForSpecificDay. Returning empty list.");
-                return new List<AppUsageRecord>();
-            }
-
-            try
-            {
-                System.Diagnostics.Debug.WriteLine($"Loading records for specific day: {date:yyyy-MM-dd}");
-
-                var hourlyRecords = updateUI && _viewModel.CurrentChartViewMode == ChartViewMode.Hourly
-                    ? new List<AppUsageRecord>()
-                    : null;
-                var records = BuildRecords(() => _databaseService.GetDetailRecordsWithLive(date, _trackingService, hourlyRecords));
-
-                if (!updateUI)
-                    return records;
-
-                _viewModel.SelectedDate = date;
-                _viewModel.SelectedEndDate = null;
-                _viewModel.IsDateRangeSelected = false;
-
-                _usageRecords.Clear();
-
-                _isReloading = true;
-
-                foreach (var r in records.OrderByDescending(r => r.Duration))
-                {
-                    r.LoadAppIconIfNeeded();
-                    _usageRecords.Add(r);
-                }
-
-                // Refresh UI elements on dispatcher
-                DispatcherQueue?.TryEnqueue(() =>
-                {
-                    if (_disposed) return;
-
-                    if (UsageListView != null)
-                    {
-                        UsageListView.ItemsSource = null;
-                        UsageListView.ItemsSource = _usageRecords;
-                    }
-
-                    UpdateUsageChart(hourlyRecords);
-                    UpdateSummaryTab(_usageRecords.ToList());
-                    _isReloading = false;
-                });
-
-                return records;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error in LoadRecordsForSpecificDay: {ex.Message}");
-                return new List<AppUsageRecord>();
-            }
         }
 
         // ---------------- Utility helpers (non-UI) ----------------

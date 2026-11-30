@@ -26,8 +26,10 @@ namespace ScreenTimeTracker.Models
         public IntPtr WindowHandle { get; set; }
         public bool IsFocused { get; set; }
         public string ApplicationName { get; set; } = string.Empty;
+        public string DisplayName => ApplicationProcessingHelper.FriendlyName(ApplicationName, null) ?? ProcessName;
         public DateTime Date { get; set; }
         public DateTime? LastUpdated { get; set; }
+        internal UsageSlice? FinalizedForReport { get; set; }
         
 #if !UNIT_TEST
         private BitmapImage? _appIcon;
@@ -81,6 +83,7 @@ namespace ScreenTimeTracker.Models
         private DateTime _lastFocusTime;
         private bool _durationIsSnapshot;
         internal bool IsAggregate { get; init; }
+        internal List<StoredUsageSliceKey>? PendingReportKeys { get; set; }
         internal static readonly TimeSpan MaxVisitDuration = TimeSpan.FromHours(16);
 
         internal static TimeSpan BoundVisitDuration(TimeSpan duration) =>
@@ -134,6 +137,8 @@ namespace ScreenTimeTracker.Models
         }
 
         public string FormattedStartTime => StartTime.ToString("HH:mm");
+
+        public override string ToString() => $"{DisplayName}, {FormattedDuration}";
 
         public bool IsFromDate(DateTime date)
         {
@@ -205,25 +210,6 @@ namespace ScreenTimeTracker.Models
             };
         }
 
-        public void MergeWith(AppUsageRecord other)
-        {
-            if (other.EndTime.HasValue)
-            {
-                // Add the duration of the other record
-                var otherDuration = other.EndTime.Value - other.StartTime;
-                _accumulatedDuration += otherDuration;
-
-                // Keep tracking from the latest point
-                if (!EndTime.HasValue)
-                {
-                    StartTime = other.EndTime.Value;
-                    _lastFocusTime = StartTime;
-                }
-                
-                NotifyPropertyChanged(nameof(Duration));
-                NotifyPropertyChanged(nameof(FormattedDuration));
-            }
-        }
 
 
 

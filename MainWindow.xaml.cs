@@ -119,6 +119,7 @@ namespace ScreenTimeTracker
         private bool _isChartDirty = false; // set by events; consumed by unified timer
         private bool _isReloading = false;  // true while usage records are being regenerated
         private int _tickCount = 0; // unified tick counter for all periodic tasks
+        private bool _resetInProgress;
 
         public MainWindow()
         {
@@ -166,11 +167,6 @@ namespace ScreenTimeTracker
             _trackingService.UsageSliceFinalized += TrackingService_UsageSliceFinalized;
             
 
-            // Handle window closing
-            this.Closed += (sender, args) =>
-            {
-                Dispose();
-            };
 
             // In WinUI 3, use a loaded handler directly in the constructor
             FrameworkElement root = (FrameworkElement)Content;
@@ -203,14 +199,6 @@ namespace ScreenTimeTracker
             _viewModel.OnPickDateRequested         += (_, __) =>
             {
                 _datePickerPopup?.ShowDatePicker(DatePickerButton, _viewModel.SelectedDate, _viewModel.SelectedEndDate, _viewModel.IsDateRangeSelected);
-            };
-            _viewModel.OnToggleViewModeRequested   += (_, __) =>
-            {
-                if (_viewModel.CurrentChartViewMode == ChartViewMode.Hourly)
-                    _viewModel.CurrentChartViewMode = ChartViewMode.Daily;
-                else
-                    _viewModel.CurrentChartViewMode = ChartViewMode.Hourly;
-                DoChartRefresh();
             };
 
         }
@@ -383,7 +371,6 @@ namespace ScreenTimeTracker
             }
 
             SetUpUiElements();
-            CheckFirstRun();
 
             _viewModel.SelectedDate = DateTime.Today;
             _viewModel.CurrentTimePeriod = TimePeriod.Daily;
@@ -394,29 +381,12 @@ namespace ScreenTimeTracker
                 DateDisplay.Text = "Today";
             }
 
-            LoadRecordsForDate(_viewModel.SelectedDate);
-
             if (UsageListView != null && UsageListView.ItemsSource == null)
             {
                 UsageListView.ItemsSource = _usageRecords;
             }
 
             CleanupSystemProcesses();
-
-            _viewModel.CurrentChartViewMode = ChartViewMode.Hourly;
-
-            DispatcherQueue?.TryEnqueue(() =>
-            {
-                if (ViewModeLabel != null)
-                {
-                    ViewModeLabel.Text = "Hourly View";
-                }
-
-                if (ViewModePanel != null)
-                {
-                    ViewModePanel.Visibility = Visibility.Collapsed;
-                }
-            });
 
             RegisterPowerNotifications();
 
@@ -426,6 +396,8 @@ namespace ScreenTimeTracker
             _trayIconHelper?.AddIcon(trayTooltip);
 
             SetTrackingRequested(true);
+            _appWindow.Changed += AppWindow_Changed;
+            UpdateDashboardVisibility();
 
             if (App.StartedFromWindowsStartup)
             {
@@ -508,299 +480,50 @@ namespace ScreenTimeTracker
 
         // SetUpUiElements implementation moved to MainWindow.UI.cs
 
-        // New method to handle initialization after window is loaded
-        private void CheckFirstRun()
-        {
-            // Welcome message has been removed as requested
-            System.Diagnostics.Debug.WriteLine("First run check - welcome message disabled");
-        }
-
         // Event handlers for DatePickerPopup events
-        private void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate)
+        private async void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate)
         {
-            try
-            {
-                System.Diagnostics.Debug.WriteLine($"DatePickerPopup_SingleDateSelected: Selected date: {selectedDate:yyyy-MM-dd}, CurrentTimePeriod: {_viewModel.CurrentTimePeriod}");
-                
-                _viewModel.SelectedDate = selectedDate;
-                _viewModel.SelectedEndDate = null;
-                _viewModel.IsDateRangeSelected = false;
-                
-                // Update button text
-                UpdateDatePickerButtonText();
-                
-                // Special handling for Today vs. other days
-                var today = DateTime.Today;
-                if (_viewModel.SelectedDate == today)
-                {
-                    System.Diagnostics.Debug.WriteLine("Switching to Today view");
-                    
-                    // For "Today", use the current tracking settings
-                    _viewModel.CurrentTimePeriod = TimePeriod.Daily;
-                    _viewModel.CurrentChartViewMode = ChartViewMode.Hourly;
-                    
-                    // --- REVISED: Load data safely on UI thread using async/await --- 
-                    DispatcherQueue.TryEnqueue(async () => { // Make lambda async
-                        try
-                        {
-                            // Update view mode UI first
-                            if (ViewModeLabel != null) ViewModeLabel.Text = "Hourly View";
-                            if (ViewModePanel != null) ViewModePanel.Visibility = Visibility.Collapsed;
-                            
-                            // Show loading indicator
-                            if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Visible;
-
-                            // Short delay to allow UI to update (render loading indicator)
-                            await Task.Delay(50); 
-
-                            // Load data directly on UI thread
-                            LoadRecordsForDate(_viewModel.SelectedDate);
-
-                            // Hide loading indicator AFTER loading is done
-                            if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Collapsed;
-                            
-                             System.Diagnostics.Debug.WriteLine("Today view loaded successfully on UI thread.");
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Error loading/updating UI for Today view: {ex.Message}");
-                            // Hide loading indicator in case of error
-                            if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Collapsed;
-                            // Optionally show error dialog
-                        }
-                    });
-                    // --- END REVISED --- 
-                }
-                else // Handle selection of other single dates
-                {
-                   // ... (Existing logic for other single dates, keep similar async pattern if needed) ...
-                    // Ensure we switch to Daily period when selecting a single past date
-                    _viewModel.CurrentTimePeriod = TimePeriod.Daily;
-                    
-                    // --- REVISED: Load data safely on UI thread using async/await --- 
-                    DispatcherQueue.TryEnqueue(async () => { // Make lambda async
-                        try
-                        {
-                            // Show loading indicator
-                            if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Visible;
-                            
-                            // Short delay to allow UI to update
-                            await Task.Delay(50); 
-                            
-                            // Load the data directly on UI thread
-                            LoadRecordsForDate(_viewModel.SelectedDate);
-                            
-                            // Hide loading indicator AFTER loading is done
-                            if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Collapsed;
-
-                            System.Diagnostics.Debug.WriteLine("Past date view loaded successfully on UI thread.");
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Error loading/updating UI for past date view: {ex.Message}");
-                            // Hide loading indicator in case of error
-                            if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Collapsed;
-                            // Optionally show error dialog
-                        }
-                    });
-                     // --- END REVISED --- 
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error in DatePickerPopup_SingleDateSelected: {ex.Message}");
-            }
+            await LoadSelectedUsageAsync(selectedDate.Date <= DateTime.Today ? selectedDate.Date : DateTime.Today, null);
         }
-        
-        private void DatePickerPopup_DateRangeSelected(object? sender, (DateTime Start, DateTime End) dateRange)
+
+        private async void DatePickerPopup_DateRangeSelected(object? sender, (DateTime Start, DateTime End) dateRange)
         {
+            var today = DateTime.Today;
+            var start = dateRange.Start.Date <= today ? dateRange.Start.Date : today;
+            var end = dateRange.End.Date <= today ? dateRange.End.Date : today;
+            if (start > end) start = end.AddDays(-1);
+
+            await LoadSelectedUsageAsync(start, end);
+        }
+
+        private async Task LoadSelectedUsageAsync(DateTime start, DateTime? end)
+        {
+            if (_disposed) return;
+
+            var revision = InvalidateUsageView();
             try
             {
-                // Validate date range
-                var today = DateTime.Today;
-                var start = dateRange.Start;
-                var end = dateRange.End;
-                
-                // Ensure dates aren't in the future and are valid
-                if (start > today)
-                {
-                    System.Diagnostics.Debug.WriteLine($"WARNING: Future start date ({start:yyyy-MM-dd}) corrected to today");
-                    start = today;
-                }
-                
-                if (end > today)
-                {
-                    System.Diagnostics.Debug.WriteLine($"WARNING: Future end date ({end:yyyy-MM-dd}) corrected to today");
-                    end = today;
-                }
-                
-                // Ensure start date isn't after end date
-                if (start > end)
-                {
-                    System.Diagnostics.Debug.WriteLine($"WARNING: Start date ({start:yyyy-MM-dd}) is after end date ({end:yyyy-MM-dd})");
-                    start = end.AddDays(-1); // Make start date 1 day before end date
-                }
-                
+                ShowHistory(HistoryState.Loading);
                 _viewModel.SelectedDate = start;
                 _viewModel.SelectedEndDate = end;
-            _viewModel.IsDateRangeSelected = true;
-            
-            // Update button text
-            UpdateDatePickerButtonText();
-            
-            // For Last 7 days, ensure we're in Weekly time period and force Daily view
-                bool isLast7Days = (_viewModel.SelectedDate == today.AddDays(-6) && _viewModel.SelectedEndDate == today);
-                
-                bool isLast30Days = (_viewModel.SelectedDate == today.AddDays(-29) && _viewModel.SelectedEndDate == today);
-                bool isThisMonth = (_viewModel.SelectedDate == new DateTime(today.Year, today.Month, 1) && _viewModel.SelectedEndDate == today);
-                
-                if (isLast7Days)
-            {
-                _viewModel.CurrentTimePeriod = TimePeriod.Weekly;
-                _viewModel.CurrentChartViewMode = ChartViewMode.Daily;
-                
-                // Update view mode label and hide toggle panel
-                DispatcherQueue.TryEnqueue(async () => {
-                    try
-                    {
-                        // Update UI first
-                        if (ViewModeLabel != null)
-                        {
-                            ViewModeLabel.Text = "Daily View";
-                        }
-                        
-                        // Hide the view mode panel (user can't change the view)
-                        if (ViewModePanel != null)
-                        {
-                            ViewModePanel.Visibility = Visibility.Collapsed;
-                        }
-                        
-                        // Show loading indicator
-                        if (LoadingIndicator != null)
-                        {
-                            LoadingIndicator.Visibility = Visibility.Visible;
-                        }
-                        
-                        // Short delay to allow UI to update
-                        await Task.Delay(50);
-                        
-                            try
-                            {
-                        // Load the data directly on UI thread
-                        LoadRecordsForDateRange(_viewModel.SelectedDate, _viewModel.SelectedEndDate.Value);
-                        
-                                System.Diagnostics.Debug.WriteLine("Last 7 days view loaded successfully on UI thread");
-                            }
-                            catch (Exception loadEx)
-                            {
-                                System.Diagnostics.Debug.WriteLine($"Error loading records for Last 7 days: {loadEx.Message}");
-                                System.Diagnostics.Debug.WriteLine(loadEx.StackTrace);
-                            }
-                            finally
-                            {
-                                // Hide loading indicator AFTER loading attempt, regardless of success
-                        if (LoadingIndicator != null)
-                        {
-                            LoadingIndicator.Visibility = Visibility.Collapsed;
-                        }
-                            }
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"Error loading/updating UI for Last 7 days view: {ex.Message}");
-                            System.Diagnostics.Debug.WriteLine(ex.StackTrace);
-                            
-                        // Hide loading indicator in case of error
-                        if (LoadingIndicator != null)
-                        {
-                            LoadingIndicator.Visibility = Visibility.Collapsed;
-                        }
-                    }
-                });
-            }
-            else if (isLast30Days || isThisMonth)
-            {
-                // Treat as custom range
-                _viewModel.CurrentTimePeriod = TimePeriod.Custom;
-                _viewModel.CurrentChartViewMode = ChartViewMode.Daily;
-                DispatcherQueue.TryEnqueue(async () => {
-                    try
-                    {
-                        if (ViewModeLabel != null) ViewModeLabel.Text = "Daily View";
-                        if (ViewModePanel != null) ViewModePanel.Visibility = Visibility.Collapsed;
+                _viewModel.IsDateRangeSelected = end.HasValue;
+                UpdateDatePickerButtonText();
+                _viewModel.CurrentTimePeriod = end.HasValue ? TimePeriod.Weekly : TimePeriod.Daily;
+                _viewModel.CurrentChartViewMode = end.HasValue ? ChartViewMode.Daily : ChartViewMode.Hourly;
+                AveragePanel.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
 
-                        if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Visible;
-                        await Task.Delay(50);
-
-                        LoadRecordsForDateRange(_viewModel.SelectedDate, _viewModel.SelectedEndDate.Value);
-
-                        if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Collapsed;
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"Error loading records for custom preset: {ex.Message}");
-                        if (LoadingIndicator != null) LoadingIndicator.Visibility = Visibility.Collapsed;
-                    }
-                });
-            }
-            else
-            {
-                    // Similar pattern for other date ranges
-                // Load records for the date range - use DispatcherQueue to allow UI to update first
-                DispatcherQueue.TryEnqueue(async () => {
-                    try
-                    {
-                        // Show loading indicator
-                        if (LoadingIndicator != null)
-                        {
-                            LoadingIndicator.Visibility = Visibility.Visible;
-                        }
-                        
-                        // Short delay to allow UI to update
-                        await Task.Delay(50);
-                        
-                            try
-                            {
-                        // Load the data directly on UI thread
-                        LoadRecordsForDateRange(_viewModel.SelectedDate, _viewModel.SelectedEndDate.Value);
-                        
-                                System.Diagnostics.Debug.WriteLine("Date range view loaded successfully on UI thread");
-                            }
-                            catch (Exception loadEx)
-                            {
-                                System.Diagnostics.Debug.WriteLine($"Error loading records for date range: {loadEx.Message}");
-                                System.Diagnostics.Debug.WriteLine(loadEx.StackTrace);
-                            }
-                            finally
-                            {
-                        // Hide loading indicator
-                        if (LoadingIndicator != null)
-                        {
-                            LoadingIndicator.Visibility = Visibility.Collapsed;
-                        }
-                            }
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"Error loading/updating UI for date range view: {ex.Message}");
-                            System.Diagnostics.Debug.WriteLine(ex.StackTrace);
-                            
-                        // Hide loading indicator in case of error
-                        if (LoadingIndicator != null)
-                        {
-                            LoadingIndicator.Visibility = Visibility.Collapsed;
-                        }
-                    }
-                });
-                }
+                await Task.Delay(50);
+                if (IsCurrentUsageView(revision) && IsDashboardVisible)
+                    LoadCurrentSelection(restoring: false);
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Critical error in DatePickerPopup_DateRangeSelected: {ex.Message}");
-                System.Diagnostics.Debug.WriteLine(ex.StackTrace);
+                if (IsCurrentUsageView(revision))
+                    ShowHistory(HistoryState.Failed);
+                System.Diagnostics.Debug.WriteLine($"Error loading selected usage: {ex.Message}");
             }
         }
-        
+
         internal void ShowFromRelaunch()
         {
             if (_disposed || _exitCommitted)
@@ -816,6 +539,7 @@ namespace ScreenTimeTracker
             _appWindow.Show();
             Activate();
             SetForegroundWindow(_hWnd);
+            UpdateDashboardVisibility();
         }
 
         // Event Handlers for Tray Icon Clicks
@@ -827,20 +551,7 @@ namespace ScreenTimeTracker
             {
                 try
                 {
-                    if (_appWindow != null)
-                    {
-                        // Show the window
-                        _appWindow.Show();
-                        
-                        // If the window was started hidden, we need to activate it to bring it to the foreground
-                        this.Activate();
-                        
-                        Debug.WriteLine("Window shown and activated from tray icon");
-                    }
-                    else
-                    {
-                        Debug.WriteLine("AppWindow is null, cannot show window from tray");
-                    }
+                    ShowFromRelaunch();
                 }
                 catch (Exception ex)
                 {                    
@@ -899,62 +610,95 @@ namespace ScreenTimeTracker
 
         private async void OnResetDataRequested(object? sender, EventArgs e)
         {
-            if (_disposed) return;
-
-            var confirm = new ContentDialog
-            {
-                Title             = "Erase all screen-time data?",
-                Content           = "This permanently deletes every recorded session.",
-                PrimaryButtonText = "Delete",
-                CloseButtonText   = "Cancel",
-                DefaultButton     = ContentDialogButton.Close,
-                XamlRoot          = this.Content?.XamlRoot
-            };
-
-            var res = await confirm.ShowAsync();
-            if (res != ContentDialogResult.Primary || _disposed ||
+            if (_disposed || _resetInProgress ||
                 (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0) return;
 
+            _resetInProgress = true;
             try
             {
-                bool ok;
+                ShowFromRelaunch();
+                var xamlRoot = await WaitForResetXamlRootAsync();
+                if (xamlRoot == null || _disposed ||
+                    (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0) return;
+
+                var res = await new ContentDialog
+                {
+                    Title = "Erase all screen-time data?",
+                    Content = "This permanently deletes every recorded session.",
+                    PrimaryButtonText = "Delete",
+                    CloseButtonText = "Cancel",
+                    DefaultButton = ContentDialogButton.Close,
+                    XamlRoot = xamlRoot
+                }.ShowAsync();
+                if (res != ContentDialogResult.Primary || _disposed ||
+                    (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0) return;
+
+                var result = new ContentDialog
+                {
+                    CloseButtonText = "OK",
+                    XamlRoot = xamlRoot
+                };
                 try
                 {
-                    SetTrackingPauseReason(TrackingPauseReason.Resetting, true);
-                    ok = _sliceWriter.Reset();
-
-                    if (ok)
+                    bool ok;
+                    try
                     {
-                        _usageGeneration++;
-                        _usageRecords?.Clear();
-                        _viewModel?.AggregatedRecords?.Clear();
-                        UpdateUsageChart(new List<AppUsageRecord>());
-                        UpdateSummaryTab();
+                        SetTrackingPauseReason(TrackingPauseReason.Resetting, true);
+                        ok = _sliceWriter.Reset();
+
+                        if (ok)
+                        {
+                            InvalidateUsageView();
+                            _usageRecords.Clear();
+                            UpdateChartViewMode(new List<AppUsageRecord>());
+                            ShowHistory(HistoryState.Ready);
+                        }
                     }
+                    finally
+                    {
+                        SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
+                    }
+
+                    result.Title = ok ? "Data deleted" : "Deletion failed";
+                    result.Content = ok ? "All records were removed." : "Could not clear the database.";
                 }
-                finally
+                catch (Exception ex)
                 {
-                    SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
+                    Debug.WriteLine($"Error wiping database: {ex.Message}");
+                    result.Title = "Error";
+                    result.Content = $"Could not delete data: {ex.Message}";
                 }
 
-                await new ContentDialog
-                {
-                    Title           = ok ? "Data deleted" : "Deletion failed",
-                    Content         = ok ? "All records were removed." : "Could not clear the database.",
-                    CloseButtonText = "OK",
-                    XamlRoot        = this.Content?.XamlRoot
-                }.ShowAsync();
+                if (!_disposed) await result.ShowAsync();
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error wiping database: {ex.Message}");
-                await new ContentDialog
-                {
-                    Title           = "Error",
-                    Content         = $"Could not delete data: {ex.Message}",
-                    CloseButtonText = "OK",
-                    XamlRoot        = this.Content?.XamlRoot
-                }.ShowAsync();
+                Debug.WriteLine($"Could not show Reset dialog: {ex.Message}");
+            }
+            finally
+            {
+                _resetInProgress = false;
+            }
+        }
+
+        private async Task<XamlRoot?> WaitForResetXamlRootAsync()
+        {
+            if (_disposed || Content is not FrameworkElement root) return null;
+            if (root.XamlRoot is { } xamlRoot) return xamlRoot;
+
+            var ready = new TaskCompletionSource<XamlRoot?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnLoaded(object sender, RoutedEventArgs e) => ready.TrySetResult(root.XamlRoot);
+            void OnClosed(object sender, WindowEventArgs e) => ready.TrySetResult(null);
+            root.Loaded += OnLoaded;
+            Closed += OnClosed;
+            try
+            {
+                return await ready.Task;
+            }
+            finally
+            {
+                root.Loaded -= OnLoaded;
+                Closed -= OnClosed;
             }
         }
 

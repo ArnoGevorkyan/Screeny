@@ -31,7 +31,6 @@ namespace ScreenTimeTracker.Helpers
         private readonly AppWindow _appWindow;
         private readonly OverlappedPresenter? _presenter;
         private readonly IntPtr _windowHandle;
-        private bool _isMaximized = false;
 
         /// <summary>
         /// Initializes a new instance of the WindowControlHelper class
@@ -143,43 +142,6 @@ namespace ScreenTimeTracker.Helpers
             }
         }
 
-        /// <summary>
-        /// Minimizes the window
-        /// </summary>
-        public void MinimizeWindow()
-        {
-            if (_presenter != null)
-            {
-                _presenter.Minimize();
-            }
-        }
-
-        /// <summary>
-        /// Maximizes the window if it's not maximized, or restores it if it is
-        /// </summary>
-        public void MaximizeOrRestoreWindow()
-        {
-            if (_presenter == null) return;
-
-            if (_isMaximized)
-            {
-                _presenter.Restore();
-                _isMaximized = false;
-            }
-            else
-            {
-                _presenter.Maximize();
-                _isMaximized = true;
-            }
-        }
-
-        /// <summary>
-        /// Closes the window
-        /// </summary>
-        public void CloseWindow()
-        {
-            _window.Close();
-        }
 
         /// <summary>
         /// Gets a scale adjustment factor based on the system DPI

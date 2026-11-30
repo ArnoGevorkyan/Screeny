@@ -1,0 +1,300 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Models;
+using ScreenTimeTracker.Services;
+using SQLitePCL;
+using ScreenTimeTracker.Tests;
+using System.Threading.Channels;
+
+namespace ScreenTimeTracker.Ledger.Tests;
+
+[TestClass]
+[DoNotParallelize]
+public sealed class UsageLedgerRecoveryTests : LedgerFixture
+{
+    [TestMethod]
+    public async Task Enqueue_ReadOnlyPooledHandle_CommitsHeadOnOriginalLedgerBeforeReplay()
+    {
+        if (!OperatingSystem.IsWindows())
+            Assert.Inconclusive("Requires Windows file sharing and SQLite's Windows file identity.");
+
+        var seed = CreateSlice("fixture-seed", Start, 4);
+        using (var setup = OpenDatabase())
+            Assert.AreEqual(PersistenceResult.Saved, setup.SaveSliceWithResult(seed));
+        using var db = OpenDatabase();
+        var seeded = ReadRows();
+        Assert.HasCount(1, seeded);
+        SqliteConnection.ClearAllPools();
+
+        var pooled = new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = true
+        }.ToString();
+        using (File.Open(DatabasePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Assert.AreEqual(1, ReadOnly(pooled), "The sharing restriction did not prime a read-only connection.");
+
+        Assert.AreEqual(1, ReadOnly(pooled), "Unverified: the pooled connection was writable after release.");
+        Assert.AreEqual(0, ReadOnly(new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false
+        }.ToString()), "Unverified: a fresh connection could not open the original ledger for writing.");
+
+        var firstHealth = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drainedHealth = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writer = new UsageSliceWriter(db, (health, drained, _) =>
+        {
+            firstHealth.TrySetResult(health);
+            if (drained)
+                drainedHealth.TrySetResult(health);
+        });
+        var head = CreateSlice("fixture-head", Start.AddMinutes(1), 8);
+        var fresh = CreateSlice("fixture-fresh", Start.AddMinutes(2), 5);
+        (int Pending, bool Lost) stopped;
+        try
+        {
+            writer.Enqueue(head);
+            var health = await firstHealth.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var afterDrain = await drainedHealth.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var recovered = ReadRows();
+            Assert.HasCount(2, recovered, $"First offer did not persist before replay; first health: {health}.");
+            Assert.AreEqual(seeded[0], recovered[0]);
+            Assert.AreEqual(VisitFields(head), recovered[1].Visit);
+            Assert.AreEqual(PersistenceHealthStatus.RetryableIssue, health);
+            Assert.AreEqual(PersistenceHealthStatus.Healthy, afterDrain);
+
+            writer.Enqueue(head);
+            writer.Enqueue(fresh);
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+            var final = ReadRows();
+            Assert.HasCount(3, final);
+            CollectionAssert.AreEqual(recovered, final[..2]);
+            Assert.AreEqual(VisitFields(fresh), final[2].Visit);
+        }
+        finally
+        {
+            stopped = writer.Stop();
+        }
+        Assert.AreEqual((0, false), stopped);
+    }
+
+    [TestMethod]
+    public async Task Reports_BusyVisitCommits_CountItOnceBeforeAndAfterDrain()
+    {
+        using var database = OpenDatabase();
+        var prior = CreateSlice("fixture-prior", Start.AddDays(-1), 9);
+        var seed = CreateSlice("fixture-seed", Start, 6);
+        var pending = CreateSlice("fixture-pending", Start.AddMinutes(1), 12);
+        Assert.AreEqual(PersistenceResult.Saved, database.SaveSliceWithResult(prior));
+        Assert.AreEqual(PersistenceResult.Saved, database.SaveSliceWithResult(seed));
+        var original = ReadRows();
+
+        using var locker = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Cache = SqliteCacheMode.Private,
+            Pooling = false
+        }.ToString());
+        locker.Open();
+        using var transaction = locker.BeginTransaction(deferred: false);
+        var busy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = new TaskCompletionSource<PersistenceHealthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writer = new UsageSliceWriter(database, (health, complete, _) =>
+        {
+            if (health == PersistenceHealthStatus.RetryableIssue)
+                busy.TrySetResult();
+            if (complete)
+                drained.TrySetResult(health);
+        });
+        try
+        {
+            writer.Enqueue(pending);
+            await busy.Task.WaitAsync(TimeSpan.FromSeconds(8));
+            var captured = new UsageReportSnapshot(writer.SnapshotPending(prior.Date, seed.Date), null, null);
+            Assert.HasCount(1, captured.Pending);
+            CollectionAssert.AreEqual(original, ReadRows());
+            CheckReports(captured);
+
+            transaction.Rollback();
+            Assert.AreEqual(PersistenceHealthStatus.Healthy, await drained.Task.WaitAsync(TimeSpan.FromSeconds(8)));
+            CheckReports(captured);
+            CheckReports(new(writer.SnapshotPending(prior.Date, seed.Date), null, null));
+
+            var committed = ReadRows();
+            Assert.HasCount(3, committed);
+            CollectionAssert.AreEqual(original, committed[..2]);
+            Assert.AreEqual(VisitFields(pending), committed[2].Visit);
+        }
+        finally
+        {
+            writer.Stop();
+        }
+
+        void CheckReports(UsageReportSnapshot snapshot)
+        {
+            var chart = new List<AppUsageRecord>();
+            var today = database.GetDetailRecordsWithLive(seed.Date, snapshot, chart, requireHistory: true);
+            var range = database.GetDashboardRecordsWithLive(prior.Date, seed.Date, snapshot, includeAllStoredRows: true);
+            Assert.IsNotNull(today);
+            Assert.IsNotNull(range);
+            var todayExpected = new[] { ("fixture-pending", 12d), ("fixture-seed", 6d) };
+            var rangeExpected = new[] { ("fixture-pending", 12d), ("fixture-prior", 9d), ("fixture-seed", 6d) };
+            CollectionAssert.AreEqual(todayExpected, Durations(today));
+            CollectionAssert.AreEqual(todayExpected, Durations(chart));
+            CollectionAssert.AreEqual(rangeExpected, Durations(range));
+        }
+
+        static (string, double)[] Durations(IEnumerable<AppUsageRecord> visits) =>
+            visits.OrderBy(visit => visit.ProcessName, StringComparer.Ordinal)
+                .Select(visit => (visit.ProcessName, visit.Duration.TotalSeconds)).ToArray();
+    }
+
+    [TestMethod]
+    public async Task Enqueue_SuccessUnderStickyHistoryIncomplete_ReportsNoRefusal()
+    {
+        using var database = OpenDatabase();
+        using var control = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        control.Open();
+        using var trigger = control.CreateCommand();
+        trigger.CommandText = """
+            CREATE TRIGGER refuse_fixture BEFORE INSERT ON app_usage
+            WHEN new.process_name = 'fixture-refused'
+            BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END;
+            """;
+        trigger.ExecuteNonQuery();
+
+        var completions = Channel.CreateUnbounded<(PersistenceHealthStatus Health, UsageSlice? Refused)>();
+        var writer = new UsageSliceWriter(database, (health, drained, refused) =>
+        {
+            if (drained)
+                completions.Writer.TryWrite((health, refused));
+        });
+        var rejected = CreateSlice("fixture-refused", Start, 12);
+        var accepted = CreateSlice("fixture-accepted", Start.AddMinutes(1), 8);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            writer.Enqueue(rejected);
+            var first = await completions.Reader.ReadAsync(timeout.Token);
+            Assert.AreEqual(PersistenceHealthStatus.HistoryIncomplete, first.Health);
+            Assert.AreSame(rejected, first.Refused);
+            Assert.IsTrue(writer.WasTerminallyRefused(rejected));
+
+            writer.Enqueue(accepted);
+            var second = await completions.Reader.ReadAsync(timeout.Token);
+            Assert.AreEqual(first.Health, second.Health);
+            Assert.IsNull(second.Refused);
+            Assert.IsFalse(writer.WasTerminallyRefused(accepted));
+            var rows = ReadRows();
+            Assert.HasCount(1, rows);
+            Assert.AreEqual(VisitFields(accepted), rows[0].Visit);
+        }
+        finally
+        {
+            writer.Stop();
+        }
+    }
+
+    [TestMethod]
+    public void GetDetailRecordsWithLive_StoredFriendlyNames_DisplaysThemByProcess()
+    {
+        using var db = OpenDatabase();
+        foreach (var (start, seconds) in new[] { (Start, 60), (Start.AddMinutes(5), 30) })
+        {
+            Assert.IsTrue(UsageSlice.TryCreate("msedge", "Microsoft Edge", "Fixture page", start, start.AddSeconds(seconds), out var slice));
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
+        }
+        using (var connection = new SqliteConnection($"Data Source={DatabasePath}"))
+        {
+            connection.Open();
+            using var legacy = connection.CreateCommand();
+            legacy.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused)
+                VALUES ($date, 'notepad', NULL, $start, $end, 20000, 0)
+                """;
+            legacy.Parameters.AddWithValue("$date", Start.ToString("yyyy-MM-dd"));
+            legacy.Parameters.AddWithValue("$start", Start.AddMinutes(10).ToString("o"));
+            legacy.Parameters.AddWithValue("$end", Start.AddMinutes(10).AddSeconds(20).ToString("o"));
+            legacy.ExecuteNonQuery();
+        }
+
+        var visits = new List<AppUsageRecord>();
+        var apps = db.GetDetailRecordsWithLive(Start.Date, new UsageReportSnapshot([], null, null), visits, requireHistory: true)!;
+        var range = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+
+        CollectionAssert.AreEqual(
+            new[] { "msedge Microsoft Edge 00:01:30", "notepad notepad 00:00:20" },
+            apps.Select(app => $"{app.ProcessName} {app.DisplayName} {app.Duration}").ToArray());
+        CollectionAssert.AreEqual(
+            new[] { "Microsoft Edge", "Microsoft Edge", "notepad" },
+            visits.Select(visit => visit.DisplayName).ToArray());
+        CollectionAssert.AreEqual(
+            new[] { "Microsoft Edge", "Microsoft Edge", "notepad" },
+            range.Select(visit => visit.DisplayName).ToArray());
+    }
+
+    [TestMethod]
+    public void GetDetailRecordsWithLive_LegacyGenericWindowsName_ShowsProcessName()
+    {
+        using var db = OpenDatabase();
+        Assert.IsTrue(UsageSlice.TryCreate("cmd", "Microsoft® Windows® Operating System", "Fixture shell", Start, Start.AddSeconds(30), out var slice));
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
+
+        var visits = new List<AppUsageRecord>();
+        var apps = db.GetDetailRecordsWithLive(Start.Date, new UsageReportSnapshot([], null, null), visits, requireHistory: true)!;
+        var range = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+
+        CollectionAssert.AreEqual(new[] { "cmd", "cmd", "cmd" },
+            apps.Concat(visits).Concat(range).Select(record => record.DisplayName).ToArray());
+        Assert.AreEqual("Microsoft® Windows® Operating System", range.Single().ApplicationName);
+    }
+
+    private static int ReadOnly(string connectionString)
+    {
+        using var connection = new SqliteConnection(connectionString);
+        connection.Open();
+        return raw.sqlite3_db_readonly(connection.Handle!, "main");
+    }
+
+    private static (string Process, string App, string Day, string Start, string End, long Milliseconds) VisitFields(UsageSlice slice) =>
+        (slice.ProcessName, slice.ApplicationName, slice.Date.ToString("yyyy-MM-dd"),
+         slice.StartTime.ToString("o"), slice.EndTime.ToString("o"), (long)slice.Duration.TotalMilliseconds);
+
+    private StoredVisit[] ReadRows()
+    {
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        using var query = connection.CreateCommand();
+        query.CommandText = "SELECT id, process_name, app_name, date, start_time, end_time, duration, is_focused, last_updated FROM app_usage ORDER BY id";
+        using var reader = query.ExecuteReader();
+        var rows = new List<StoredVisit>();
+        while (reader.Read())
+        {
+            Assert.IsFalse(reader.IsDBNull(5), "An open visit reached the finalized ledger.");
+            rows.Add(new StoredVisit(reader.GetInt64(0), (reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                reader.GetString(4), reader.GetString(5), reader.GetInt64(6)), reader.GetInt64(7), reader.GetString(8)));
+        }
+        return rows.ToArray();
+    }
+
+    private sealed record StoredVisit(long Id,
+        (string Process, string App, string Day, string Start, string End, long Milliseconds) Visit,
+        long IsFocused, string LastUpdated);
+}

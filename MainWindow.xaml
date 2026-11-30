@@ -16,7 +16,7 @@
     </Window.SystemBackdrop>
 
     <!-- Main container with fixed header and scrollable content -->
-    <Grid Margin="20">
+    <Grid Margin="20,20,20,0">
         <Grid.RowDefinitions>
             <!-- Fixed header area -->
             <RowDefinition Height="Auto"/>
@@ -122,13 +122,20 @@
         </Grid>
 
         <!-- SCROLLABLE CONTENT AREA -->
-        <ScrollViewer Grid.Row="3" 
-                      VerticalScrollBarVisibility="Hidden"
+        <StackPanel x:Name="HistoryStatusPanel" Grid.Row="3" Spacing="8"
+                    Margin="16,24" VerticalAlignment="Top" Visibility="Collapsed">
+            <ProgressRing x:Name="LoadingIndicator" Width="24" Height="24"
+                          IsActive="False" Visibility="Collapsed"/>
+            <TextBlock x:Name="HistoryStatus" TextWrapping="Wrap" TextAlignment="Center"
+                       AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <ScrollViewer x:Name="HistoryDashboard" Grid.Row="3"
+                      VerticalScrollBarVisibility="Auto"
                       VerticalScrollMode="Enabled"
                       HorizontalScrollBarVisibility="Disabled"
                       HorizontalScrollMode="Disabled"
                       ZoomMode="Disabled">
-            <Grid>
+            <Grid Margin="0,0,0,20">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="8"/>
@@ -196,22 +203,11 @@
                         </StackPanel>
                     </Grid>
                     
-                    <!-- Loading indicator overlay -->
-                    <ProgressRing x:Name="LoadingIndicator" 
-                                IsActive="True" 
-                                Grid.Row="1" 
-                                Width="50" 
-                                Height="50"
-                                Visibility="Collapsed"
-                                HorizontalAlignment="Center" 
-                                VerticalAlignment="Center" 
-                                Canvas.ZIndex="100"/>
-                                
                     <!-- LiveCharts Control -->
                     <lvc:CartesianChart 
                         x:Name="UsageChartLive"
                         Grid.Row="1"
-                        MinHeight="240"
+                        Height="160"
                         TooltipPosition="Top">
                     </lvc:CartesianChart>
                 </Grid>
@@ -372,11 +368,16 @@
                                            Width="24" Height="24"/>
                             </Grid>
                             
-                                <TextBlock Text="{x:Bind ProcessName}" Grid.Column="2" TextTrimming="CharacterEllipsis" HorizontalAlignment="Left"/>
+                                <TextBlock Text="{x:Bind DisplayName}" Grid.Column="2" TextTrimming="CharacterEllipsis" HorizontalAlignment="Left"/>
                                 <TextBlock Text="{x:Bind FormattedDuration, Mode=OneWay}" Grid.Column="3" HorizontalAlignment="Left"/>
                         </Grid>
                     </DataTemplate>
                 </ListView.ItemTemplate>
+                <ListView.Footer>
+                    <TextBlock x:Name="EmptyHistoryText" Margin="12,6,12,12"
+                               Text="No applications to list."
+                               Visibility="{x:Bind EmptyListVisibility(_viewModel.Records.Count), Mode=OneWay}"/>
+                </ListView.Footer>
                 <ListView.Header>
                     <Grid Margin="12,12,12,6">
                         <Grid.ColumnDefinitions>

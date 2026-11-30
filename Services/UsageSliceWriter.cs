@@ -1,15 +1,31 @@
+using System.Runtime.CompilerServices;
 using ScreenTimeTracker.Models;
 
 namespace ScreenTimeTracker.Services;
 
-internal sealed class UsageSliceWriter(DatabaseService database, Action<PersistenceHealthStatus, bool> reportHealth)
+internal sealed class UsageSliceWriter(DatabaseService database, Action<PersistenceHealthStatus, bool, UsageSlice?> reportHealth)
 {
     private const int MaxPendingSlices = 1024;
+    private const int MaxAccessRetries = 8;
     private readonly object _gate = new();
     private readonly Queue<UsageSlice> _pending = new();
+    private static readonly object Refusal = new();
+    private readonly ConditionalWeakTable<UsageSlice, object> _refused = new();
     private Task? _drain;
     private bool _paused;
     private PersistenceHealthStatus _health;
+    private int _headAccessRetries;
+
+    public UsageSlice[] SnapshotPending(DateTime start, DateTime end)
+    {
+        lock (_gate)
+        {
+            if (_pending.Count == 0) return [];
+            return _pending.Where(slice => slice.Date >= start && slice.Date <= end).ToArray();
+        }
+    }
+
+    public bool WasTerminallyRefused(UsageSlice slice) => _refused.TryGetValue(slice, out _);
 
     public void Enqueue(UsageSlice slice)
     {
@@ -17,7 +33,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
         {
             if (_pending.Count == MaxPendingSlices)
             {
-                SetHealth(PersistenceHealthStatus.HistoryIncomplete);
+                SetHealth(PersistenceHealthStatus.HistoryIncomplete, refused: slice);
                 return;
             }
 
@@ -42,6 +58,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
                 if (deleted)
                 {
                     _pending.Clear();
+                    _headAccessRetries = 0;
                     SetHealth(PersistenceHealthStatus.Healthy);
                 }
 
@@ -110,8 +127,15 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
             var result = database.SaveSliceWithResult(slice);
             lock (_gate)
             {
+                if (result == PersistenceResult.AccessFailure)
+                    result = _headAccessRetries++ < MaxAccessRetries
+                        ? PersistenceResult.RetryableFailure : PersistenceResult.FatalFailure;
+
                 if (result != PersistenceResult.RetryableFailure)
+                {
                     _pending.Dequeue();
+                    _headAccessRetries = 0;
+                }
 
                 bool drained = _pending.Count == 0;
                 var health = (_health, result) switch
@@ -121,7 +145,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
                     (_, PersistenceResult.RetryableFailure) => PersistenceHealthStatus.RetryableIssue,
                     _ => drained ? PersistenceHealthStatus.Healthy : _health
                 };
-                SetHealth(health, drained);
+                SetHealth(health, drained, result == PersistenceResult.FatalFailure ? slice : null);
             }
 
             if (result == PersistenceResult.RetryableFailure)
@@ -129,10 +153,11 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
         }
     }
 
-    private void SetHealth(PersistenceHealthStatus health, bool drained = false)
+    private void SetHealth(PersistenceHealthStatus health, bool drained = false, UsageSlice? refused = null)
     {
-        if (health == _health && !drained) return;
+        if (refused != null) _refused.AddOrUpdate(refused, Refusal);
+        if (health == _health && !drained && refused == null) return;
         _health = health;
-        reportHealth(health, drained);
+        reportHealth(health, drained, refused);
     }
 }
