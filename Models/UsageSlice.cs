@@ -3,7 +3,7 @@ namespace ScreenTimeTracker.Models
     public sealed record UsageSlice
     {
         private UsageSlice(string processName, string applicationName, string windowTitle,
-            DateTime startTime, DateTime endTime, TimeSpan duration)
+            DateTimeOffset startTime, DateTimeOffset endTime, TimeSpan duration)
         {
             ProcessName = processName;
             ApplicationName = applicationName;
@@ -17,8 +17,8 @@ namespace ScreenTimeTracker.Models
         public string ProcessName { get; }
         public string ApplicationName { get; init; }
         public string WindowTitle { get; init; }
-        public DateTime StartTime { get; }
-        public DateTime EndTime { get; }
+        public DateTimeOffset StartTime { get; }
+        public DateTimeOffset EndTime { get; }
         public TimeSpan Duration { get; }
         public DateTime Date => StartTime.Date;
         internal StoredUsageSliceKey StorageKey { get; }
@@ -27,8 +27,8 @@ namespace ScreenTimeTracker.Models
             string processName,
             string applicationName,
             string windowTitle,
-            DateTime startTime,
-            DateTime endTime,
+            DateTimeOffset startTime,
+            DateTimeOffset endTime,
             out UsageSlice? slice)
         {
             slice = null;

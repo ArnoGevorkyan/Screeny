@@ -6,6 +6,8 @@
 
 [WindowTrackingService](../Services/WindowTrackingService.cs) observes the foreground window and owns the open usage record. It publishes snapshots for live display. When an interval ends, the tracker raises `UsageSliceFinalized` with a [UsageSlice](../Models/UsageSlice.cs).
 
+For a finalized visit, the tracker keeps each endpoint's local UTC offset. It subtracts the two instants to measure duration and uses the local start date for the ledger day. A visit that crosses into another day is split at that day's first instant in the capture zone. These rules apply to new visits; Screeny does not recalculate older saved durations.
+
 ## Local history
 
 [MainWindow.UI.cs](../MainWindow.UI.cs) sends finalized slices to [UsageSliceWriter](../Services/UsageSliceWriter.cs). The writer queues slices in memory, retries a busy database, and retries read-only or unopenable database errors up to eight times before it reports unsaved usage. The writer's health drives the **Saving delayed** and **Some usage not saved** status text. Slices still queued when the process ends are lost. Open records are never written as history. **Delete all data…** pauses the writer and deletes on a background thread, so the window keeps responding while another program holds the database's write lock. If the lock outlasts the 30-second SQLite command timeout, the deletion fails, deletes nothing, and keeps the queued slices.
