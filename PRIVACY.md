@@ -26,7 +26,7 @@ Treat the database, its companion files and backups, and the logs as private. Do
 
 You can view your history in Screeny. The tray menu's **Delete all data…** action clears usage records from the current database and discards queued sessions when deletion succeeds. It does not remove the database file, diagnostic logs, the file that marks the first launch, or backups. It is not a secure erase. If tracking resumes, Screeny can record new sessions.
 
-When you uninstall a packaged copy, Windows can remove files it redirected into package-managed storage. A packaged copy can also use preexisting files from an unpackaged copy in the same Windows account, such as a diagnostic log. Those files can remain after uninstall, as can other files and backups stored outside the package-managed location. See [how Windows handles files for packaged desktop apps](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later).
+In unsigned package tests, Windows removed the package-managed history database on uninstall. When `%LOCALAPPDATA%\ScreenTimeTracker` existed as an empty folder before first launch, the database and its new visits remained there after uninstall. Logs and backups outside package-managed storage can also remain. See [how Windows handles files for packaged desktop apps](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later).
 
 ## Windows permissions
 
