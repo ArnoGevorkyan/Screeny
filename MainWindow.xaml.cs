@@ -644,7 +644,7 @@ namespace ScreenTimeTracker
                     try
                     {
                         SetTrackingPauseReason(TrackingPauseReason.Resetting, true);
-                        ok = _sliceWriter.Reset();
+                        ok = await Task.Run(_sliceWriter.Reset);
 
                         if (ok)
                         {
