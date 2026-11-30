@@ -16,7 +16,7 @@
     </Window.SystemBackdrop>
 
     <!-- Main container with fixed header and scrollable content -->
-    <Grid Margin="20">
+    <Grid Margin="20,20,20,0">
         <Grid.RowDefinitions>
             <!-- Fixed header area -->
             <RowDefinition Height="Auto"/>
@@ -130,12 +130,12 @@
                        AutomationProperties.LiveSetting="Polite"/>
         </StackPanel>
         <ScrollViewer x:Name="HistoryDashboard" Grid.Row="3"
-                      VerticalScrollBarVisibility="Hidden"
+                      VerticalScrollBarVisibility="Auto"
                       VerticalScrollMode="Enabled"
                       HorizontalScrollBarVisibility="Disabled"
                       HorizontalScrollMode="Disabled"
                       ZoomMode="Disabled">
-            <Grid>
+            <Grid Margin="0,0,0,20">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="8"/>
@@ -207,7 +207,7 @@
                     <lvc:CartesianChart 
                         x:Name="UsageChartLive"
                         Grid.Row="1"
-                        MinHeight="240"
+                        Height="160"
                         TooltipPosition="Top">
                     </lvc:CartesianChart>
                 </Grid>
