@@ -154,7 +154,9 @@ namespace ScreenTimeTracker.Services
                 ThrowIfDisposed();
                 if (IsTracking) return;
 
+#if !UNIT_TEST
                 _timer.Start();
+#endif
                 IsTracking = true;
                 generation = _trackingGeneration;
             }
@@ -214,6 +216,7 @@ namespace ScreenTimeTracker.Services
 
         private void CheckActiveWindow(int generation, IntPtr? window = null, long? observation = null)
         {
+#if !UNIT_TEST
             try
             {
                 long order = observation ?? NextObservation();
@@ -231,6 +234,7 @@ namespace ScreenTimeTracker.Services
             {
                 System.Diagnostics.Debug.WriteLine($"ERROR in CheckActiveWindow: {ex.Message}");
             }
+#endif
         }
 
         private string GetActiveWindowTitle(IntPtr handle)

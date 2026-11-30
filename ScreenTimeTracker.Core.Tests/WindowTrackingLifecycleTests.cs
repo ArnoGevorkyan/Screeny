@@ -1,0 +1,173 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Models;
+using ScreenTimeTracker.Services;
+
+namespace ScreenTimeTracker.Core.Tests;
+
+[TestClass]
+public sealed class WindowTrackingLifecycleTests
+{
+    private static readonly DateTime Start = new(2026, 5, 20, 9, 0, 0);
+    private readonly List<UsageSlice> _finalized = new();
+    private WindowTrackingService _tracker = null!;
+    private DateTime _now = Start;
+
+    [TestInitialize]
+    public void StartTracker()
+    {
+        _tracker = new WindowTrackingService { ClockForTest = () => _now };
+        _tracker.UsageSliceFinalized += (_, slice) => _finalized.Add(slice);
+        _tracker.StartTracking();
+        Assert.IsEmpty(_tracker.GetRecords());
+    }
+
+    [TestCleanup]
+    public void DisposeTracker() => _tracker.Dispose();
+
+    [TestMethod]
+    public void StopTracking_ResumeAndStopAgain_FinalizesEachActivePeriodOnce()
+    {
+        ObserveWindow(1, "fixture-editor");
+        Assert.IsEmpty(_finalized);
+
+        var suspended = Start.AddSeconds(8);
+        _now = suspended;
+        _tracker.StopTracking();
+        _tracker.StopTracking();
+        Assert.IsFalse(_tracker.IsTracking);
+        Assert.HasCount(1, _finalized);
+
+        var resumed = suspended.AddMinutes(30);
+        _now = resumed;
+        ObserveWindow(1, "fixture-editor");
+        _tracker.ApplyIdleStateForTest(true, _now);
+        Assert.IsEmpty(_tracker.GetRecords());
+        Assert.HasCount(1, _finalized);
+
+        _tracker.StartTracking();
+        Assert.IsTrue(_tracker.IsTracking);
+        ObserveWindow(1, "fixture-editor");
+        Assert.HasCount(1, _finalized);
+
+        var exited = resumed.AddSeconds(6);
+        _now = exited;
+        _tracker.StopTracking();
+        _tracker.StopTracking();
+        Assert.IsEmpty(_tracker.GetRecords());
+        _tracker.Dispose();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, suspended);
+        AssertSlice(_finalized[1], "fixture-editor", resumed, exited);
+    }
+
+    [TestMethod]
+    public void ProcessWindowChange_RepeatedWindowThenSwitch_FinalizesOnlyThePreviousVisit()
+    {
+        ObserveWindow(1, "fixture-editor");
+        _now = Start.AddSeconds(2);
+        ObserveWindow(1, "fixture-editor");
+        Assert.IsEmpty(_finalized);
+
+        var switched = Start.AddSeconds(5);
+        _now = switched;
+        ObserveWindow(2, "fixture-browser");
+        Assert.HasCount(1, _finalized);
+        Assert.AreEqual("fixture-browser", _tracker.CurrentRecord?.ProcessName);
+        Assert.IsNull(_tracker.CurrentRecord?.EndTime);
+
+        _now = switched.AddSeconds(3);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, switched);
+        AssertSlice(_finalized[1], "fixture-browser", switched, _now);
+    }
+
+    [TestMethod]
+    public void ApplyIdleState_IdleThenActive_FinalizesIdleWithoutCountingForegroundWhileIdle()
+    {
+        ObserveWindow(1, "fixture-editor");
+        var idleSince = Start.AddSeconds(301);
+        _now = idleSince;
+        _tracker.ApplyIdleStateForTest(true, _now);
+        Assert.HasCount(1, _finalized);
+
+        _now = idleSince.AddSeconds(5);
+        ObserveWindow(2, "fixture-browser");
+        _tracker.ApplyIdleStateForTest(true, _now);
+        Assert.HasCount(1, _finalized);
+        Assert.AreEqual("Idle / Away", _tracker.GetRecords().Single().ProcessName);
+
+        var awake = idleSince.AddSeconds(20);
+        _now = awake;
+        Assert.IsTrue(_tracker.ApplyIdleStateForTest(false, _now));
+        Assert.IsEmpty(_tracker.GetRecords());
+        ObserveWindow(2, "fixture-browser");
+        Assert.HasCount(2, _finalized);
+
+        _now = awake.AddSeconds(3);
+        _tracker.StopTracking();
+
+        Assert.HasCount(3, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, idleSince);
+        AssertSlice(_finalized[1], "Idle / Away", idleSince, awake);
+        AssertSlice(_finalized[2], "fixture-browser", awake, _now);
+    }
+
+    [TestMethod]
+    public void StopTracking_WhileIdle_FinalizesIdleOnceAndClearsIt()
+    {
+        _tracker.ApplyIdleStateForTest(true, _now);
+        Assert.IsEmpty(_finalized);
+
+        _now = Start.AddSeconds(10);
+        _tracker.StopTracking();
+        _tracker.StopTracking();
+
+        Assert.IsEmpty(_tracker.GetRecords());
+        Assert.HasCount(1, _finalized);
+        AssertSlice(_finalized[0], "Idle / Away", Start, _now);
+    }
+
+    [TestMethod]
+    public void StopTracking_AfterLongUnobservedGap_StopsAtLastObservation()
+    {
+        ObserveWindow(1, "fixture-editor");
+        var lastObserved = Start.AddSeconds(7);
+        _now = lastObserved;
+        ObserveWindow(1, "fixture-editor");
+
+        _now = lastObserved.AddHours(25);
+        _tracker.StopTracking();
+
+        Assert.HasCount(1, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, lastObserved);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(-1)]
+    public void StopTracking_AtOrBeforeVisitStart_DoesNotPublishSlice(int elapsedSeconds)
+    {
+        ObserveWindow(1, "fixture-editor");
+        _now = Start.AddSeconds(elapsedSeconds);
+        _tracker.StopTracking();
+
+        Assert.IsEmpty(_finalized);
+        Assert.IsEmpty(_tracker.GetRecords());
+    }
+
+    private void ObserveWindow(int handle, string processName) =>
+        _tracker.ProcessWindowChangeForTest((IntPtr)handle, 0, processName, "Fixture document");
+
+    private static void AssertSlice(UsageSlice slice, string processName, DateTime start, DateTime end)
+    {
+        Assert.AreEqual(processName, slice.ProcessName);
+        Assert.AreEqual(start, slice.StartTime);
+        Assert.AreEqual(end, slice.EndTime);
+        Assert.AreEqual(start.Date, slice.Date);
+        Assert.AreEqual(end - start, slice.Duration);
+        Assert.IsTrue(slice.Duration > TimeSpan.Zero && slice.Duration <= TimeSpan.FromHours(24));
+    }
+}
