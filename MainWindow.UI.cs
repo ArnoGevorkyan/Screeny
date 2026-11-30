@@ -260,13 +260,8 @@ namespace ScreenTimeTracker
                     }
                 }
 
-                var apps = DashboardUsage.RankApps(visits);
-                if (_viewModel.ShowAppTotals)
-                {
-                    apps = apps.ToList();
-                    UpdateRankedApps(apps);
-                }
-                var mostUsed = apps.FirstOrDefault();
+                if (_viewModel.ShowAppTotals) UpdateRankedApps(DashboardUsage.ListedApps(visits));
+                var mostUsed = DashboardUsage.RankApps(visits).FirstOrDefault();
 
                 if (mostUsed.Record is { } mostUsedApp)
                 {
@@ -425,7 +420,7 @@ namespace ScreenTimeTracker
             if (ranked && _loadedDashboardVisits is { } loaded && GetCurrentViewDateRange() == (loaded.Start, loaded.End))
             {
                 var usage = DashboardUsage.Calculate(loaded.Records, loaded.Start, loaded.End, DateTime.Now);
-                UpdateRankedApps(DashboardUsage.RankApps(usage.Visits));
+                UpdateRankedApps(DashboardUsage.ListedApps(usage.Visits));
             }
             _viewModel.ShowAppTotals = ranked;
         }
@@ -442,6 +437,7 @@ namespace ScreenTimeTracker
                     row = new AppUsageRecord
                     {
                         ProcessName = app.ProcessName,
+                        ApplicationName = app.Record.ApplicationName,
                         ProcessId = app.Record.ProcessId,
                         WindowHandle = app.Record.WindowHandle,
                         IsAggregate = true,
@@ -533,6 +529,7 @@ namespace ScreenTimeTracker
                 r.ProcessName.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase) &&
                 (!_viewModel.IsDateRangeSelected || r.StartTime == record.StartTime));
             if (_viewModel.IsDateRangeSelected && existing is { Id: not 0 }) return;
+            bool listed = existing != null || DashboardUsage.IsListed(record);
             bool isFocused = record.IsFocused && _trackingService?.IsTracking == true;
             var finalized = record.FinalizedForReport;
             record.FinalizedForReport = null;
@@ -551,14 +548,14 @@ namespace ScreenTimeTracker
                         row.SetFocus(false);
             }
 
-            if (existing == null)
+            if (existing == null && listed)
             {
                 record.IsFocused = isFocused;
                 if (isFocused) record.SetFocus(true);
                 record.LoadAppIconIfNeeded();
                 _usageRecords.Add(record);
             }
-            else
+            else if (existing != null)
             {
                 if (!isFocused && existing.IsFocused) existing.SetFocus(false);
 
@@ -579,7 +576,7 @@ namespace ScreenTimeTracker
                 existing.RaiseDurationChanged();
             }
 
-            if (!record.EndTime.HasValue && contributes)
+            if (!record.EndTime.HasValue && contributes && listed)
                 _listedOpenVisit = (record.ProcessName, record.StartTime);
 
             _isChartDirty = true;

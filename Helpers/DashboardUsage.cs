@@ -6,6 +6,15 @@ namespace ScreenTimeTracker.Helpers;
 
 internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Total, TimeSpan DailyAverage)
 {
+    internal static readonly TimeSpan ShortestListedVisit = TimeSpan.FromSeconds(5);
+
+    internal static bool IsListed(AppUsageRecord record) =>
+        record.Duration >= ShortestListedVisit &&
+        !ProcessFilter.ShouldIgnoreProcess(ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName));
+
+    internal static IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> ListedApps(IEnumerable<AppUsageRecord> visits) =>
+        RankApps(visits).Where(app => app.Duration >= ShortestListedVisit);
+
     internal static IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> RankApps(IEnumerable<AppUsageRecord> visits) =>
         visits.GroupBy(r => ApplicationNameNormalizer.NormalizeProcessName(r.ProcessName), StringComparer.OrdinalIgnoreCase)
             .Select(group => (ProcessName: group.Key,

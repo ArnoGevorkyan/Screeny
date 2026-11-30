@@ -376,7 +376,7 @@ namespace ScreenTimeTracker
         private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange)
         {
             _usageRecords.Clear();
-            foreach (var record in records.Where(r => !isRange || r.Id == 0 || r.EndTime.HasValue).OrderByDescending(r => r.Duration))
+            foreach (var record in records.Where(r => !isRange || (DashboardUsage.IsListed(r) && (r.Id == 0 || r.EndTime.HasValue))).OrderByDescending(r => r.Duration))
             {
                 if (isRange && record.Id == 0 && record.IsFocused)
                 {
