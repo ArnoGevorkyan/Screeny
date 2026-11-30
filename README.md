@@ -23,7 +23,7 @@ Screeny tracks how much time you spend in the apps you use on Windows 11. Tracki
 - An empty selection stays on the chosen dates. If Screeny can’t read that history, choose the same dates again to retry.
 - Select the tracking status button to pause or resume tracking.
 - Keep Screeny open while it says **Saving delayed** so it can retry. **Some usage not saved** means your history is incomplete.
-- Closing the window leaves Screeny running in the notification area. Right-click the Screeny icon and select **Show** to reopen the window or **Exit** to quit.
+- Closing the window leaves Screeny running in the notification area. Right-click the Screeny icon and select **Show** to reopen the window or **Exit** to quit. In builds from this source, Screeny restores the icon when Windows Explorer restarts.
 
 ## Privacy
 
