@@ -557,9 +557,10 @@ namespace ScreenTimeTracker.Services
                                 string processName = reader.GetString(reader.GetOrdinal("process_name"));
                                 string applicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName;
                                 var startText = reader.GetString(reader.GetOrdinal("start_time"));
-                                var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
+                                var endText = reader.GetString(reader.GetOrdinal("end_time"));
+                                var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
                                 var dbStartTime = DateTime.Parse(startText);
-                                DateTime? dbEndTime = endText == null ? null : DateTime.Parse(endText);
+                                var dbEndTime = DateTime.Parse(endText);
                                 var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
                                     !reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0));
                                 bool isFocused = !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1;
@@ -590,8 +591,7 @@ namespace ScreenTimeTracker.Services
                                         existingRecord.IsFocused = isFocused; // Assume focus state from the latest update within the group
                                     }
                                     if (dbStartTime < existingRecord.StartTime) existingRecord.StartTime = dbStartTime;
-                                    if (!dbEndTime.HasValue || dbEndTime > existingRecord.EndTime)
-                                        existingRecord.EndTime = dbEndTime;
+                                    if (dbEndTime > existingRecord.EndTime) existingRecord.EndTime = dbEndTime;
 
 
                                     Debug.WriteLine($"Merged record: {processName}, total duration now: {existingRecord.Duration.TotalSeconds:F1}s, IsFocused: {existingRecord.IsFocused}");
@@ -619,18 +619,13 @@ namespace ScreenTimeTracker.Services
                                     existingRecord = record;
                                     Debug.WriteLine($"Added new record: {processName}, Duration: {record.Duration.TotalSeconds:F1}s, IsFocused: {record.IsFocused}");
                                 }
-                                if (finalizedKey is { } key && key.Matches(dateString, processName, startText, endText))
+                                if (rowKey == finalizedKey)
                                 {
                                     representedLive = true;
                                     representedOnChart |= addToChart;
                                 }
-                                if (snapshot.Evidence is { } evidence && endText != null)
-                                {
-                                    var storageKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
-                                    bool pending = snapshot.Pending.Length > 0 && reader.GetBoolean(reader.FieldCount - 1);
-                                    evidence.Observe(storageKey, pending);
-                                    if (pending) (existingRecord.PendingReportKeys ??= []).Add(storageKey);
-                                }
+                                if (ObserveReportRow(reader, snapshot.Evidence, snapshot.Pending, rowKey))
+                                    (existingRecord.PendingReportKeys ??= []).Add(rowKey);
                             }
                             catch (Exception parseEx) when (!requireHistory)
                             {
@@ -831,6 +826,7 @@ namespace ScreenTimeTracker.Services
                                     var startText = reader.GetString(reader.GetOrdinal("start_time"));
                                     var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
                                     var dateText = reader.GetString(reader.GetOrdinal("date"));
+                                    StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
                                     var record = new AppUsageRecord
                                     {
                                         Id = reader.GetInt32(reader.GetOrdinal("id")),
@@ -843,15 +839,12 @@ namespace ScreenTimeTracker.Services
                                         LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
                                         Date = DateTime.Parse(dateText)
                                     };
-                                    if (finalizedKey is { } key && !record.IsFocused && record.EndTime > record.StartTime &&
-                                        key.Matches(dateText, processName, startText, endText))
-                                        live!.MarkRepresented();
-                                    if (evidence != null && endText != null)
+                                    if (rowKey is { } key)
                                     {
-                                        var storageKey = new StoredUsageSliceKey(dateText, processName, startText, endText);
-                                        bool isPending = pending is { Length: > 0 } && reader.GetBoolean(reader.FieldCount - 1);
-                                        evidence.Observe(storageKey, isPending);
-                                        if (isPending) record.PendingReportKeys = [storageKey];
+                                        if (key == finalizedKey && !record.IsFocused && record.EndTime > record.StartTime)
+                                            live!.MarkRepresented();
+                                        if (ObserveReportRow(reader, evidence, pending, key))
+                                            record.PendingReportKeys = [key];
                                     }
                                     records.Add(record);
                                 }
@@ -873,6 +866,14 @@ namespace ScreenTimeTracker.Services
                 System.Diagnostics.Debug.WriteLine(ex.StackTrace);
                 return null;
             }
+        }
+
+        private static bool ObserveReportRow(SqliteDataReader reader, UsageReportEvidence? evidence, UsageSlice[]? pending, StoredUsageSliceKey key)
+        {
+            if (evidence == null) return false;
+            bool isPending = pending is { Length: > 0 } && reader.GetBoolean(reader.FieldCount - 1);
+            evidence.Observe(key, isPending);
+            return isPending;
         }
 
         private static void SetReportCommand(SqliteCommand command, string sql, UsageSlice[]? pending)
@@ -908,12 +909,6 @@ namespace ScreenTimeTracker.Services
                     )
                 )
                 """ + sql.Replace("FROM app_usage", ", report_pending FROM report_usage", StringComparison.Ordinal);
-        }
-
-        public List<AppUsageRecord> GetRecordsForDateRange(DateTime startDate, DateTime endDate)
-        {
-            // Reuse existing raw retrieval method. Caller is responsible for any aggregation.
-            return GetRawRecordsForDateRange(startDate, endDate);
         }
 
         public bool WipeDatabase()
@@ -1037,9 +1032,7 @@ namespace ScreenTimeTracker.Services
                 Helpers.ApplicationProcessingHelper.ProcessApplicationRecord(temp);
                 var processName = temp.ProcessName;
 
-                if (Models.ProcessFilter.ShouldIgnoreProcess(processName) ||
-                    processName.Equals(System.Diagnostics.Process.GetCurrentProcess().ProcessName, StringComparison.OrdinalIgnoreCase))
-                    continue;
+                if (Models.ProcessFilter.ShouldIgnoreProcess(processName)) continue;
 
                 if (aggregated.TryGetValue(processName, out var existing))
                 {

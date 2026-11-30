@@ -10,6 +10,7 @@
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     <PackageReference Include="SQLite" Version="3.54.1" />
     <Compile Include="../Helpers/ApplicationNameNormalizer.cs;../Helpers/ApplicationProcessingHelper.cs" LinkBase="Production" />
+    <Compile Include="../ScreenTimeTracker.Core.Tests/LedgerFixture.cs" />
     <Compile Include="../Models/AppUsageRecord.cs;../Models/PersistenceHealthStatus.cs;../Models/ProcessFilter.cs;../Models/ScreenyObservableObject.cs;../Models/UsageSlice.cs" LinkBase="Production" />
     <Compile Include="../Services/DatabaseService.cs;../Services/PersistenceResult.cs;../Services/UsageReportSnapshot.cs;../Services/UsageSliceWriter.cs" LinkBase="Production" />
   </ItemGroup>

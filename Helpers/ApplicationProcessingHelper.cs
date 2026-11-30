@@ -43,7 +43,7 @@ namespace ScreenTimeTracker.Helpers
             }
         }
 
-        internal const string GenericWindowsProductName = "Microsoft® Windows® Operating System";
+        private const string GenericWindowsProductName = "Microsoft® Windows® Operating System";
 
         internal static string? FriendlyName(string? productName, string? fileDescription) =>
             !string.IsNullOrWhiteSpace(productName) && productName != GenericWindowsProductName ? productName
