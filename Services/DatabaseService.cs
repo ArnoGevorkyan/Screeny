@@ -485,12 +485,6 @@ namespace ScreenTimeTracker.Services
             }
             catch (SqliteException ex) when (ex.SqliteErrorCode is raw.SQLITE_READONLY or raw.SQLITE_CANTOPEN)
             {
-                if (!_ledgerFileId.HasValue)
-                {
-                    _initializedSuccessfully = false;
-                    return PersistenceResult.FatalFailure;
-                }
-
                 if (ex.SqliteErrorCode == raw.SQLITE_READONLY)
                     SqliteConnection.ClearPool(connection);
                 return PersistenceResult.AccessFailure;
