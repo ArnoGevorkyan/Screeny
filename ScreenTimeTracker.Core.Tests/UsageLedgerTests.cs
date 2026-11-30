@@ -164,4 +164,78 @@ public sealed class UsageLedgerTests : LedgerFixture
             writer.Stop();
         }
     }
+
+    [TestMethod]
+    public void DatabaseService_PathIsDirectory_LogsInitializationFailure()
+    {
+        Directory.CreateDirectory(DatabasePath);
+        int before = Logged("Database initialization failed: SqliteException");
+
+        using var db = new DatabaseService(DatabasePath);
+
+        Assert.IsFalse(db.IsDatabaseInitialized());
+        Assert.AreEqual(before + 1, Logged("Database initialization failed: SqliteException"));
+    }
+
+    [TestMethod]
+    public void SaveSliceWithResult_CorruptLedger_LogsFatalCause()
+    {
+        using var db = OpenDatabase();
+        CorruptLedger();
+        int before = Logged("Saving a usage slice failed: SqliteException");
+
+        Assert.AreEqual(PersistenceResult.FatalFailure, db.SaveSliceWithResult(CreateSlice("fixture-editor", Start, 8)));
+        Assert.AreEqual(before + 1, Logged("Saving a usage slice failed: SqliteException"));
+    }
+
+    [TestMethod]
+    public void WipeDatabase_CorruptLedger_RefusesAndLogsCause()
+    {
+        using var db = OpenDatabase();
+        CorruptLedger();
+        int before = Logged("Deleting usage data failed: SqliteException");
+
+        Assert.IsFalse(db.WipeDatabase());
+        Assert.AreEqual(before + 1, Logged("Deleting usage data failed: SqliteException"));
+    }
+
+    [TestMethod]
+    public void GetRawRecordsForDateRange_CorruptLedger_ThrowsStorageError()
+    {
+        using var db = OpenDatabase();
+        CorruptLedger();
+
+        Assert.ThrowsExactly<SqliteException>(() => db.GetRawRecordsForDateRange(Start, Start));
+    }
+
+    [TestMethod]
+    public void ProcessApplicationRecord_ExitedProcess_KeepsProcessName()
+    {
+        var record = new AppUsageRecord { ProcessName = "fixture-editor", ProcessId = int.MaxValue };
+
+        ApplicationProcessingHelper.ProcessApplicationRecord(record);
+
+        Assert.AreEqual("fixture-editor", record.ApplicationName);
+    }
+
+    [TestMethod]
+    public async Task StartTracking_MediaCheckUnavailable_LogsOnce()
+    {
+        using var tracker = new WindowTrackingService();
+        int before = Logged("Media playback check failed: PlatformNotSupportedException");
+
+        tracker.StartTracking();
+        await Task.Delay(2000);
+        tracker.StopTracking();
+
+        Assert.AreEqual(before + 1, Logged("Media playback check failed: PlatformNotSupportedException"));
+    }
+
+    private void CorruptLedger()
+    {
+        SqliteConnection.ClearAllPools();
+        File.WriteAllBytes(DatabasePath, Enumerable.Repeat((byte)0x5A, 4096).ToArray());
+    }
+
+    private static int Logged(string entry) => App.Log.Count(logged => logged == entry);
 }

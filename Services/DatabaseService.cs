@@ -99,7 +99,7 @@ namespace ScreenTimeTracker.Services
             {
                 _connection = new SqliteConnection();
                 _initializedSuccessfully = false;
-                Debug.WriteLine($"Database initialization failed; entering degraded state: {ex.Message}");
+                App.LogException("Database initialization failed", ex);
             }
         }
 
@@ -238,33 +238,6 @@ namespace ScreenTimeTracker.Services
                 using var command = connection.CreateCommand();
                 command.CommandText = "PRAGMA journal_mode;";
                 return command.ExecuteScalar()?.ToString() ?? string.Empty;
-            }
-        }
-
-        public bool IsFirstRun()
-        {
-            if (!_initializedSuccessfully)
-                return true;
-
-            try
-            {
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                Debug.WriteLine("IsFirstRun: Opened database connection");
-                
-                using var command = connection.CreateCommand();
-                command.CommandText = "SELECT COUNT(*) FROM app_usage";
-                var result = Convert.ToInt32(command.ExecuteScalar());
-                
-                Debug.WriteLine($"IsFirstRun: Found {result} records in database");
-                
-                return result == 0;
-            }
-            catch (Exception ex)
-            {
-                // If we can't query, assume it's first run
-                Debug.WriteLine($"IsFirstRun failed: {ex.Message}");
-                return true;
             }
         }
 
@@ -496,7 +469,7 @@ namespace ScreenTimeTracker.Services
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"Error saving usage slice: {ex.Message}");
+                App.LogException("Saving a usage slice failed", ex);
                 return PersistenceResult.FatalFailure;
             }
         }
@@ -520,167 +493,101 @@ namespace ScreenTimeTracker.Services
                 return new List<AppUsageRecord>();
             }
 
-            try
+            var dateString = date.ToString("yyyy-MM-dd");
+            Debug.WriteLine($"Getting records for date: {dateString}");
+            
+            using var connection = CreateConnection();
+            OpenConnection(connection);
+            
+            using var command = connection.CreateCommand();
             {
-                var dateString = date.ToString("yyyy-MM-dd");
-                Debug.WriteLine($"Getting records for date: {dateString}");
+                SetReportCommand(command, @"
+                    SELECT id, process_name, app_name, start_time, end_time, duration, last_updated
+                    FROM app_usage
+                    WHERE date = $date AND end_time IS NOT NULL
+                    ORDER BY process_name, start_time;", snapshot.Pending);
+                command.Parameters.AddWithValue("$date", dateString);
                 
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                
-                using var command = connection.CreateCommand();
+                using (var reader = command.ExecuteReader())
                 {
-                    SetReportCommand(command, @"
-                        SELECT id, process_name, app_name, start_time, end_time, duration, last_updated
-                        FROM app_usage
-                        WHERE date = $date AND end_time IS NOT NULL
-                        ORDER BY process_name, start_time;", snapshot.Pending);
-                    command.Parameters.AddWithValue("$date", dateString);
+                    var finalizedKey = snapshot.Live?.FinalizedKey;
+                    bool representedLive = false;
+                    // Dictionary to aggregate records with the same process name
+                    var processGroups = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
                     
-                    using (var reader = command.ExecuteReader())
+                    while (reader.Read())
                     {
-                        var finalizedKey = snapshot.Live?.FinalizedKey;
-                        bool representedLive = false;
-                        // Dictionary to aggregate records with the same process name
-                        var processGroups = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
-                        
-                        while (reader.Read())
+                        string processName = reader.GetString(reader.GetOrdinal("process_name"));
+                        string applicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName;
+                        var startText = reader.GetString(reader.GetOrdinal("start_time"));
+                        var endText = reader.GetString(reader.GetOrdinal("end_time"));
+                        var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
+                        var dbStartTime = DateTime.Parse(startText);
+                        var dbEndTime = DateTime.Parse(endText);
+                        var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
+                            !reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0));
+                        DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
+                        bool addToChart = hourlyRecords != null && dbEndTime > dbStartTime && IsHourlyProcess(processName);
+                        if (addToChart)
                         {
-                            try
+                            hourlyRecords!.Add(new AppUsageRecord
                             {
-                                string processName = reader.GetString(reader.GetOrdinal("process_name"));
-                                string applicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName;
-                                var startText = reader.GetString(reader.GetOrdinal("start_time"));
-                                var endText = reader.GetString(reader.GetOrdinal("end_time"));
-                                var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
-                                var dbStartTime = DateTime.Parse(startText);
-                                var dbEndTime = DateTime.Parse(endText);
-                                var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
-                                    !reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0));
-                                DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
-                                bool addToChart = hourlyRecords != null && dbEndTime > dbStartTime && IsHourlyProcess(processName);
-                                if (addToChart)
-                                {
-                                    hourlyRecords!.Add(new AppUsageRecord
-                                    {
-                                        Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                        Date = date.Date,
-                                        ProcessName = processName,
-                                        ApplicationName = applicationName,
-                                        StartTime = dbStartTime,
-                                        EndTime = dbEndTime,
-                                        _accumulatedDuration = duration
-                                    });
-                                }
-
-                                if (processGroups.TryGetValue(processName, out var existingRecord))
-                                {
-                                    // Add the duration to the existing record
-                                    existingRecord._accumulatedDuration += duration;
-                                    if (lastUpdated.HasValue && (!existingRecord.LastUpdated.HasValue || lastUpdated.Value > existingRecord.LastUpdated.Value))
-                                        existingRecord.LastUpdated = lastUpdated;
-                                    if (dbStartTime < existingRecord.StartTime) existingRecord.StartTime = dbStartTime;
-                                    if (dbEndTime > existingRecord.EndTime) existingRecord.EndTime = dbEndTime;
-
-
-                                    Debug.WriteLine($"Merged record: {processName}, total duration now: {existingRecord.Duration.TotalSeconds:F1}s, IsFocused: {existingRecord.IsFocused}");
-                                }
-                                else
-                                {
-                                    // Create a new record
-                                    var record = new AppUsageRecord
-                                    {
-                                        Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                        IsAggregate = true,
-                                        ProcessName = processName,
-                                        ApplicationName = applicationName,
-                                        Date = date, // Use date for the Date field
-                                        StartTime = dbStartTime, // Use actual start time from database
-                                        EndTime = dbEndTime,
-                                        LastUpdated = lastUpdated
-                                    };
-                                    
-                                    record._accumulatedDuration = duration;
-                                    
-                                    // Add to our dictionary
-                                    processGroups[processName] = record;
-                                    existingRecord = record;
-                                    Debug.WriteLine($"Added new record: {processName}, Duration: {record.Duration.TotalSeconds:F1}s, IsFocused: {record.IsFocused}");
-                                }
-                                if (rowKey == finalizedKey)
-                                {
-                                    representedLive = true;
-                                    representedOnChart |= addToChart;
-                                }
-                                if (ObserveReportRow(reader, snapshot.Evidence, snapshot.Pending, rowKey))
-                                    (existingRecord.PendingReportKeys ??= []).Add(rowKey);
-                            }
-                            catch (Exception parseEx) when (!requireHistory)
-                            {
-                                Debug.WriteLine($"Error parsing record in GetRecordsForDate: {parseEx.Message}");
-                            }
+                                Id = reader.GetInt32(reader.GetOrdinal("id")),
+                                Date = date.Date,
+                                ProcessName = processName,
+                                ApplicationName = applicationName,
+                                StartTime = dbStartTime,
+                                EndTime = dbEndTime,
+                                _accumulatedDuration = duration
+                            });
                         }
-                        
-                        // Convert dictionary values to our final list
-                        if (representedLive) snapshot.Live!.MarkRepresented();
-                        return processGroups.Values.ToList();
+
+                        if (processGroups.TryGetValue(processName, out var existingRecord))
+                        {
+                            // Add the duration to the existing record
+                            existingRecord._accumulatedDuration += duration;
+                            if (lastUpdated.HasValue && (!existingRecord.LastUpdated.HasValue || lastUpdated.Value > existingRecord.LastUpdated.Value))
+                                existingRecord.LastUpdated = lastUpdated;
+                            if (dbStartTime < existingRecord.StartTime) existingRecord.StartTime = dbStartTime;
+                            if (dbEndTime > existingRecord.EndTime) existingRecord.EndTime = dbEndTime;
+
+
+                            Debug.WriteLine($"Merged record: {processName}, total duration now: {existingRecord.Duration.TotalSeconds:F1}s, IsFocused: {existingRecord.IsFocused}");
+                        }
+                        else
+                        {
+                            // Create a new record
+                            var record = new AppUsageRecord
+                            {
+                                Id = reader.GetInt32(reader.GetOrdinal("id")),
+                                IsAggregate = true,
+                                ProcessName = processName,
+                                ApplicationName = applicationName,
+                                Date = date, // Use date for the Date field
+                                StartTime = dbStartTime, // Use actual start time from database
+                                EndTime = dbEndTime,
+                                LastUpdated = lastUpdated
+                            };
+                            
+                            record._accumulatedDuration = duration;
+                            
+                            // Add to our dictionary
+                            processGroups[processName] = record;
+                            existingRecord = record;
+                            Debug.WriteLine($"Added new record: {processName}, Duration: {record.Duration.TotalSeconds:F1}s, IsFocused: {record.IsFocused}");
+                        }
+                        if (rowKey == finalizedKey)
+                        {
+                            representedLive = true;
+                            representedOnChart |= addToChart;
+                        }
+                        if (ObserveReportRow(reader, snapshot.Evidence, snapshot.Pending, rowKey))
+                            (existingRecord.PendingReportKeys ??= []).Add(rowKey);
                     }
-                }
-            }
-            catch (Exception ex) when (!requireHistory)
-            {
-                Debug.WriteLine($"Error getting records for date: {ex.Message}");
-                return new List<AppUsageRecord>();
-            }
-        }
-
-        /// <summary>
-        /// Cleans up expired records (optional feature for data retention policy)
-        /// </summary>
-        public void CleanupExpiredRecords(int daysToKeep)
-        {
-            if (!_initializedSuccessfully)
-            {
-                Debug.WriteLine("Database not initialized, skipping cleanup operation");
-                return;
-            }
-
-            SqliteTransaction? transaction = null;
-            try
-            {
-                DateTime cutoffDate = DateTime.Now.AddDays(-daysToKeep).Date;
-                string cutoffDateString = cutoffDate.ToString("yyyy-MM-dd");
-
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                transaction = connection.BeginTransaction();
-
-                string deleteSql = @"DELETE FROM app_usage WHERE date < @CutoffDate;";
-                int rowsDeleted = 0;
-
-                using (var command = new SqliteCommand(deleteSql, connection, transaction))
-                {
-                    command.Parameters.AddWithValue("@CutoffDate", cutoffDateString);
-                    rowsDeleted = command.ExecuteNonQuery();
-                }
-
-                transaction.Commit(); // Commit transaction
-
-                if (rowsDeleted > 0)
-                {
-                    using var vacuumCommand = connection.CreateCommand();
-                    vacuumCommand.CommandText = "VACUUM;";
-                    vacuumCommand.ExecuteNonQuery();
-                }
-            }
-            catch (Exception)
-            {
-                try
-                {
-                    transaction?.Rollback(); // Rollback transaction on error
-                }
-                catch (Exception)
-                {
+                    
+                    // Convert dictionary values to our final list
+                    if (representedLive) snapshot.Live!.MarkRepresented();
+                    return processGroups.Values.ToList();
                 }
             }
         }
@@ -697,54 +604,46 @@ namespace ScreenTimeTracker.Services
                 return false;
             }
             
-            try
+            using var connection = CreateConnection();
+            OpenConnection(connection);
+            bool integrityPassed = true;
+            
+            // Run integrity check
+            using (var command = connection.CreateCommand())
             {
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                bool integrityPassed = true;
-                
-                // Run integrity check
-                using (var command = connection.CreateCommand())
-                {
-                    command.CommandText = "PRAGMA integrity_check;";
-                    var resultObj = command.ExecuteScalar();
-                    string? result = resultObj as string;
-                    integrityPassed = result != null && result.Equals("ok", StringComparison.OrdinalIgnoreCase);
-                    Debug.WriteLine($"Database integrity check: {result ?? "null"}");
-                }
-                
-                // If check failed, try to recover
-                if (!integrityPassed)
-                {
-                    Debug.WriteLine("Database integrity check failed, attempting recovery");
-                    // Integrity check failed, we should try to repair if possible
-                    // For SQLite, often the best approach is to make a new copy
-                    // But for simplicity, we'll just run basic optimization commands
-                }
-                
-                // Optimize the database
-                using (var command = connection.CreateCommand())
-                {
-                    command.CommandText = "PRAGMA optimize;";
-                    command.ExecuteNonQuery();
-                    Debug.WriteLine("Database optimized");
-                }
-                
-                // Analyze the database to improve query performance
-                using (var command = connection.CreateCommand())
-                {
-                    command.CommandText = "ANALYZE;";
-                    command.ExecuteNonQuery();
-                    Debug.WriteLine("Database analyzed");
-                }
-                
-                return integrityPassed;
+                command.CommandText = "PRAGMA integrity_check;";
+                var resultObj = command.ExecuteScalar();
+                string? result = resultObj as string;
+                integrityPassed = result != null && result.Equals("ok", StringComparison.OrdinalIgnoreCase);
+                Debug.WriteLine($"Database integrity check: {result ?? "null"}");
             }
-            catch (Exception ex)
+            
+            // If check failed, try to recover
+            if (!integrityPassed)
             {
-                Debug.WriteLine($"Error during database maintenance: {ex.Message}");
-                return false;
+                Debug.WriteLine("Database integrity check failed, attempting recovery");
+                // Integrity check failed, we should try to repair if possible
+                // For SQLite, often the best approach is to make a new copy
+                // But for simplicity, we'll just run basic optimization commands
             }
+            
+            // Optimize the database
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "PRAGMA optimize;";
+                command.ExecuteNonQuery();
+                Debug.WriteLine("Database optimized");
+            }
+            
+            // Analyze the database to improve query performance
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "ANALYZE;";
+                command.ExecuteNonQuery();
+                Debug.WriteLine("Database analyzed");
+            }
+            
+            return integrityPassed;
         }
 
         public void Dispose()
@@ -771,89 +670,72 @@ namespace ScreenTimeTracker.Services
         private List<AppUsageRecord>? ReadRawRecordsForDateRange(DateTime startDate, DateTime endDate, UsageSlice[]? pending = null,
             UsageReportSnapshot.LiveVisit? live = null, UsageReportEvidence? evidence = null)
         {
-            try
+            // Ensure the database is initialized
+            if (!IsDatabaseInitialized())
             {
-                // Ensure the database is initialized
-                if (!IsDatabaseInitialized())
+                System.Diagnostics.Debug.WriteLine($"ERROR: Database not initialized in GetRawRecordsForDateRange");
+                return null;
+            }
+
+            // Convert dates to the format stored in the database (YYYY-MM-DD)
+            string startDateStr = startDate.ToString("yyyy-MM-dd");
+            string endDateStr = endDate.ToString("yyyy-MM-dd");
+
+            // Create SQL to get all records for the date range
+            string sql = @"
+                SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated, date
+                FROM app_usage
+                WHERE date >= @StartDate AND date <= @EndDate
+                ORDER BY date ASC, start_time ASC, process_name ASC;";
+
+            List<AppUsageRecord> records = new List<AppUsageRecord>();
+
+            // Use a new connection for safety, though the class member _connection should be managed (opened/closed) per method.
+            using (var connection = CreateConnection())
+            {
+                OpenConnection(connection);
+                using (var command = connection.CreateCommand())
                 {
-                    System.Diagnostics.Debug.WriteLine($"ERROR: Database not initialized in GetRawRecordsForDateRange");
-                    return null;
-                }
+                    SetReportCommand(command, sql, pending);
+                    command.Parameters.AddWithValue("@StartDate", startDateStr);
+                    command.Parameters.AddWithValue("@EndDate", endDateStr);
 
-                // Convert dates to the format stored in the database (YYYY-MM-DD)
-                string startDateStr = startDate.ToString("yyyy-MM-dd");
-                string endDateStr = endDate.ToString("yyyy-MM-dd");
-
-                // Create SQL to get all records for the date range
-                string sql = @"
-                    SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated, date
-                    FROM app_usage
-                    WHERE date >= @StartDate AND date <= @EndDate
-                    ORDER BY date ASC, start_time ASC, process_name ASC;";
-
-                List<AppUsageRecord> records = new List<AppUsageRecord>();
-
-                // Use a new connection for safety, though the class member _connection should be managed (opened/closed) per method.
-                using (var connection = CreateConnection())
-                {
-                    OpenConnection(connection);
-                    using (var command = connection.CreateCommand())
+                    using (var reader = command.ExecuteReader())
                     {
-                        SetReportCommand(command, sql, pending);
-                        command.Parameters.AddWithValue("@StartDate", startDateStr);
-                        command.Parameters.AddWithValue("@EndDate", endDateStr);
-
-                        using (var reader = command.ExecuteReader())
+                        var finalizedKey = live?.FinalizedKey;
+                        while (reader.Read())
                         {
-                            var finalizedKey = live?.FinalizedKey;
-                            while (reader.Read())
+                            var processName = reader.GetString(reader.GetOrdinal("process_name"));
+                            var startText = reader.GetString(reader.GetOrdinal("start_time"));
+                            var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
+                            var dateText = reader.GetString(reader.GetOrdinal("date"));
+                            StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
+                            var record = new AppUsageRecord
                             {
-                                try
-                                {
-                                    var processName = reader.GetString(reader.GetOrdinal("process_name"));
-                                    var startText = reader.GetString(reader.GetOrdinal("start_time"));
-                                    var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
-                                    var dateText = reader.GetString(reader.GetOrdinal("date"));
-                                    StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
-                                    var record = new AppUsageRecord
-                                    {
-                                        Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                        ProcessName = processName,
-                                        ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
-                                        StartTime = DateTime.Parse(startText),
-                                        EndTime = endText == null ? null : DateTime.Parse(endText),
-                                        _accumulatedDuration = TimeSpan.FromMilliseconds(!reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0),
-                                        IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
-                                        LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
-                                        Date = DateTime.Parse(dateText)
-                                    };
-                                    if (rowKey is { } key)
-                                    {
-                                        if (key == finalizedKey && !record.IsFocused && record.EndTime > record.StartTime)
-                                            live!.MarkRepresented();
-                                        if (ObserveReportRow(reader, evidence, pending, key))
-                                            record.PendingReportKeys = [key];
-                                    }
-                                    records.Add(record);
-                                }
-                                catch (Exception ex)
-                                {
-                                    System.Diagnostics.Debug.WriteLine($"Error parsing record in GetRawRecordsForDateRange: {ex.Message} on row ID {reader.GetInt32(reader.GetOrdinal("id"))}");
-                                    throw;
-                                }
+                                Id = reader.GetInt32(reader.GetOrdinal("id")),
+                                ProcessName = processName,
+                                ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
+                                StartTime = DateTime.Parse(startText),
+                                EndTime = endText == null ? null : DateTime.Parse(endText),
+                                _accumulatedDuration = TimeSpan.FromMilliseconds(!reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0),
+                                IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
+                                LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
+                                Date = DateTime.Parse(dateText)
+                            };
+                            if (rowKey is { } key)
+                            {
+                                if (key == finalizedKey && !record.IsFocused && record.EndTime > record.StartTime)
+                                    live!.MarkRepresented();
+                                if (ObserveReportRow(reader, evidence, pending, key))
+                                    record.PendingReportKeys = [key];
                             }
+                            records.Add(record);
                         }
                     }
                 }
+            }
 
-                return records;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error in GetRawRecordsForDateRange: {ex.Message}");
-                System.Diagnostics.Debug.WriteLine(ex.StackTrace);
-                return null;
-            }
+            return records;
         }
 
         private static bool ObserveReportRow(SqliteDataReader reader, UsageReportEvidence? evidence, UsageSlice[]? pending, StoredUsageSliceKey key)
@@ -926,11 +808,9 @@ namespace ScreenTimeTracker.Services
                 vacuumCmd.CommandText = "VACUUM;";
                 vacuumCmd.ExecuteNonQuery();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is SqliteException or IOException)
             {
-                Debug.WriteLine(deleteCommitted
-                    ? $"Usage data deleted, but database compaction failed: {ex.Message}"
-                    : $"Error deleting usage data: {ex.Message}");
+                App.LogException(deleteCommitted ? "Usage data deleted, but database compaction failed" : "Deleting usage data failed", ex);
             }
 
             return deleteCommitted;

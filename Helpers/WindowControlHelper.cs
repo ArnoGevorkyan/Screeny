@@ -79,22 +79,14 @@ namespace ScreenTimeTracker.Helpers
                     }
 
                     // Set default size
-                    try
-                    {
-                        var display = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary);
-                        var scale = GetScaleAdjustment();
-                        _appWindow.Resize(new SizeInt32 { Width = (int)(initialWidth * scale), Height = (int)(initialHeight * scale) });
-                    }
-                    catch (Exception ex)
-                    {
-                        // Non-critical failure - window will use default size
-                        System.Diagnostics.Debug.WriteLine($"Failed to set window size: {ex.Message}");
-                    }
+                    var display = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Primary);
+                    var scale = GetScaleAdjustment();
+                    _appWindow.Resize(new SizeInt32 { Width = (int)(initialWidth * scale), Height = (int)(initialHeight * scale) });
                 }
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error setting up window: {ex.Message}");
+                App.LogException("Window setup failed", ex);
                 // Continue with default window settings
             }
         }
@@ -108,36 +100,28 @@ namespace ScreenTimeTracker.Helpers
             System.Diagnostics.Debug.WriteLine($"Attempting to load window icon from: {iconPath}"); 
             if (File.Exists(iconPath))
             {
-                try
+                // Let Windows choose the best size from the .ico file by specifying 0x0
+                IntPtr smallIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+                if (smallIcon != IntPtr.Zero) 
                 {
-                    // Let Windows choose the best size from the .ico file by specifying 0x0
-                    IntPtr smallIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
-                    if (smallIcon != IntPtr.Zero) 
-                    {
-                        SendMessage(_windowHandle, WM_SETICON, ICON_SMALL, smallIcon);
-                        System.Diagnostics.Debug.WriteLine("Set ICON_SMALL successfully (system chose size).");
-                    }
-                    else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"LoadImage failed for ICON_SMALL. Error: {Marshal.GetLastWin32Error()}");
-                    }
-                    
-                    // Let Windows choose the best size for the large icon too
-                    IntPtr bigIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
-                    if (bigIcon != IntPtr.Zero)
-                    {
-                        SendMessage(_windowHandle, WM_SETICON, ICON_BIG, bigIcon);
-                        System.Diagnostics.Debug.WriteLine("Set ICON_BIG successfully (system chose size).");
-                    }
-                     else
-                    {
-                        System.Diagnostics.Debug.WriteLine($"LoadImage failed for ICON_BIG. Error: {Marshal.GetLastWin32Error()}");
-                    }
+                    SendMessage(_windowHandle, WM_SETICON, ICON_SMALL, smallIcon);
+                    System.Diagnostics.Debug.WriteLine("Set ICON_SMALL successfully (system chose size).");
                 }
-                catch (Exception ex)
+                else
                 {
-                    // Non-critical failure - continue without icon
-                    System.Diagnostics.Debug.WriteLine($"Failed to set window icon: {ex.Message}");
+                    System.Diagnostics.Debug.WriteLine($"LoadImage failed for ICON_SMALL. Error: {Marshal.GetLastWin32Error()}");
+                }
+                
+                // Let Windows choose the best size for the large icon too
+                IntPtr bigIcon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+                if (bigIcon != IntPtr.Zero)
+                {
+                    SendMessage(_windowHandle, WM_SETICON, ICON_BIG, bigIcon);
+                    System.Diagnostics.Debug.WriteLine("Set ICON_BIG successfully (system chose size).");
+                }
+                 else
+                {
+                    System.Diagnostics.Debug.WriteLine($"LoadImage failed for ICON_BIG. Error: {Marshal.GetLastWin32Error()}");
                 }
             }
         }
@@ -150,14 +134,7 @@ namespace ScreenTimeTracker.Helpers
         private double GetScaleAdjustment()
         {
             // Get the system DPI
-            try
-            {
-                return _window.Content?.XamlRoot?.RasterizationScale ?? 1.0;
-            }
-            catch
-            {
-                return 1.0; // Default to no scaling if we can't get the DPI
-            }
+            return _window.Content?.XamlRoot?.RasterizationScale ?? 1.0;
         }
     }
 } 

@@ -26,6 +26,7 @@ namespace ScreenTimeTracker.Services
         private long _lastAppliedIdleObservation;
         private DateTime _lastRecordObservation;
         private bool _isIdle = false;
+        private bool _mediaCheckFailed;
         private AppUsageRecord? _idleRecord;
         private static readonly TimeSpan MaximumUnobservedInterval = TimeSpan.FromHours(24);
 
@@ -90,7 +91,7 @@ namespace ScreenTimeTracker.Services
         }
 
         // Helper to detect any system media session that is actively playing
-        private static bool IsAnyMediaPlaying()
+        private bool IsAnyMediaPlaying()
         {
             try
             {
@@ -102,7 +103,11 @@ namespace ScreenTimeTracker.Services
                         return true;
                 }
             }
-            catch { /* ignore environments where API not available */ }
+            catch (Exception ex)
+            {
+                if (!_mediaCheckFailed) App.LogException("Media playback check failed", ex);
+                _mediaCheckFailed = true;
+            }
             return false;
         }
 
@@ -200,7 +205,7 @@ namespace ScreenTimeTracker.Services
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"ERROR in Timer_Elapsed: {ex.Message}");
+                App.LogException("Tracking timer failed", ex);
             }
         }
 
@@ -229,30 +234,23 @@ namespace ScreenTimeTracker.Services
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"ERROR in CheckActiveWindow: {ex.Message}");
+                App.LogException("Foreground window check failed", ex);
             }
         }
 
         private string GetActiveWindowTitle(IntPtr handle)
         {
-            try
+            // Validate handle before using it
+            if (handle == IntPtr.Zero || !IsWindow(handle))
             {
-                // Validate handle before using it
-                if (handle == IntPtr.Zero || !IsWindow(handle))
-                {
-                    return string.Empty;
-                }
-                
-                const int nChars = 256;
-                StringBuilder buff = new StringBuilder(nChars);
-                if (GetWindowText(handle, buff, nChars) > 0)
-                {
-                    return buff.ToString();
-                }
+                return string.Empty;
             }
-            catch (Exception ex)
+            
+            const int nChars = 256;
+            StringBuilder buff = new StringBuilder(nChars);
+            if (GetWindowText(handle, buff, nChars) > 0)
             {
-                System.Diagnostics.Debug.WriteLine($"ERROR in GetActiveWindowTitle: {ex.Message}");
+                return buff.ToString();
             }
             return string.Empty;
         }
@@ -291,11 +289,6 @@ namespace ScreenTimeTracker.Services
             {
                 // Process has exited or access denied
                 System.Diagnostics.Debug.WriteLine($"Cannot access process: {ex.Message}");
-                return "Unknown";
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"ERROR in GetProcessName: {ex.Message}");
                 return "Unknown";
             }
         }
@@ -527,16 +520,9 @@ namespace ScreenTimeTracker.Services
                 if (!_disposed)
                 {
                     // Stop and dispose timer first to prevent any more events
-                    try
-                    {
-                        _timer.Stop();
-                        _timer.Elapsed -= Timer_Elapsed;
-                        _timer.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.WriteLine($"Error disposing timer: {ex.Message}");
-                    }
+                    _timer.Stop();
+                    _timer.Elapsed -= Timer_Elapsed;
+                    _timer.Dispose();
                     
                     IsTracking = false;
                     _currentRecord = null;
@@ -545,7 +531,7 @@ namespace ScreenTimeTracker.Services
 #if !UNIT_TEST
                     if (_focusHook != IntPtr.Zero)
                     {
-                        try { UnhookWinEvent(_focusHook); } catch { }
+                        UnhookWinEvent(_focusHook);
                         _focusHook = IntPtr.Zero;
                         _winEventDelegate = null;
                     }
