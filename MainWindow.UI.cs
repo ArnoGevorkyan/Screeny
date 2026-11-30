@@ -529,7 +529,6 @@ namespace ScreenTimeTracker
                 r.ProcessName.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase) &&
                 (!_viewModel.IsDateRangeSelected || r.StartTime == record.StartTime));
             if (_viewModel.IsDateRangeSelected && existing is { Id: not 0 }) return;
-            bool listed = existing != null || DashboardUsage.IsListed(record);
             bool isFocused = record.IsFocused && _trackingService?.IsTracking == true;
             var finalized = record.FinalizedForReport;
             record.FinalizedForReport = null;
@@ -548,7 +547,7 @@ namespace ScreenTimeTracker
                         row.SetFocus(false);
             }
 
-            if (existing == null && listed)
+            if (existing == null && DashboardUsage.IsListed(record))
             {
                 record.IsFocused = isFocused;
                 if (isFocused) record.SetFocus(true);
@@ -576,7 +575,7 @@ namespace ScreenTimeTracker
                 existing.RaiseDurationChanged();
             }
 
-            if (!record.EndTime.HasValue && contributes && listed)
+            if (!record.EndTime.HasValue && contributes)
                 _listedOpenVisit = (record.ProcessName, record.StartTime);
 
             _isChartDirty = true;
