@@ -2,35 +2,33 @@
 
 *Last updated: November 29, 2026*
 
-Screeny keeps usage history and diagnostic logs on your device. It does not upload those files, send telemetry, or provide cloud sync or cloud backup.
+Screeny keeps your usage history and diagnostic logs on your device. It doesn't upload them, send telemetry, or offer cloud sync or backup.
 
 ## Usage history
 
-While tracking is on, Screeny checks which app is in the foreground and records periods of use or inactivity. A saved session includes a record ID, process name, display name, date, start and end times, duration, focus status, and the time Screeny saved the record. The display name comes from the executable's product name, or its file description when the product name is empty or the generic Windows name.
+While tracking is on, Screeny checks which app is in the foreground. For each period of use, it saves a record ID, the app's process name and display name, the date, start and end times, duration, whether the app had focus, and when the record was saved.
 
-Screeny reads window titles to distinguish sessions. It looks up executable paths to get app names and icons. Window titles, executable paths, process IDs, and window handles are used while Screeny runs and are not saved as usage fields. A title change can still start a new session, so its timing can show up in your history.
+Screeny reads window titles and executable paths while it runs. It uses titles to split sessions and paths to find app names and icons. It doesn't save titles, paths, process IDs, or window handles. A title change can start a new session, so the timing of that change can appear in your history.
 
-Screeny saves history in an ordinary SQLite database, `screentime.db`, without app-level encryption. SQLite can create companion journal files. Screeny can also keep a renamed copy of a database it finds to be corrupt. For an unpackaged copy, these files are under `%LOCALAPPDATA%\ScreenTimeTracker`. Windows can redirect files for a packaged copy.
-
-When Windows provides a file identifier, Screeny uses it in memory to check that it reopens the original database. It does not save or upload that identifier.
-
-Older versions could save an unfinished visit without an end time. Screeny leaves those rows in the local database but omits them from the app list.
+Screeny saves history in an SQLite database named `screentime.db`. Screeny doesn't encrypt it. SQLite can create journal files beside it. If Screeny finds the database corrupt, it renames it and keeps that copy. These files are in `%LOCALAPPDATA%\ScreenTimeTracker`. For the Microsoft Store version, Windows can store them in a private app data folder instead.
 
 ## Diagnostic logs
 
-Screeny tries to append to `app_log.txt` in its app data folder. New startup entries can include timestamps, launch mode, and Windows and .NET version details. New startup and fatal error entries include the event, exception type, and error code. Screeny skips an entry if it cannot write the log or if the entry would take it over 1 MiB. It does not remove or sanitize existing logs. Older logs can still contain unredacted launch arguments, computer and folder names, exception messages, stack traces, and other exception details. Older versions could also write `Screeny_ErrorLog.txt` next to the executable; that file may still be present.
+Screeny writes `app_log.txt` in the same folder. Startup entries can include timestamps, how Screeny started, and Windows and .NET versions. Error entries include the event, the exception type, and an error code. Screeny doesn't let the log grow past 1 MiB.
 
-Treat the database, its companion files and backups, and the logs as private. Don't post raw files in a public support request.
+Logs from older versions can contain launch arguments, computer and folder names, error messages, and stack traces. Screeny doesn't remove or clean old log entries. Older versions could also write `Screeny_ErrorLog.txt` next to the app.
 
-## Reset and uninstall
+Treat the database, its journal and backup files, and the logs as private. Don't attach them to a public support request.
 
-You can view your history in Screeny. The tray menu's **Delete all data…** action clears usage records from the current database and discards queued sessions when deletion succeeds. It does not remove the database file, diagnostic logs, the file that marks the first launch, or backups. It is not a secure erase. If tracking resumes, Screeny can record new sessions.
+## Delete your data
 
-In unsigned package tests, Windows removed the package-managed history database on uninstall. When `%LOCALAPPDATA%\ScreenTimeTracker` existed as an empty folder before first launch, the database and its new visits remained there after uninstall. Logs and backups outside package-managed storage can also remain. See [how Windows handles files for packaged desktop apps](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later).
+To delete your usage history, right-click the Screeny icon in the notification area and select **Delete all data…**. This deletes the records in the database, but it doesn't delete the database file, the logs, backups, or the file that marks the first launch. It isn't a secure erase. If tracking is on, Screeny records new usage after the deletion.
+
+When you uninstall Screeny, Windows removes the files it kept in the private app data folder. If `%LOCALAPPDATA%\ScreenTimeTracker` existed before Screeny first ran, the history database stays in that folder after uninstall. Logs and backups outside the private folder can also stay. To remove them, delete the folder. Read [how Windows handles app data for packaged desktop apps](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later).
 
 ## Windows permissions
 
-Screeny runs as a full-trust desktop app and can track usage in the background. Windows does not restrict it to its own data folder. Access to its files depends on Windows permissions, so other software or people with sufficient access can read them.
+Screeny runs as a full-trust desktop app, so it can track usage in the background. Windows doesn't limit Screeny to its own folder. Windows file permissions control access to Screeny's files, so other software or people with enough access can read them.
 
 ## Contact
 

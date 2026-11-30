@@ -22,7 +22,7 @@ dotnet test ScreenTimeTracker.Core.Tests/ScreenTimeTracker.Core.Tests.csproj
 dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
 ```
 
-The portable core suite checks finalized-only writes, duplicate offers after reopening the ledger, selected-day totals, which executable name new rows save, and retry order after a SQLite write lock. The ledger suite checks that a blocked visit counts once in Today and date ranges before and after commit, that a successful save does not report a new loss when history is already incomplete, that a finished visit an older version saved as focused counts its stored length once in the daily list, chart and range list, and that the daily and range lists show saved app names, with the process name for rows saved without one or with the generic Windows name, and that a temporarily read-only ledger saves the blocked visit and the next one once write access returns. The Windows-only ledger case uses real file sharing to check that the first finalized visit reaches the original ledger before replay.
+The core suite checks tracking, saving, save retries, day totals, and app names. The ledger suite checks save recovery, report totals while a visit waits to be saved, and how the app list shows saved names. Its Windows-only case uses real file sharing.
 
 Both projects use synthetic records and temporary SQLite databases, not the user's ledger. They don't launch WinUI or check native foreground hooks, idle or power messages, UI or tray behavior, packaged startup, or sustained SQLite contention.
 
@@ -35,10 +35,6 @@ For local packaged debugging, use Visual Studio 2026 with the WinUI application 
 The default signing configuration expects a certificate that isn't in the repo. Use a separate test package and follow [Microsoft's MSIX signing guide](https://learn.microsoft.com/en-us/windows/msix/package/sign-app-package-using-signtool). Leave the Store identity in [Package.appxmanifest](../Package.appxmanifest) unchanged. The CI build doesn't produce a signed package or submit anything to the Store.
 
 Use a disposable Windows profile for checks that can affect saved history. For the paths your change touches, check normal and Windows startup, tracking across app changes, date ranges, deletion, tray show and exit, and suspend and resume. Check packaged launch separately from the build.
-
-For a selected-history read failure, verify that a UI Automation listener receives `LiveRegionChanged` from `HistoryStatus` with the retry text already set. Reading the text and its polite setting is not an event check. Test Narrator speech separately.
-
-To check older history, seed a disposable database with a finalized six-minute visit yesterday and a separate five-minute row for the same app with no end time. Pause tracking, select **Yesterday**, and check that the app list, headline, summary and Most Used all show six minutes, with one bar for the finalized visit. Read the database separately to confirm that neither stored row changed.
 
 ## Inspect dependencies
 
