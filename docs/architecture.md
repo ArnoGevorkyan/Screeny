@@ -8,7 +8,7 @@
 
 ## Local history
 
-[MainWindow.UI.cs](../MainWindow.UI.cs) sends finalized slices to [UsageSliceWriter](../Services/UsageSliceWriter.cs). The writer queues slices in memory, retries a busy database, and retries read-only or unopenable database errors up to eight times before it reports unsaved usage. The writer's health drives the **Saving delayed** and **Some usage not saved** status text. Slices still queued when the process ends are lost. Open records are never written as history.
+[MainWindow.UI.cs](../MainWindow.UI.cs) sends finalized slices to [UsageSliceWriter](../Services/UsageSliceWriter.cs). The writer queues slices in memory, retries a busy database, and retries read-only or unopenable database errors up to eight times before it reports unsaved usage. The writer's health drives the **Saving delayed** and **Some usage not saved** status text. Slices still queued when the process ends are lost. Open records are never written as history. **Delete all data…** pauses the writer and deletes on a background thread, so the window keeps responding while another program holds the database's write lock. If the lock outlasts the 30-second SQLite command timeout, the deletion fails, deletes nothing, and keeps the queued slices.
 
 [DatabaseService](../Services/DatabaseService.cs) owns the SQLite schema, migrations, and history queries. After initialization, it opens the database without creating a replacement and, when Windows provides a file ID, checks that it reopened the same file. FAT32 and exFAT volumes have no file ID, so there it reopens the same path without the check. Each row holds the process name, application name, interval times, and duration. Window titles are not stored.
 
