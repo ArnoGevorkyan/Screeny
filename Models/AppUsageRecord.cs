@@ -138,6 +138,8 @@ namespace ScreenTimeTracker.Models
 
         public string FormattedStartTime => StartTime.ToString("HH:mm");
 
+        public override string ToString() => $"{DisplayName}, {FormattedDuration}";
+
         public bool IsFromDate(DateTime date)
         {
             return StartTime.Date == date.Date;
