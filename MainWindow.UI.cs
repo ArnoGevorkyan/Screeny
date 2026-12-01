@@ -14,7 +14,7 @@ namespace ScreenTimeTracker
     public sealed partial class MainWindow
     {
         private volatile int _usageViewRevision;
-        private int _liveReportRevision;
+        private int _finalizedReportRevision;
         private int _chartRevision;
         private bool _chartRefreshPending;
         private bool _chartRefreshRequested;
@@ -458,7 +458,8 @@ namespace ScreenTimeTracker
         {
             var revision = _usageViewRevision;
             if (_disposed || !_dashboardVisible) return;
-            Interlocked.Increment(ref _liveReportRevision);
+            if (record.EndTime.HasValue)
+                Interlocked.Increment(ref _finalizedReportRevision);
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (!IsCurrentUsageView(revision) || !CanRefreshHistory) return;

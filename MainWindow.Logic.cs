@@ -234,22 +234,19 @@ namespace ScreenTimeTracker
             var readLive = includeLive && today >= start && today <= end;
             try
             {
-                while (IsCurrentUsageView(revision))
+                for (var attempt = 0; ; attempt++)
                 {
-                    var liveRevision = Volatile.Read(ref _liveReportRevision);
+                    var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
                     var evidence = new UsageReportEvidence();
                     var report = await Task.Run(() => ReadSelectedReport(start, end, isRange, includeLive, evidence))
                         ?? throw new InvalidOperationException("History storage is unavailable.");
                     if (!IsCurrentUsageView(revision)) return;
                     if (hasPreviousView && _chartRevision != chartRevision) return;
-                    if (readLive && Volatile.Read(ref _liveReportRevision) != liveRevision)
+                    if (readLive && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
                     {
-                        if (hasPreviousView)
-                        {
-                            _isChartDirty = true;
-                            return;
-                        }
-                        continue;
+                        _isChartDirty = true;
+                        if (hasPreviousView) return;
+                        if (attempt == 0) continue;
                     }
 
                     PublishReportRows(report.Rows!, evidence, isRange);
