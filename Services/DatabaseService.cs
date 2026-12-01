@@ -894,7 +894,7 @@ namespace ScreenTimeTracker.Services
 
             foreach (var rec in records)
             {
-                if (rec.Duration.TotalSeconds < 5) continue;
+                if (rec.Duration < Helpers.DashboardUsage.ShortestListedVisit) continue;
                 
                 var temp = new AppUsageRecord { ProcessName = rec.ProcessName, WindowTitle = rec.WindowTitle };
                 Helpers.ApplicationProcessingHelper.ProcessApplicationRecord(temp);

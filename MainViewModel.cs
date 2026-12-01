@@ -18,6 +18,21 @@ namespace ScreenTimeTracker
         // Domain collection to which the UI ListView/Chart will bind
         public ObservableCollection<AppUsageRecord> Records { get; } = new();
 
+        internal ObservableCollection<AppUsageRecord> RankedApps { get; } = new();
+        private bool _showAppTotals;
+        public bool ShowAppTotals
+        {
+            get => _showAppTotals;
+            set
+            {
+                if (_showAppTotals == value) return;
+                _showAppTotals = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ListedRecords)));
+            }
+        }
+
+        public ObservableCollection<AppUsageRecord> ListedRecords => ShowAppTotals ? RankedApps : Records;
+
         private DateTime _selectedDate = DateTime.Today;
         public DateTime SelectedDate
         {
