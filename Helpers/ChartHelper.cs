@@ -362,12 +362,6 @@ namespace ScreenTimeTracker.Helpers
                     yAxisMax = Math.Ceiling(yAxisMax / 2) * 2;
                 }
 
-                const double baseHourStep = 2;
-                const int maxRangeYAxisIntervals = 6;
-                double yAxisStep = timePeriod == TimePeriod.Weekly || yAxisMax > 4
-                    ? baseHourStep * Math.Ceiling(yAxisMax / (baseHourStep * maxRangeYAxisIntervals))
-                    : (yAxisMax < 0.1 ? 0.05 : 0.5);
-
                 // Create the column series with system accent color
                 var columnSeries = new ColumnSeries<double>
                 {
@@ -389,7 +383,17 @@ namespace ScreenTimeTracker.Helpers
                 double minStep = Math.Max(1, Math.Ceiling(labelCount / targetLabelCount));
 
                 // Rotate labels only up to 45° for readability
-                double rotation = labelCount > 12 ? 45 : 0;
+                bool rotateDateLabels = labelCount > 12;
+                double rotation = rotateDateLabels ? 45 : 0;
+
+                const double baseHourStep = 2;
+                const int standardMaxYAxisIntervals = 6;
+                double yAxisStep = timePeriod == TimePeriod.Weekly || yAxisMax > 4 ? baseHourStep : (yAxisMax < 0.1 ? 0.05 : 0.5);
+                if (yAxisMax > baseHourStep * standardMaxYAxisIntervals)
+                {
+                    int maxYAxisIntervals = rotateDateLabels ? 4 : standardMaxYAxisIntervals;
+                    yAxisStep = baseHourStep * Math.Ceiling(yAxisMax / (baseHourStep * maxYAxisIntervals));
+                }
 
                 chart.XAxes = new Axis[]
                 {
