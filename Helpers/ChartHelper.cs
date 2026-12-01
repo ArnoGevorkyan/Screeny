@@ -362,6 +362,12 @@ namespace ScreenTimeTracker.Helpers
                     yAxisMax = Math.Ceiling(yAxisMax / 2) * 2;
                 }
 
+                const double baseHourStep = 2;
+                const int maxRangeYAxisIntervals = 6;
+                double yAxisStep = timePeriod == TimePeriod.Weekly || yAxisMax > 4
+                    ? baseHourStep * Math.Ceiling(yAxisMax / (baseHourStep * maxRangeYAxisIntervals))
+                    : (yAxisMax < 0.1 ? 0.05 : 0.5);
+
                 // Create the column series with system accent color
                 var columnSeries = new ColumnSeries<double>
                 {
@@ -411,7 +417,7 @@ namespace ScreenTimeTracker.Helpers
                         MinLimit        = 0,
                         MaxLimit        = yAxisMax,
                         ForceStepToMin  = true,
-                        MinStep         = timePeriod == TimePeriod.Weekly ? 2 : (yAxisMax > 4 ? 2 : (yAxisMax < 0.1 ? 0.05 : 0.5)),
+                        MinStep         = yAxisStep,
                         Labeler         = TimeUtil.FormatHoursForYAxis,
                         SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100)) // Subtle grid lines
                     }
