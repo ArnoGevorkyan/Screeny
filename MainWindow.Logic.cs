@@ -2,7 +2,6 @@ using System;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using System.Threading.Tasks;
-using Microsoft.UI.Dispatching;
 using ScreenTimeTracker.Models;
 using System.Linq;
 using Microsoft.UI.Xaml.Automation;
@@ -13,77 +12,34 @@ using ScreenTimeTracker.Helpers;
 
 namespace ScreenTimeTracker
 {
-    // This partial class will gradually absorb lifecycle logic, services, timers, and power-event handling
-    // migrated out of the original MainWindow.xaml.cs. For now it is an empty placeholder to keep the project
-    // compiling while we refactor incrementally.
     public sealed partial class MainWindow
     {
-        // ---------------- Power-notification plumbing ----------------
-        // These were moved out of the giant code-behind to keep UI file lean.
-        
         private void RegisterPowerNotifications()
         {
             if (_hWnd == IntPtr.Zero)
             {
-                System.Diagnostics.Debug.WriteLine("Cannot register power notifications: HWND is zero.");
+                App.WriteToLog("Power notification registration failed: no window handle.");
                 return;
             }
 
-            try
-            {
-                Guid consoleGuid = GuidConsoleDisplayState; // Need local copy for ref parameter
-                _hConsoleDisplayState = RegisterPowerSettingNotification(_hWnd, ref consoleGuid, DEVICE_NOTIFY_WINDOW_HANDLE);
-                if (_hConsoleDisplayState == IntPtr.Zero)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Failed to register for GuidConsoleDisplayState. Error: {Marshal.GetLastWin32Error()}");
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine("Successfully registered for GuidConsoleDisplayState.");
-                }
-
-                Guid awayGuid = GuidSystemAwayMode; // Need local copy for ref parameter
-                _hSystemAwayMode = RegisterPowerSettingNotification(_hWnd, ref awayGuid, DEVICE_NOTIFY_WINDOW_HANDLE);
-                if (_hSystemAwayMode == IntPtr.Zero)
-                {
-                    System.Diagnostics.Debug.WriteLine($"Failed to register for GuidSystemAwayMode. Error: {Marshal.GetLastWin32Error()}");
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine("Successfully registered for GuidSystemAwayMode.");
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error registering power notifications: {ex.Message}");
-            }
+            _hConsoleDisplayState = RegisterPowerNotification(GuidConsoleDisplayState, "display state");
+            _hSystemAwayMode = RegisterPowerNotification(GuidSystemAwayMode, "away mode");
         }
 
-        private void UnregisterPowerNotifications()
+        private IntPtr RegisterPowerNotification(Guid setting, string name)
         {
-            try
-            {
-                if (_hConsoleDisplayState != IntPtr.Zero)
-                {
-                    if (UnregisterPowerSettingNotification(_hConsoleDisplayState))
-                        System.Diagnostics.Debug.WriteLine("Successfully unregistered GuidConsoleDisplayState.");
-                    else
-                        System.Diagnostics.Debug.WriteLine($"Failed to unregister GuidConsoleDisplayState. Error: {Marshal.GetLastWin32Error()}");
-                    _hConsoleDisplayState = IntPtr.Zero;
-                }
-                if (_hSystemAwayMode != IntPtr.Zero)
-                {
-                    if (UnregisterPowerSettingNotification(_hSystemAwayMode))
-                        System.Diagnostics.Debug.WriteLine("Successfully unregistered GuidSystemAwayMode.");
-                    else
-                        System.Diagnostics.Debug.WriteLine($"Failed to unregister GuidSystemAwayMode. Error: {Marshal.GetLastWin32Error()}");
-                    _hSystemAwayMode = IntPtr.Zero;
-                }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error unregistering power notifications: {ex.Message}");
-            }
+            var handle = RegisterPowerSettingNotification(_hWnd, ref setting, DEVICE_NOTIFY_WINDOW_HANDLE);
+            if (handle == IntPtr.Zero)
+                App.WriteToLog($"Power notification registration failed for {name} (Win32 error {Marshal.GetLastWin32Error()}).");
+            return handle;
+        }
+
+        private static void UnregisterPowerNotification(ref IntPtr handle, string name)
+        {
+            if (handle == IntPtr.Zero) return;
+            if (!UnregisterPowerSettingNotification(handle))
+                App.WriteToLog($"Power notification unregistration failed for {name} (Win32 error {Marshal.GetLastWin32Error()}).");
+            handle = IntPtr.Zero;
         }
 
         // ---------------- Lifecycle & disposal ----------------
@@ -95,7 +51,8 @@ namespace ScreenTimeTracker
                 _trayIconHelper?.Dispose();
 
                 // Unregister power notifications
-                UnregisterPowerNotifications();
+                UnregisterPowerNotification(ref _hConsoleDisplayState, "display state");
+                UnregisterPowerNotification(ref _hSystemAwayMode, "away mode");
 
                 // Restore original window procedure
                 RestoreWindowProc();
@@ -143,43 +100,34 @@ namespace ScreenTimeTracker
             }
         }
 
-        private void DoAutoSave()
+        private async Task DoPeriodicMaintenanceAsync()
         {
-            try
+            _autoSaveCycleCount++;
+            if (_autoSaveCycleCount >= 12 && _databaseService != null)
             {
-                _autoSaveCycleCount++;
-                if (_autoSaveCycleCount >= 12 && _databaseService != null)
+                _autoSaveCycleCount = 0;
+                _ = Task.Run(() =>
                 {
-                    _autoSaveCycleCount = 0;
-                    Task.Run(() =>
+                    try
                     {
-                        try
-                        {
-                            _databaseService.PerformDatabaseMaintenance();
-                        }
-                        catch (Exception ex)
-                        {
-                            System.Diagnostics.Debug.WriteLine($"Error during database maintenance: {ex.Message}");
-                        }
-                    });
-                }
+                        _databaseService.PerformDatabaseMaintenance();
+                    }
+                    catch (Exception ex)
+                    {
+                        App.LogException("Database maintenance failed", ex);
+                    }
+                });
+            }
 
-                if (!CanRefreshHistory) return;
-                CleanupSystemProcesses();
-                if (_viewModel.SelectedDate.Date == DateTime.Now.Date && _viewModel.CurrentTimePeriod == TimePeriod.Daily)
-                {
-                    ++_usageViewRevision;
-                    LoadRecordsForDate(_viewModel.SelectedDate, passive: true);
-                }
-                else
-                {
-                    UpdateUsageChart();
-                }
-            }
-            catch (Exception ex)
+            if (!CanRefreshHistory) return;
+            CleanupSystemProcesses();
+            if (_viewModel.SelectedDate.Date == DateTime.Today && !_viewModel.IsDateRangeSelected)
             {
-                System.Diagnostics.Debug.WriteLine($"Error in auto-save: {ex}");
+                ++_usageViewRevision;
+                await LoadCurrentSelectionAsync(restoring: true);
             }
+            else
+                UpdateUsageChart();
         }
 
         [Flags]
@@ -208,7 +156,7 @@ namespace ScreenTimeTracker
             }
             catch (Exception ex) when (requested)
             {
-                System.Diagnostics.Debug.WriteLine($"Error starting tracking: {ex.Message}");
+                App.LogException("Starting tracking failed", ex);
                 if (!_disposed && Content?.XamlRoot != null)
                 {
                     var dialog = new ContentDialog
@@ -274,83 +222,49 @@ namespace ScreenTimeTracker
             DoChartRefresh();
         }
 
-        // Helper to retrieve current live records for today
-        private List<AppUsageRecord> GetLiveRecordsForToday()
+        private async Task LoadCurrentSelectionAsync(bool restoring)
         {
-            return _trackingService?.GetRecords()
-                       ?.Where(r => r.IsFromDate(DateTime.Today))
-                       ?.ToList() ?? new List<AppUsageRecord>();
-        }
-
-        // ---------------- Data loading logic ----------------
-        private void LoadRecordsForDate(DateTime date, bool passive = false)
-        {
-            bool hasPreviousView = passive && _loadedDashboardVisits != null;
-
-            List<AppUsageRecord> records = new();
-            List<AppUsageRecord>? hourlyRecords = null;
-            var evidence = new UsageReportEvidence();
+            var revision = _usageViewRevision;
+            var chartRevision = _chartRevision;
+            var (start, end) = GetCurrentViewDateRange();
+            var isRange = _viewModel.IsDateRangeSelected;
+            var hasPreviousView = restoring && _loadedDashboardVisits != null;
+            var includeLive = !isRange || restoring;
+            var today = DateTime.Today;
+            var readLive = includeLive && today >= start && today <= end;
             try
             {
-                switch (_viewModel.CurrentTimePeriod)
+                while (IsCurrentUsageView(revision))
                 {
-                    case TimePeriod.Weekly:
-                        var startOfWeek = date.AddDays(-(int)date.DayOfWeek);
-                        var endOfWeek   = startOfWeek.AddDays(6);
-                        records = BuildRecords(() => _databaseService!.GetDashboardRecordsWithLive(startOfWeek, endOfWeek,
-                            UsageReportSnapshot.Capture(_trackingService, _sliceWriter, startOfWeek, endOfWeek, includeLive: false), includeAllStoredRows: true)
-                            ?? throw new InvalidOperationException("History storage is unavailable."));
-                        AveragePanel.Visibility = Visibility.Visible;
-                        break;
-                    case TimePeriod.Daily:
-                    default:
-                        var report = Task.Run(() => ReadSelectedReport(date, date, isRange: false, includeLive: true, evidence)).Result
-                            ?? throw new InvalidOperationException("History storage is unavailable.");
-                        records = report.Rows!;
-                        hourlyRecords = report.Visits;
-                        AveragePanel.Visibility = Visibility.Collapsed;
-                        break;
+                    var liveRevision = Volatile.Read(ref _liveReportRevision);
+                    var evidence = new UsageReportEvidence();
+                    var report = await Task.Run(() => ReadSelectedReport(start, end, isRange, includeLive, evidence))
+                        ?? throw new InvalidOperationException("History storage is unavailable.");
+                    if (!IsCurrentUsageView(revision)) return;
+                    if (hasPreviousView && _chartRevision != chartRevision) return;
+                    if (readLive && Volatile.Read(ref _liveReportRevision) != liveRevision)
+                    {
+                        if (hasPreviousView)
+                        {
+                            _isChartDirty = true;
+                            return;
+                        }
+                        continue;
+                    }
+
+                    PublishReportRows(report.Rows!, evidence, isRange);
+                    if (hasPreviousView) UpdateUsageChart(report.Visits);
+                    else UpdateChartViewMode(report.Visits);
+                    ShowHistory(HistoryState.Ready);
+                    return;
                 }
-
-                PublishReportRows(records, evidence, isRange: false);
-
-                if (hasPreviousView) UpdateUsageChart(hourlyRecords ?? records);
-                else UpdateChartViewMode(hourlyRecords ?? records);
-                ShowHistory(HistoryState.Ready);
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error loading records: {ex.Message}");
-                if (hasPreviousView)
-                {
-                    RestoreCachedDashboard();
-                    return;
-                }
-                ShowHistory(HistoryState.Failed);
-            }
-        }
-
-        // ---------------- Date range loading logic ----------------
-        private void LoadRecordsForDateRange(DateTime startDate, DateTime endDate, bool restoring = false)
-        {
-            try
-            {
-                var evidence = new UsageReportEvidence();
-                var report = Task.Run(() => ReadSelectedReport(startDate, endDate, isRange: true, includeLive: restoring, evidence)).Result
-                    ?? throw new InvalidOperationException("History storage is unavailable.");
-                PublishReportRows(report.Rows!, evidence, isRange: true);
-                UpdateViewModeAndChartForDateRange(report.Visits);
-                ShowHistory(HistoryState.Ready);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error loading records for date range: {ex.Message}");
-                if (restoring && _loadedDashboardVisits != null)
-                {
-                    RestoreCachedDashboard();
-                    return;
-                }
-                ShowHistory(HistoryState.Failed);
+                App.LogException("Loading the selected usage report failed", ex);
+                if (!IsCurrentUsageView(revision)) return;
+                if (hasPreviousView) RestoreCachedDashboard();
+                else ShowHistory(HistoryState.Failed);
             }
         }
 
@@ -399,53 +313,5 @@ namespace ScreenTimeTracker
             }
         }
 
-        /// <summary>
-        /// Calculates the total active time covered by a set of records, merging overlapping intervals so time isn't double-counted.
-        /// </summary>
-        private TimeSpan CalculateTotalActiveTime(List<AppUsageRecord> records)
-        {
-            var intervals = records
-                .Select(r => new { Start = r.StartTime, End = r.StartTime + r.Duration })
-                .Where(iv => iv.End > iv.Start)
-                .OrderBy(iv => iv.Start)
-                .ToList();
-
-            var merged = new List<(DateTime Start, DateTime End)>();
-
-            foreach (var iv in intervals)
-            {
-                if (!merged.Any() || iv.Start > merged.Last().End)
-                {
-                    merged.Add((iv.Start, iv.End));
-                }
-                else
-                {
-                    var last = merged[^1];
-                    merged[^1] = (last.Start, iv.End > last.End ? iv.End : last.End);
-                }
-            }
-
-            TimeSpan total = TimeSpan.Zero;
-            foreach (var span in merged)
-                total += span.End - span.Start;
-
-            return total;
-        }
-
-        // ---------------- Utility helpers (non-UI) ----------------
-
-        // -------------------------------------------------------------
-        // Helper: build and canonicalise record list on a background thread
-        // -------------------------------------------------------------
-        private static List<AppUsageRecord> BuildRecords(Func<List<AppUsageRecord>> query)
-        {
-            return Task.Run(() =>
-            {
-                var list = query();
-                foreach (var r in list)
-                    ApplicationProcessingHelper.ProcessApplicationRecord(r);
-                return list;
-            }).Result;
-        }
     }
 } 
