@@ -36,7 +36,7 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
         {
             var day = (record.Date == default ? record.StartTime : record.Date).Date;
             if (day < start || day > end || day > now.Date ||
-                record.EndTime is not { } endTime || endTime <= record.StartTime ||
+                record.EndTime is not { } endTime || !record.HasPositiveInterval ||
                 (record.Id != 0 ? record.IsFocused : endTime > now) ||
                 ProcessFilter.ShouldIgnoreProcess(ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName)))
                 continue;
