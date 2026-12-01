@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using ScreenTimeTracker.Tests;
@@ -9,6 +10,100 @@ namespace ScreenTimeTracker.Ledger.Tests;
 [TestClass]
 public sealed class UsageReportAggregationTests : LedgerFixture
 {
+    [TestMethod]
+    public async Task Reports_ConsistentLongVisit_CountsFullDurationBeforeAndAfterCommit()
+    {
+        var start = Start.Date.AddHours(1);
+        var captured = CreateSlice("fixture-editor", start, 18 * 3600);
+        var expected = new[] { ("fixture-editor", "Fixture app", 64_800d) };
+        using (var db = OpenDatabase())
+        {
+            AssertReports(db, () => new([captured], null, null), expected, expected);
+            Assert.IsEmpty(db.GetRawRecordsForDateRange(start.Date, start.Date));
+
+            var writer = new UsageSliceWriter(db, (_, _, _) => { });
+            try
+            {
+                writer.Enqueue(captured);
+                Assert.IsTrue(await writer.WaitForDrainAsync());
+                Assert.AreEqual(PersistenceResult.DuplicateIgnored, db.SaveSliceWithResult(captured));
+            }
+            finally
+            {
+                writer.Stop();
+            }
+        }
+
+        using var reopened = OpenDatabase();
+        AssertReports(reopened, () => new([captured], null, null), expected, expected);
+        CollectionAssert.AreEquivalent(expected, Rows(reopened.GetRawRecordsForDateRange(start.Date, start.Date)));
+    }
+
+    [TestMethod]
+    [DataRow("2025-11-02T00:30:00.0000000-04:00", "2025-11-02T18:30:00.0000000-05:00", 18, 18)]
+    [DataRow("2026-03-08T00:30:00.0000000-05:00", "2026-03-08T18:30:00.0000000-04:00", 18, 16)]
+    [DataRow("2026-05-20T01:00:00", "2026-05-20T19:00:00", 18, 18)]
+    [DataRow("2026-05-20T01:00:00+00:00", "2026-05-21T04:00:00+00:00", 26, 24)]
+    public void Reports_LegacyLongRow_UsesStoredDurationOnlyWhenWithinSpan(string start, string end,
+        int storedHours, int reportedHours)
+    {
+        var day = DateTime.ParseExact(start[..10], "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        using var db = OpenDatabase();
+        using var connection = new SqliteConnection($"Data Source={DatabasePath}");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused)
+            VALUES ($date, 'fixture-legacy', 'Fixture app', $start, $end, $duration, 0)
+            """;
+        command.Parameters.AddWithValue("$date", start[..10]);
+        command.Parameters.AddWithValue("$start", start);
+        command.Parameters.AddWithValue("$end", end);
+        command.Parameters.AddWithValue("$duration", storedHours * 3_600_000L);
+        Assert.AreEqual(1, command.ExecuteNonQuery());
+
+        var expected = new[] { ("fixture-legacy", "Fixture app", reportedHours * 3600d) };
+        AssertReports(db, () => new([], null, null), expected, expected, day);
+        CollectionAssert.AreEquivalent(expected, Rows(db.GetRawRecordsForDateRange(day, day)));
+
+        command.CommandText = "SELECT start_time, end_time, duration FROM app_usage";
+        using var row = command.ExecuteReader();
+        Assert.IsTrue(row.Read());
+        Assert.AreEqual((start, end, storedHours * 3_600_000L), (row.GetString(0), row.GetString(1), row.GetInt64(2)));
+        Assert.IsFalse(row.Read());
+    }
+
+    [TestMethod]
+    public void Reports_LongVisitThroughRepeatedHour_PreservesElapsedSpanAndChartBins()
+    {
+        var start = DateTimeOffset.Parse("2026-11-01T00:30:00-04:00", System.Globalization.CultureInfo.InvariantCulture);
+        var end = DateTimeOffset.Parse("2026-11-01T17:30:00-05:00", System.Globalization.CultureInfo.InvariantCulture);
+        var day = start.Date;
+        Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", start, end, out var slice));
+        Assert.IsNotNull(slice);
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
+        var pending = new UsageReportSnapshot([slice], null, null);
+        var hourly = new List<AppUsageRecord>();
+        var daily = db.GetDetailRecordsWithLive(day, pending, hourly, requireHistory: true);
+        var range = db.GetDashboardRecordsWithLive(day.AddDays(-1), day, pending);
+        Assert.AreEqual(TimeSpan.FromHours(18), daily!.Single().Duration);
+
+        var eastern = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+        foreach (var visits in new[] { hourly, range! })
+        {
+            var copy = visits.Single().CreateSnapshot();
+            Assert.AreEqual((start, end), copy.CapturedInterval);
+            var report = DashboardUsage.Calculate([copy], day, day, day.AddDays(1));
+            Assert.AreEqual(TimeSpan.FromHours(18), report.Total);
+            var bins = UsageIntervals.HourlyHours(report.Visits, eastern, day.AddDays(1));
+            Assert.AreEqual(1d, bins[(1, false)]);
+            Assert.AreEqual(1d, bins[(1, true)]);
+            Assert.AreEqual(18d, bins.Values.Sum());
+        }
+    }
+
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
@@ -82,9 +177,9 @@ public sealed class UsageReportAggregationTests : LedgerFixture
     }
 
     private static void AssertReports(DatabaseService db, Func<UsageReportSnapshot> capture,
-        (string, string, double)[] expectedApps, (string, string, double)[] expectedVisits)
+        (string, string, double)[] expectedApps, (string, string, double)[] expectedVisits, DateTime? selectedDay = null)
     {
-        var day = Start.Date;
+        var day = selectedDay ?? Start.Date;
         var hourly = new List<AppUsageRecord>();
         var apps = db.GetDetailRecordsWithLive(day, capture(), hourly, requireHistory: true);
         var range = db.GetDashboardRecordsWithLive(day.AddDays(-1), day, capture());

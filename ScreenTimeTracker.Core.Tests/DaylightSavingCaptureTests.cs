@@ -11,6 +11,54 @@ namespace ScreenTimeTracker.Core.Tests;
 public sealed class DaylightSavingCaptureTests : LedgerFixture
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LongVisit_LiveAndReopened_PreservesElapsedTime(bool idle)
+    {
+        var start = new DateTimeOffset(Start.Date.AddHours(1));
+        var now = start;
+        var expected = TimeSpan.FromHours(18);
+        using (var db = OpenDatabase())
+        using (var tracker = new WindowTrackingService { ClockForTest = () => now })
+        {
+            var writer = new UsageSliceWriter(db, (_, _, _) => { });
+            tracker.UsageSliceFinalized += (_, slice) => writer.Enqueue(slice);
+            try
+            {
+                tracker.StartTracking();
+                if (idle)
+                    tracker.ApplyIdleStateForTest(true, now.DateTime);
+                else
+                    tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
+
+                for (int hour = 1; hour <= 18; hour++)
+                {
+                    now = start.AddHours(hour);
+                    tracker.ApplyIdleStateForTest(idle, now.DateTime);
+                }
+
+                var snapshot = tracker.CaptureLiveVisit(start.Date)?.UnrepresentedRecord;
+                Assert.IsNotNull(snapshot);
+                Assert.AreEqual(expected, snapshot.Duration);
+                Assert.IsEmpty(db.GetRawRecordsForDateRange(start.Date, start.Date));
+
+                tracker.StopTracking();
+                tracker.StopTracking();
+                Assert.IsTrue(await writer.WaitForDrainAsync());
+            }
+            finally
+            {
+                writer.Stop();
+            }
+        }
+
+        using var reopened = OpenDatabase();
+        var saved = reopened.GetRawRecordsForDateRange(start.Date, start.Date).Single();
+        Assert.AreEqual(expected, saved.Duration);
+        Assert.AreEqual(expected, saved.EndTime - saved.StartTime);
+    }
+
+    [TestMethod]
     [DataRow("2026-03-08T01:50:00-05:00", "2026-03-08T03:10:00-04:00")]
     [DataRow("2026-11-01T01:50:00-04:00", "2026-11-01T01:10:00-05:00")]
     public async Task StopTracking_VisitAcrossOffsetChange_SavesElapsedTime(string from, string until)

@@ -524,8 +524,8 @@ namespace ScreenTimeTracker.Services
                         var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
                         var dbStartTime = DateTime.Parse(startText);
                         var dbEndTime = DateTime.Parse(endText);
-                        var duration = AppUsageRecord.BoundVisitDuration(TimeSpan.FromMilliseconds(
-                            !reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0));
+                        var captured = ReadCapturedInterval(startText, endText, dbStartTime, dbEndTime);
+                        var duration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime));
                         DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
                         bool addToChart = false;
                         if (hourlyRecords != null && IsHourlyProcess(processName))
@@ -538,7 +538,7 @@ namespace ScreenTimeTracker.Services
                                 ApplicationName = applicationName,
                                 StartTime = dbStartTime,
                                 EndTime = dbEndTime,
-                                CapturedInterval = ReadCapturedInterval(startText, endText, dbStartTime, dbEndTime),
+                                CapturedInterval = captured,
                                 _accumulatedDuration = duration
                             };
                             if (visit.HasPositiveInterval)
@@ -718,6 +718,9 @@ namespace ScreenTimeTracker.Services
                             StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
                             var dbStartTime = DateTime.Parse(startText);
                             var dbEndTime = endText == null ? (DateTime?)null : DateTime.Parse(endText);
+                            var captured = endText != null && dbEndTime is { } end
+                                ? ReadCapturedInterval(startText, endText, dbStartTime, end)
+                                : null;
                             var record = new AppUsageRecord
                             {
                                 Id = reader.GetInt32(reader.GetOrdinal("id")),
@@ -725,10 +728,8 @@ namespace ScreenTimeTracker.Services
                                 ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
                                 StartTime = dbStartTime,
                                 EndTime = dbEndTime,
-                                CapturedInterval = endText != null && dbEndTime is { } end
-                                    ? ReadCapturedInterval(startText, endText, dbStartTime, end)
-                                    : null,
-                                _accumulatedDuration = TimeSpan.FromMilliseconds(!reader.IsDBNull(reader.GetOrdinal("duration")) ? reader.GetInt64(reader.GetOrdinal("duration")) : 0),
+                                CapturedInterval = captured,
+                                _accumulatedDuration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime)),
                                 IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
                                 LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
                                 Date = DateTime.Parse(dateText)
@@ -747,6 +748,24 @@ namespace ScreenTimeTracker.Services
             }
 
             return records;
+        }
+
+        private static TimeSpan? VisitSpan((DateTimeOffset Start, DateTimeOffset End)? captured, DateTime start, DateTime? end)
+            => captured is { } interval ? interval.End - interval.Start
+                : start.Kind == DateTimeKind.Unspecified && end is { Kind: DateTimeKind.Unspecified } wallEnd
+                    ? wallEnd - start : null;
+
+        private static TimeSpan ReadVisitDuration(SqliteDataReader reader, TimeSpan? span)
+        {
+            int ordinal = reader.GetOrdinal("duration");
+            long milliseconds = reader.IsDBNull(ordinal) ? 0 : reader.GetInt64(ordinal);
+            if (milliseconds <= AppUsageRecord.LegacyVisitLimit.TotalMilliseconds)
+                return TimeSpan.FromMilliseconds(milliseconds);
+
+            if (milliseconds <= span?.TotalMilliseconds)
+                return TimeSpan.FromMilliseconds(Math.Min(milliseconds, (long)UsageSlice.MaximumDuration.TotalMilliseconds));
+
+            return AppUsageRecord.LegacyVisitLimit;
         }
 
         private static (DateTimeOffset Start, DateTimeOffset End)? ReadCapturedInterval(
