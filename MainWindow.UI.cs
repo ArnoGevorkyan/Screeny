@@ -8,16 +8,13 @@ using System;
 using ScreenTimeTracker.Helpers;
 using System.Collections.Generic;
 using ScreenTimeTracker.Services;
-using System.Collections.ObjectModel;
 
 namespace ScreenTimeTracker
 {
-    // This partial class will eventually contain all UI event handlers and helper methods that directly
-    // manipulate XAML elements. It is empty for now so we can migrate code incrementally without breaking
-    // compilation.
     public sealed partial class MainWindow
     {
         private volatile int _usageViewRevision;
+        private int _finalizedReportRevision;
         private int _chartRevision;
         private bool _chartRefreshPending;
         private bool _chartRefreshRequested;
@@ -55,25 +52,13 @@ namespace ScreenTimeTracker
             _chartRefreshRequested = false;
             _isChartDirty = false;
             if (visible && (_isReloading || CanRefreshHistory))
-                LoadCurrentSelection(restoring: !_isReloading);
+                _ = LoadCurrentSelectionAsync(restoring: !_isReloading);
         }
 
         private void RestoreCachedDashboard()
         {
             if (_loadedDashboardVisits is { Records.Count: 0 }) UpdateUsageChart();
             else DoIconRetry();
-        }
-
-        private void LoadCurrentSelection(bool restoring)
-        {
-            if (_viewModel.SelectedEndDate is DateTime end)
-            {
-                if (ViewModeLabel != null) ViewModeLabel.Text = "Daily View";
-                if (ViewModePanel != null) ViewModePanel.Visibility = Visibility.Collapsed;
-                LoadRecordsForDateRange(_viewModel.SelectedDate, end, restoring);
-            }
-            else
-                LoadRecordsForDate(_viewModel.SelectedDate, passive: restoring);
         }
 
         // ---------------- Chart update helper ----------------
@@ -132,14 +117,6 @@ namespace ScreenTimeTracker
             AveragePanel.Visibility = Visibility.Visible;
         }
 
-        private void UpdateViewModeAndChartForDateRange(List<AppUsageRecord> visits)
-        {
-            // Minimal version: force weekly period & daily chart view then refresh
-            _viewModel.CurrentTimePeriod = TimePeriod.Weekly;
-            _viewModel.CurrentChartViewMode = ChartViewMode.Daily;
-            UpdateUsageChart(visits);
-        }
-
         private enum HistoryState { Loading, Ready, Failed }
 
         private bool CanRefreshHistory => IsDashboardVisible && !_isReloading && HistoryDashboard.Visibility == Visibility.Visible;
@@ -187,7 +164,7 @@ namespace ScreenTimeTracker
         }
 
         // ---------------- Additional UI helpers migrated from MainWindow.xaml.cs ----------------
-        private void UpdateChartViewMode(List<AppUsageRecord>? hourlyRecords = null)
+        private void UpdateChartViewMode(List<AppUsageRecord> visits)
         {
             var today = DateTime.Today;
             var date = _viewModel.SelectedDate;
@@ -201,7 +178,7 @@ namespace ScreenTimeTracker
                     ? Visibility.Collapsed
                     : Visibility.Visible;
 
-            UpdateUsageChart(hourlyRecords);
+            UpdateUsageChart(visits);
         }
 
         private void UpdatePeriodCaptions()
@@ -294,12 +271,12 @@ namespace ScreenTimeTracker
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error updating summary tab: {ex.Message}");
+                App.LogException("Updating the usage summary failed", ex);
             }
         }
 
         // ---------------- UI refresh & tracking events migrated from XAML partial ----------------
-        private void UpdateTimer_Tick(object? sender, object e)
+        private async void UpdateTimer_Tick(object? sender, object e)
         {
             try
             {
@@ -315,11 +292,11 @@ namespace ScreenTimeTracker
                     if (_tickCount % 30 == 0) DoIconRetry();
                 }
 
-                if (_tickCount % 300 == 0) DoAutoSave();
+                if (_tickCount % 300 == 0) await DoPeriodicMaintenanceAsync();
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error in UpdateTimer_Tick: {ex.Message}");
+                App.LogException("Updating the dashboard timer failed", ex);
             }
         }
 
@@ -400,7 +377,7 @@ namespace ScreenTimeTracker
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"Error in chart refresh: {ex.Message}");
+                    App.LogException("Refreshing the usage chart failed", ex);
                 }
                 finally
                 {
@@ -470,54 +447,40 @@ namespace ScreenTimeTracker
 
         private void DoIconRetry()
         {
-            try
-            {
-                if (MostUsedAppIcon?.DataContext is AppUsageRecord displayed)
-                    displayed.LoadAppIconIfNeeded();
+            if (MostUsedAppIcon?.DataContext is AppUsageRecord displayed)
+                displayed.LoadAppIconIfNeeded();
 
-                foreach (var rec in _viewModel.ListedRecords)
-                {
-                    rec.LoadAppIconIfNeeded();
-                }
-            }
-            catch (Exception ex) 
-            { 
-                System.Diagnostics.Debug.WriteLine($"Error loading missing icons: {ex.Message}");
-            }
+            foreach (var rec in _viewModel.ListedRecords)
+                rec.LoadAppIconIfNeeded();
         }
 
         private void TrackingService_UsageRecordUpdated(object? sender, AppUsageRecord record)
         {
             var revision = _usageViewRevision;
             if (_disposed || !_dashboardVisible) return;
-            try
+            if (record.EndTime.HasValue)
+                Interlocked.Increment(ref _finalizedReportRevision);
+            DispatcherQueue.TryEnqueue(() =>
             {
-                DispatcherQueue.TryEnqueue(() =>
+                if (!IsCurrentUsageView(revision) || !CanRefreshHistory) return;
+
+                try
                 {
-                    if (!IsCurrentUsageView(revision) || !CanRefreshHistory) return;
+                    var (start, end) = GetCurrentViewDateRange();
+                    var today = DateTime.Today;
+                    if (today < start || today > end || record.Date.Date < start || record.Date.Date > end) return;
 
-                    try
-                    {
-                        var (start, end) = GetCurrentViewDateRange();
-                        var today = DateTime.Today;
-                        if (today < start || today > end || record.Date.Date < start || record.Date.Date > end) return;
+                    var currentProcessName = System.Diagnostics.Process.GetCurrentProcess().ProcessName;
+                    if (record.ProcessName.Equals(currentProcessName, StringComparison.OrdinalIgnoreCase)) return;
+                    if (ProcessFilter.ShouldIgnoreProcess(record.ProcessName)) return;
 
-                        var currentProcessName = System.Diagnostics.Process.GetCurrentProcess().ProcessName;
-                        if (record.ProcessName.Equals(currentProcessName, StringComparison.OrdinalIgnoreCase)) return;
-                        if (ProcessFilter.ShouldIgnoreProcess(record.ProcessName)) return;
-
-                        UpdateOrAddLiveRecord(record);
-                    }
-                    catch (Exception ex)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"Error in UsageRecordUpdated handler: {ex.Message}");
-                    }
-                });
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error queuing live usage record: {ex.Message}");
-            }
+                    UpdateOrAddLiveRecord(record);
+                }
+                catch (Exception ex)
+                {
+                    App.LogException("Updating a live usage row failed", ex);
+                }
+            });
         }
 
         // Helper: update or insert a live record without rebuilding the entire list (reduces flicker)
@@ -590,32 +553,6 @@ namespace ScreenTimeTracker
             }
         }
 
-        // Helper: rebuild live records list for today (used on initial load)
-        private void RefreshLiveRecords()
-        {
-            try
-            {
-                var visits = new List<AppUsageRecord>();
-                var today = DateTime.Today;
-                var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, today, today);
-                var live = _databaseService?.GetDetailRecordsWithLive(today, snapshot, visits) ?? new List<AppUsageRecord>();
-                _usageRecords.Clear();
-                foreach (var r in live.OrderByDescending(r => r.Duration))
-                {
-                    r.LoadAppIconIfNeeded();
-                    _usageRecords.Add(r);
-                }
-
-                // Ensure chart and summary refresh
-                _isChartDirty = true;
-                UpdateUsageChart(visits);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error in RefreshLiveRecords: {ex.Message}");
-            }
-        }
-
         private void TrackingService_UsageSliceFinalized(object? sender, UsageSlice slice)
         {
             _sliceWriter.Enqueue(slice);
@@ -624,45 +561,38 @@ namespace ScreenTimeTracker
         private void ReportPersistenceHealth(PersistenceHealthStatus health, bool drained, UsageSlice? refused)
         {
             var revision = _usageViewRevision;
-            try
+            DispatcherQueue.TryEnqueue(() =>
             {
-                DispatcherQueue.TryEnqueue(() =>
+                if (_disposed) return;
+
+                try
                 {
-                    if (_disposed) return;
-
-                    try
+                    if (_viewModel.PersistenceHealth != health)
                     {
-                        if (_viewModel.PersistenceHealth != health)
-                        {
-                            if (health == PersistenceHealthStatus.HistoryIncomplete)
-                                App.WriteToLog("One or more finalized usage slices could not be saved.");
-                            _viewModel.PersistenceHealth = health;
-                        }
+                        if (health == PersistenceHealthStatus.HistoryIncomplete)
+                            App.WriteToLog("One or more finalized usage slices could not be saved.");
+                        _viewModel.PersistenceHealth = health;
+                    }
 
-                        bool wasShown = refused != null && _unconfirmedReportSlices.Contains(refused.StorageKey);
-                        bool shownLoss = wasShown && _terminalReportSlices.Add(refused!.StorageKey);
-                        if (IsCurrentUsageView(revision) && CanRefreshAfterDrain)
-                        {
-                            bool refreshForLoss = shownLoss;
-                            if (!wasShown && _reconcilingReport && refused != null)
-                            {
-                                var (start, end) = GetCurrentViewDateRange();
-                                refreshForLoss = refused.Date >= start && refused.Date <= end;
-                            }
-                            if (refreshForLoss || (drained && !_viewModel.IsTracking))
-                                DoChartRefresh();
-                        }
-                    }
-                    catch (Exception ex)
+                    bool wasShown = refused != null && _unconfirmedReportSlices.Contains(refused.StorageKey);
+                    bool shownLoss = wasShown && _terminalReportSlices.Add(refused!.StorageKey);
+                    if (IsCurrentUsageView(revision) && CanRefreshAfterDrain)
                     {
-                        System.Diagnostics.Debug.WriteLine($"Error notifying persistence health: {ex.Message}");
+                        bool refreshForLoss = shownLoss;
+                        if (!wasShown && _reconcilingReport && refused != null)
+                        {
+                            var (start, end) = GetCurrentViewDateRange();
+                            refreshForLoss = refused.Date >= start && refused.Date <= end;
+                        }
+                        if (refreshForLoss || (drained && !_viewModel.IsTracking))
+                            DoChartRefresh();
                     }
-                });
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error queuing persistence health: {ex.Message}");
-            }
+                }
+                catch (Exception ex)
+                {
+                    App.LogException("Reporting persistence health failed", ex);
+                }
+            });
         }
     }
 } 

@@ -3,7 +3,6 @@ using ScreenTimeTracker.Models;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using SQLitePCL;
@@ -525,12 +524,13 @@ namespace ScreenTimeTracker.Services
                         var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
                         var dbStartTime = DateTime.Parse(startText);
                         var dbEndTime = DateTime.Parse(endText);
-                        var duration = ReadVisitDuration(reader, startText, endText);
+                        var captured = ReadCapturedInterval(startText, endText, dbStartTime, dbEndTime);
+                        var duration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime));
                         DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
-                        bool addToChart = hourlyRecords != null && dbEndTime > dbStartTime && IsHourlyProcess(processName);
-                        if (addToChart)
+                        bool addToChart = false;
+                        if (hourlyRecords != null && IsHourlyProcess(processName))
                         {
-                            hourlyRecords!.Add(new AppUsageRecord
+                            var visit = new AppUsageRecord
                             {
                                 Id = reader.GetInt32(reader.GetOrdinal("id")),
                                 Date = date.Date,
@@ -538,8 +538,14 @@ namespace ScreenTimeTracker.Services
                                 ApplicationName = applicationName,
                                 StartTime = dbStartTime,
                                 EndTime = dbEndTime,
+                                CapturedInterval = captured,
                                 _accumulatedDuration = duration
-                            });
+                            };
+                            if (visit.HasPositiveInterval)
+                            {
+                                hourlyRecords.Add(visit);
+                                addToChart = true;
+                            }
                         }
 
                         if (processGroups.TryGetValue(processName, out var existingRecord))
@@ -710,21 +716,27 @@ namespace ScreenTimeTracker.Services
                             var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
                             var dateText = reader.GetString(reader.GetOrdinal("date"));
                             StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
+                            var dbStartTime = DateTime.Parse(startText);
+                            var dbEndTime = endText == null ? (DateTime?)null : DateTime.Parse(endText);
+                            var captured = endText != null && dbEndTime is { } end
+                                ? ReadCapturedInterval(startText, endText, dbStartTime, end)
+                                : null;
                             var record = new AppUsageRecord
                             {
                                 Id = reader.GetInt32(reader.GetOrdinal("id")),
                                 ProcessName = processName,
                                 ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
-                                StartTime = DateTime.Parse(startText),
-                                EndTime = endText == null ? null : DateTime.Parse(endText),
-                                _accumulatedDuration = ReadVisitDuration(reader, startText, endText),
+                                StartTime = dbStartTime,
+                                EndTime = dbEndTime,
+                                CapturedInterval = captured,
+                                _accumulatedDuration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime)),
                                 IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
                                 LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
                                 Date = DateTime.Parse(dateText)
                             };
                             if (rowKey is { } key)
                             {
-                                if (key == finalizedKey && !record.IsFocused && record.EndTime > record.StartTime)
+                                if (key == finalizedKey && !record.IsFocused && record.HasPositiveInterval)
                                     live!.MarkRepresented();
                                 if (ObserveReportRow(reader, evidence, pending, key))
                                     record.PendingReportKeys = [key];
@@ -738,20 +750,32 @@ namespace ScreenTimeTracker.Services
             return records;
         }
 
-        private static TimeSpan ReadVisitDuration(SqliteDataReader reader, string startText, string? endText)
+        private static TimeSpan? VisitSpan((DateTimeOffset Start, DateTimeOffset End)? captured, DateTime start, DateTime? end)
+            => captured is { } interval ? interval.End - interval.Start
+                : start.Kind == DateTimeKind.Unspecified && end is { Kind: DateTimeKind.Unspecified } wallEnd
+                    ? wallEnd - start : null;
+
+        private static TimeSpan ReadVisitDuration(SqliteDataReader reader, TimeSpan? span)
         {
             int ordinal = reader.GetOrdinal("duration");
             long milliseconds = reader.IsDBNull(ordinal) ? 0 : reader.GetInt64(ordinal);
             if (milliseconds <= AppUsageRecord.LegacyVisitLimit.TotalMilliseconds)
                 return TimeSpan.FromMilliseconds(milliseconds);
 
-            const DateTimeStyles styles = DateTimeStyles.AssumeUniversal;
-            if (DateTimeOffset.TryParse(startText, CultureInfo.InvariantCulture, styles, out var start) &&
-                DateTimeOffset.TryParse(endText, CultureInfo.InvariantCulture, styles, out var end) &&
-                milliseconds <= (end - start).TotalMilliseconds)
+            if (milliseconds <= span?.TotalMilliseconds)
                 return TimeSpan.FromMilliseconds(Math.Min(milliseconds, (long)UsageSlice.MaximumDuration.TotalMilliseconds));
 
             return AppUsageRecord.LegacyVisitLimit;
+        }
+
+        private static (DateTimeOffset Start, DateTimeOffset End)? ReadCapturedInterval(
+            string startText, string endText, DateTime start, DateTime end)
+        {
+            return start.Kind != DateTimeKind.Unspecified && end.Kind != DateTimeKind.Unspecified &&
+                DateTimeOffset.TryParse(startText, out var capturedStart) &&
+                DateTimeOffset.TryParse(endText, out var capturedEnd)
+                ? (capturedStart, capturedEnd)
+                : null;
         }
 
         private static bool ObserveReportRow(SqliteDataReader reader, UsageReportEvidence? evidence, UsageSlice[]? pending, StoredUsageSliceKey key)
@@ -882,7 +906,7 @@ namespace ScreenTimeTracker.Services
             var records = ReadRawRecordsForDateRange(start, end, snapshot.Pending, snapshot.Live, snapshot.Evidence);
             if (records == null) return null;
             if (!includeAllStoredRows || (onlyListIfMissing && snapshot.Evidence?.HasMissing != true))
-                records.RemoveAll(r => r.IsFocused || !(r.EndTime > r.StartTime) || !IsHourlyProcess(r.ProcessName));
+                records.RemoveAll(r => r.IsFocused || !r.HasPositiveInterval || !IsHourlyProcess(r.ProcessName));
 
             if (snapshot.Live?.UnrepresentedRecord is { } liveRecord)
                 AddHourlyLiveRecord(records, liveRecord);

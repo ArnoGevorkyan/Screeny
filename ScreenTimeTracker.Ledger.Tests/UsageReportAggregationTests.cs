@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using ScreenTimeTracker.Tests;
@@ -70,6 +71,37 @@ public sealed class UsageReportAggregationTests : LedgerFixture
         Assert.IsTrue(row.Read());
         Assert.AreEqual((start, end, storedHours * 3_600_000L), (row.GetString(0), row.GetString(1), row.GetInt64(2)));
         Assert.IsFalse(row.Read());
+    }
+
+    [TestMethod]
+    public void Reports_LongVisitThroughRepeatedHour_PreservesElapsedSpanAndChartBins()
+    {
+        var start = DateTimeOffset.Parse("2026-11-01T00:30:00-04:00", System.Globalization.CultureInfo.InvariantCulture);
+        var end = DateTimeOffset.Parse("2026-11-01T17:30:00-05:00", System.Globalization.CultureInfo.InvariantCulture);
+        var day = start.Date;
+        Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", start, end, out var slice));
+        Assert.IsNotNull(slice);
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
+        var pending = new UsageReportSnapshot([slice], null, null);
+        var hourly = new List<AppUsageRecord>();
+        var daily = db.GetDetailRecordsWithLive(day, pending, hourly, requireHistory: true);
+        var range = db.GetDashboardRecordsWithLive(day.AddDays(-1), day, pending);
+        Assert.AreEqual(TimeSpan.FromHours(18), daily!.Single().Duration);
+
+        var eastern = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+        foreach (var visits in new[] { hourly, range! })
+        {
+            var copy = visits.Single().CreateSnapshot();
+            Assert.AreEqual((start, end), copy.CapturedInterval);
+            var report = DashboardUsage.Calculate([copy], day, day, day.AddDays(1));
+            Assert.AreEqual(TimeSpan.FromHours(18), report.Total);
+            var bins = UsageIntervals.HourlyHours(report.Visits, eastern, day.AddDays(1));
+            Assert.AreEqual(1d, bins[(1, false)]);
+            Assert.AreEqual(1d, bins[(1, true)]);
+            Assert.AreEqual(18d, bins.Values.Sum());
+        }
     }
 
     [TestMethod]

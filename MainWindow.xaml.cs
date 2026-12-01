@@ -248,31 +248,27 @@ namespace ScreenTimeTracker
             const double MIN_WIDTH_DIP  = 600; // ~600 DIP ≈ 8.3 in at 96 DPI
             const double MIN_HEIGHT_DIP = 450; // ~450 DIP
 
-            // Handle Tray Icon Messages first
-            _trayIconHelper?.HandleWindowMessage(msg, wParam, lParam);
-
-            // Then handle Power Notifications
-            if (msg == WM_POWERBROADCAST)
+            try
             {
-                switch (wParam.ToInt32())
+                _trayIconHelper?.HandleWindowMessage(msg, wParam, lParam);
+                if (msg == WM_POWERBROADCAST)
                 {
-                    case PBT_POWERSETTINGCHANGE:
-                        POWERBROADCAST_SETTING setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(lParam);
-                        HandlePowerSettingChange(setting.PowerSetting, setting.Data);
-                        break;
-                    case PBT_APMSUSPEND:
-                        SetTrackingPauseReason(TrackingPauseReason.Suspended, true);
-                        break;
-                    case PBT_APMRESUMEAUTOMATIC:
-                        SetTrackingPauseReason(TrackingPauseReason.Suspended, false);
-                        break;
+                    switch (wParam.ToInt32())
+                    {
+                        case PBT_POWERSETTINGCHANGE:
+                            POWERBROADCAST_SETTING setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(lParam);
+                            HandlePowerSettingChange(setting.PowerSetting, setting.Data);
+                            break;
+                        case PBT_APMSUSPEND:
+                            SetTrackingPauseReason(TrackingPauseReason.Suspended, true);
+                            break;
+                        case PBT_APMRESUMEAUTOMATIC:
+                            SetTrackingPauseReason(TrackingPauseReason.Suspended, false);
+                            break;
+                    }
                 }
-            }
 
-            // Enforce minimum window size
-            if (msg == WM_GETMINMAXINFO)
-            {
-                try
+                if (msg == WM_GETMINMAXINFO)
                 {
                     MINMAXINFO mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
 
@@ -289,7 +285,10 @@ namespace ScreenTimeTracker
                     Marshal.StructureToPtr(mmi, lParam, true);
                     return IntPtr.Zero; // handled
                 }
-                catch { /* ignore marshal errors */ }
+            }
+            catch (Exception ex)
+            {
+                App.LogException($"Handling window message 0x{msg:X} failed", ex);
             }
 
             // Call the original window procedure for all other messages
@@ -363,13 +362,6 @@ namespace ScreenTimeTracker
                 Debug.WriteLine("WARNING: Could not set custom title bar (AppTitleBar XAML element is null).");
             }
 
-            if (_viewModel.SelectedDate > DateTime.Today)
-            {
-                System.Diagnostics.Debug.WriteLine($"[LOG] WARNING: Future date detected at startup: {_viewModel.SelectedDate:yyyy-MM-dd}");
-                _viewModel.SelectedDate = DateTime.Today;
-                System.Diagnostics.Debug.WriteLine($"[LOG] Corrected to: {_viewModel.SelectedDate:yyyy-MM-dd}");
-            }
-
             _viewModel.SelectedDate = DateTime.Today;
             _viewModel.CurrentTimePeriod = TimePeriod.Daily;
             UpdatePeriodCaptions();
@@ -397,72 +389,36 @@ namespace ScreenTimeTracker
             }
         }
 
-        // Methods moved to MainWindow.Logic.cs (Dispose, AutoSaveTimer_Tick)
-
-        // New method to handle initialization after window is loaded - Made async void
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            System.Diagnostics.Debug.WriteLine("MainWindow_Loaded event triggered");
-
             try
             {
-                ThrowIfDisposed(); // Check if already disposed early
-
+                ThrowIfDisposed();
                 EnsureStartupInitialized();
-                
-                // Log the startup status
-                if (App.StartedFromWindowsStartup)
-                {
-                    System.Diagnostics.Debug.WriteLine("MainWindow loaded - Started from Windows startup, running in background");
-                }
-                else
-                {
-                    System.Diagnostics.Debug.WriteLine("MainWindow loaded - Normal startup, window visible");
-                }
-                
-                System.Diagnostics.Debug.WriteLine("MainWindow_Loaded completed");
-
-                // Indicator bound via ViewModel; no imperative call needed
             }
-            catch (ObjectDisposedException odEx) // Catch specific expected exceptions first
+            catch (ObjectDisposedException ex)
             {
-                // This might happen if the window is closed rapidly during loading
-                System.Diagnostics.Debug.WriteLine($"Error in MainWindow_Loaded (ObjectDisposed): {odEx.Message}");
-                // Don't try to show UI if disposed
+                App.LogException("Loading the main window after disposal failed", ex);
             }
             catch (Exception ex)
             {
-                // Log the critical error first, as UI might not be available
-                System.Diagnostics.Debug.WriteLine($"CRITICAL Error in MainWindow_Loaded: {ex.Message}");
-                System.Diagnostics.Debug.WriteLine(ex.StackTrace);
+                App.LogException("Loading the main window failed", ex);
+                if (_disposed || Content?.XamlRoot is not { } xamlRoot) return;
 
-                // Attempt to show an error dialog, but safely
                 try
                 {
-                    // Check if window is still valid and has a XamlRoot before showing dialog
-                    if (!_disposed && this.Content?.XamlRoot != null) 
+                    await new ContentDialog
                     {
-                        ContentDialog errorDialog = new ContentDialog()
-                        {
-                            Title = "Application Load Error",
-                            Content = $"The application encountered a critical error during startup and may not function correctly.\n\nDetails: {ex.Message}",
-                            CloseButtonText = "OK",
-                            XamlRoot = this.Content.XamlRoot // Use the existing XamlRoot
-                        };
-                        await errorDialog.ShowAsync(); // Await the dialog
-                    }
-                    else
-                    {
-                         System.Diagnostics.Debug.WriteLine("Could not show error dialog: Window content/XamlRoot was null or window disposed.");
-                    }
+                        Title = "Application Load Error",
+                        Content = $"The application encountered a critical error during startup and may not function correctly.\n\nDetails: {ex.Message}",
+                        CloseButtonText = "OK",
+                        XamlRoot = xamlRoot
+                    }.ShowAsync();
                 }
                 catch (Exception dialogEx)
                 {
-                    // Log error showing the dialog itself
-                    System.Diagnostics.Debug.WriteLine($"Error showing error dialog in MainWindow_Loaded: {dialogEx.Message}");
+                    App.LogException("Showing the application load error dialog failed", dialogEx);
                 }
-                // Consider if the app should close here depending on the severity?
-                // For now, just log and show message if possible.
             }
         }
 
@@ -504,13 +460,13 @@ namespace ScreenTimeTracker
 
                 await Task.Delay(50);
                 if (IsCurrentUsageView(revision) && IsDashboardVisible)
-                    LoadCurrentSelection(restoring: false);
+                    await LoadCurrentSelectionAsync(restoring: false);
             }
             catch (Exception ex)
             {
+                App.LogException("Changing the selected usage period failed", ex);
                 if (IsCurrentUsageView(revision))
                     ShowHistory(HistoryState.Failed);
-                System.Diagnostics.Debug.WriteLine($"Error loading selected usage: {ex.Message}");
             }
         }
 
@@ -544,8 +500,8 @@ namespace ScreenTimeTracker
                     ShowFromRelaunch();
                 }
                 catch (Exception ex)
-                {                    
-                    Debug.WriteLine($"Error showing window from tray: {ex.Message}");
+                {
+                    App.LogException("Showing the window from the tray failed", ex);
                 }
             });
         }
@@ -584,7 +540,7 @@ namespace ScreenTimeTracker
                 }
                 catch (Exception ex)
                 {
-                    Debug.WriteLine($"Error exiting application from tray: {ex.Message}");
+                    App.LogException("Exiting from the tray failed", ex);
                 }
                 finally
                 {
@@ -654,7 +610,7 @@ namespace ScreenTimeTracker
                 }
                 catch (Exception ex)
                 {
-                    Debug.WriteLine($"Error wiping database: {ex.Message}");
+                    App.LogException("Resetting usage history failed", ex);
                     result.Title = "Error";
                     result.Content = $"Could not delete data: {ex.Message}";
                 }
@@ -663,7 +619,7 @@ namespace ScreenTimeTracker
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"Could not show Reset dialog: {ex.Message}");
+                App.LogException("Showing the Reset dialog failed", ex);
             }
             finally
             {

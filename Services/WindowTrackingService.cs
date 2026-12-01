@@ -28,6 +28,7 @@ namespace ScreenTimeTracker.Services
         private DateTimeOffset _lastRecordObservation;
         private TimeZoneInfo _segmentZone = TimeZoneInfo.Local;
         private bool _isIdle = false;
+        private bool _pendingForegroundAfterIdle;
         private bool _mediaCheckFailed;
         private AppUsageRecord? _idleRecord;
         private static readonly TimeSpan MaximumUnobservedInterval = TimeSpan.FromHours(24);
@@ -75,6 +76,7 @@ namespace ScreenTimeTracker.Services
         private static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
         [StructLayout(LayoutKind.Sequential)]
@@ -84,12 +86,19 @@ namespace ScreenTimeTracker.Services
             public uint dwTime;
         }
 
-        // Helper – returns user idle time in seconds
-        private static int GetIdleSeconds()
+        private int? GetIdleSeconds()
         {
-            LASTINPUTINFO li = new LASTINPUTINFO();
-            li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
-            return GetLastInputInfo(ref li) ? (Environment.TickCount - (int)li.dwTime) / 1000 : 0;
+            var (success, tick) = ReadLastInput();
+            return success ? (Environment.TickCount - (int)tick) / 1000 : null;
+        }
+
+        private (bool Success, uint Tick) ReadLastInput()
+        {
+#if UNIT_TEST
+            if (ReadLastInputForTest != null) return ReadLastInputForTest();
+#endif
+            var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+            return (GetLastInputInfo(ref info), info.dwTime);
         }
 
         // Helper to detect any system media session that is actively playing
@@ -118,6 +127,9 @@ namespace ScreenTimeTracker.Services
 
 #if UNIT_TEST
         internal Func<DateTimeOffset> ClockForTest { get; set; } = () => DateTimeOffset.Now;
+        internal Func<(bool Success, uint Tick)>? ReadLastInputForTest { get; set; }
+        internal Func<IntPtr, (uint ThreadId, uint ProcessId)>? ReadWindowOwnerForTest { get; set; }
+        internal IntPtr ForegroundWindowForTest { get; set; }
         private DateTimeOffset Now => ClockForTest();
 #else
         private static DateTimeOffset Now => DateTimeOffset.Now;
@@ -199,13 +211,14 @@ namespace ScreenTimeTracker.Services
 
                 lock (_lockObject)
                 {
-                    bool currentlyIdle = !mediaPlaying && GetIdleSeconds() > 300;
+                    bool? currentlyIdle = mediaPlaying ? false
+                        : GetIdleSeconds() is int idleSeconds ? idleSeconds > 300 : null;
                     if (ApplyIdleObservation(currentlyIdle, Now, generation, observation))
                         refreshGeneration = _trackingGeneration;
                 }
 
                 if (refreshGeneration is int resumedGeneration)
-                    CheckActiveWindow(resumedGeneration);
+                    CheckActiveWindow(resumedGeneration, requirePendingIdleResume: true);
             }
             catch (Exception ex)
             {
@@ -221,31 +234,50 @@ namespace ScreenTimeTracker.Services
 
         private long NextObservation() => Interlocked.Increment(ref _observation);
 
-        private void CheckActiveWindow(int generation, IntPtr? window = null, long? observation = null)
+        private void CheckActiveWindow(int generation, IntPtr? window = null, long? observation = null,
+            bool requirePendingIdleResume = false)
         {
-#if !UNIT_TEST
+#if UNIT_TEST
+            if (ReadWindowOwnerForTest == null) return;
+#endif
             try
             {
                 long order = observation ?? NextObservation();
+#if UNIT_TEST
+                var foregroundWindow = window ?? ForegroundWindowForTest;
+#else
                 var foregroundWindow = window ?? GetForegroundWindow();
-                if (foregroundWindow == IntPtr.Zero || !IsWindow(foregroundWindow)) return;
-                uint processId;
-                GetWindowThreadProcessId(foregroundWindow, out processId);
-                if (processId == 0) return;
+#endif
+                if (foregroundWindow == IntPtr.Zero) return;
+                var owner = ReadWindowOwner(foregroundWindow);
+                if (owner.ThreadId == 0 || owner.ProcessId == 0) return;
                 var windowTitle = GetActiveWindowTitle(foregroundWindow);
-                var processName = GetProcessName(foregroundWindow);
+                var processName = GetProcessName((int)owner.ProcessId);
+                if (ReadWindowOwner(foregroundWindow) != owner) return;
 
-                ProcessWindowChange(foregroundWindow, (int)processId, processName, windowTitle, generation, order);
+                ProcessWindowChange(foregroundWindow, (int)owner.ProcessId, processName, windowTitle, generation, order,
+                    requirePendingIdleResume);
             }
             catch (Exception ex)
             {
                 App.LogException("Foreground window check failed", ex);
             }
+        }
+
+        private (uint ThreadId, uint ProcessId) ReadWindowOwner(IntPtr handle)
+        {
+#if UNIT_TEST
+            if (ReadWindowOwnerForTest != null) return ReadWindowOwnerForTest(handle);
 #endif
+            var threadId = GetWindowThreadProcessId(handle, out var processId);
+            return (threadId, processId);
         }
 
         private string GetActiveWindowTitle(IntPtr handle)
         {
+#if UNIT_TEST
+            if (ReadWindowOwnerForTest != null) return string.Empty;
+#endif
             // Validate handle before using it
             if (handle == IntPtr.Zero || !IsWindow(handle))
             {
@@ -261,26 +293,11 @@ namespace ScreenTimeTracker.Services
             return string.Empty;
         }
 
-        private string GetProcessName(IntPtr handle)
+        private string GetProcessName(int processId)
         {
-            if (handle == IntPtr.Zero)
-                return "Unknown";
-
             try
             {
-                // Validate handle before using it
-                if (!IsWindow(handle))
-                {
-                    System.Diagnostics.Debug.WriteLine("GetProcessName - Invalid window handle");
-                    return "Unknown";
-                }
-                
-                uint processId;
-                GetWindowThreadProcessId(handle, out processId);
-                if (processId == 0)
-                    return "Unknown";
-
-                using (var process = System.Diagnostics.Process.GetProcessById((int)processId))
+                using (var process = System.Diagnostics.Process.GetProcessById(processId))
                 {
                     return process.ProcessName;
                 }
@@ -425,6 +442,7 @@ namespace ScreenTimeTracker.Services
             }
 
             _isIdle = false;
+            _pendingForegroundAfterIdle = false;
         }
 
         private void UpdateLiveRecord(DateTimeOffset now)
@@ -447,27 +465,29 @@ namespace ScreenTimeTracker.Services
             PublishUsageRecord(record);
         }
 
-        private bool ApplyIdleObservation(bool currentlyIdle, DateTimeOffset now, int generation, long observation)
+        private bool ApplyIdleObservation(bool? currentlyIdle, DateTimeOffset now, int generation, long observation)
         {
             if (!IsTracking || generation != _trackingGeneration || observation <= _lastAppliedIdleObservation)
                 return false;
 
             _lastAppliedIdleObservation = observation;
-            return ApplyIdleState(currentlyIdle, now);
+            ApplyIdleState(currentlyIdle, now);
+            return currentlyIdle is false && _pendingForegroundAfterIdle;
         }
 
-        private bool ApplyIdleState(bool currentlyIdle, DateTimeOffset now)
+        private void ApplyIdleState(bool? currentlyIdle, DateTimeOffset now)
         {
-            if (currentlyIdle == _isIdle)
+            if (currentlyIdle is not bool isIdle || isIdle == _isIdle)
             {
                 UpdateLiveRecord(now);
-                return false;
+                return;
             }
 
-            _isIdle = currentlyIdle;
+            _isIdle = isIdle;
+            _pendingForegroundAfterIdle = !isIdle;
             _trackingGeneration++;
 
-            if (currentlyIdle)
+            if (isIdle)
             {
                 if (_currentRecord != null)
                 {
@@ -489,7 +509,7 @@ namespace ScreenTimeTracker.Services
                     PublishUsageRecord(_idleRecord);
                 }
 
-                return false;
+                return;
             }
 
             if (_idleRecord != null)
@@ -497,8 +517,6 @@ namespace ScreenTimeTracker.Services
                 FinalizeRecord(_idleRecord, now);
                 _idleRecord = null;
             }
-
-            return true;
         }
 
 #if UNIT_TEST
@@ -509,6 +527,7 @@ namespace ScreenTimeTracker.Services
                 _currentRecord = currentRecord;
                 _idleRecord = idleRecord;
                 _isIdle = idleRecord != null;
+                _pendingForegroundAfterIdle = false;
                 _segmentStart = _lastRecordObservation = (idleRecord ?? currentRecord)?.StartTime ?? default;
                 _segmentZone = TimeZoneInfo.Local;
                 IsTracking = isTracking;
@@ -538,6 +557,7 @@ namespace ScreenTimeTracker.Services
         }
 
         internal bool IsAnyMediaPlayingForTest() => IsAnyMediaPlaying();
+        internal void PollForTest() => Timer_Elapsed(null, null!);
 #endif
 
         private void ThrowIfDisposed()
@@ -560,6 +580,7 @@ namespace ScreenTimeTracker.Services
                     _timer.Dispose();
                     
                     IsTracking = false;
+                    _pendingForegroundAfterIdle = false;
                     _currentRecord = null;
                     _disposed = true;
 
@@ -590,12 +611,14 @@ namespace ScreenTimeTracker.Services
 #endif
 
         // Extracted shared logic from original CheckActiveWindow body starting after obtaining names
-        private void ProcessWindowChange(IntPtr foregroundWindow, int processId, string processName, string windowTitle, int generation, long observation)
+        private void ProcessWindowChange(IntPtr foregroundWindow, int processId, string processName, string windowTitle,
+            int generation, long observation, bool requirePendingIdleResume = false)
         {
             lock (_lockObject)
             {
                 if (!IsTracking || _isIdle || generation != _trackingGeneration ||
-                    observation <= _lastAppliedForegroundObservation) return;
+                    observation <= _lastAppliedForegroundObservation ||
+                    (requirePendingIdleResume && !_pendingForegroundAfterIdle)) return;
 
                 _lastAppliedForegroundObservation = observation;
                 var now = Now;
@@ -635,6 +658,7 @@ namespace ScreenTimeTracker.Services
                     Date           = now.Date,
                     ApplicationName= processName
                 };
+                _pendingForegroundAfterIdle = false;
                 _segmentStart = _lastRecordObservation = now;
                 _segmentZone = TimeZoneInfo.Local;
                 ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);

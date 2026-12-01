@@ -30,6 +30,10 @@ namespace ScreenTimeTracker.Models
         public DateTime Date { get; set; }
         public DateTime? LastUpdated { get; set; }
         internal UsageSlice? FinalizedForReport { get; set; }
+        internal (DateTimeOffset Start, DateTimeOffset End)? CapturedInterval { get; init; }
+        internal bool HasPositiveInterval => CapturedInterval is { } interval
+            ? interval.End > interval.Start
+            : EndTime > StartTime;
         
 #if !UNIT_TEST
         private BitmapImage? _appIcon;
@@ -201,6 +205,7 @@ namespace ScreenTimeTracker.Models
                 LastUpdated = LastUpdated,
                 StartTime = StartTime,
                 EndTime = EndTime,
+                CapturedInterval = CapturedInterval,
                 _accumulatedDuration = elapsed ?? Duration,
                 IsAggregate = IsAggregate,
                 _lastFocusTime = DateTime.Now,
