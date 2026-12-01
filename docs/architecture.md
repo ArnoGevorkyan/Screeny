@@ -6,6 +6,8 @@
 
 [WindowTrackingService](../Services/WindowTrackingService.cs) observes the foreground window and owns the open usage record. It publishes snapshots for live display. When an interval ends, the tracker raises `UsageSliceFinalized` with a [UsageSlice](../Models/UsageSlice.cs).
 
+A failed input-age read does not change idle state. The tracker resolves the process name from the observed window owner and discards the capture if that owner changes during the read. If the capture fails after idle ends, the tracker retries on the next poll that observes recent input or media playback. The visit starts when a capture succeeds; the gap stays untracked.
+
 For a finalized visit, the tracker keeps each endpoint's local UTC offset. It subtracts the two instants to measure duration and uses the local start date for the ledger day. A visit that crosses into another day is split at that day's first instant in the capture zone. These rules apply to new visits; Screeny does not recalculate older saved durations.
 
 ## Local history
