@@ -75,95 +75,16 @@ namespace ScreenTimeTracker.Helpers
             
             if (viewMode == ChartViewMode.Hourly)
             {
-                // We keep two data structures:
-                // 1) hourlyIntervals  : list of all [start, end] fragments for each hour
-                // 2) hourlyUsage      : final merged, non-overlapping total in hours for each hour
+                var now = DateTime.Now;
+                var hourlyUsage = UsageIntervals.HourlyHours(usageRecords, TimeZoneInfo.Local, now);
+                var nonZeroHours = hourlyUsage.Keys.Select(bin => bin.Hour).Distinct().OrderBy(hour => hour).ToList();
 
-                var hourlyIntervals = new Dictionary<int, List<(DateTime Start, DateTime End)>>();
-                var hourlyUsage     = new Dictionary<int, double>();
-                
-                // Initialise
-                for (int h = 0; h < 24; h++)
-                {
-                    hourlyIntervals[h] = new List<(DateTime, DateTime)>();
-                    hourlyUsage[h]     = 0;
-                }
-
-                // Collect fragments per hour without summing yet (avoids double counting)
-                // Diagnostics removed for performance
-                foreach (var record in usageRecords)
-                {
-                    var start = record.StartTime;
-
-                    DateTime end;
-                    if (record.EndTime.HasValue)
-                    {
-                        end = record.EndTime.Value;
-                    }
-                    else if (record.IsFocused)
-                    {
-                        end = DateTime.Now;
-                    }
-                    else
-                    {
-                        end = start + record.Duration;
-                    }
-
-                    if (end < start) end = start; // safety guard
-
-                    int lastHour = end.Hour;
-                    if (end.Date > start.Date)
-                    {
-                        if (end.TimeOfDay != TimeSpan.Zero || end.Date != start.Date.AddDays(1))
-                            continue;
-
-                        lastHour = 23;
-                    }
-
-                    for (int hr = start.Hour; hr <= lastHour; hr++)
-                    {
-                        var slotStart      = start.Date.AddHours(hr);
-                        var slotEnd        = slotStart.AddHours(1);
-                        var overlapStart   = start > slotStart ? start : slotStart;
-                        var overlapEnd     = end   < slotEnd   ? end   : slotEnd;
-
-                        if (overlapEnd > overlapStart)
-                        {
-                            hourlyIntervals[hr].Add((overlapStart, overlapEnd));
-                        }
-                    }
-                }
-
-                // Merge overlaps inside each hour and compute the total unique time
-                for (int hr = 0; hr < 24; hr++)
-                {
-                    var merged = TimeUtil.MergeIntervals(hourlyIntervals[hr]);
-                    double totalHr = 0;
-                    foreach (var iv in merged)
-                    {
-                        totalHr += (iv.End - iv.Start).TotalHours;
-                    }
-
-                    // Clamp to [0,1] – do not artificially floor small values.
-                    totalHr = Math.Clamp(totalHr, 0, 1);
-                    hourlyUsage[hr] = totalHr;
-                }
-
-                // MODIFICATION: Filter to only include hours with usage
-                var nonZeroHours = hourlyUsage
-                    .Where(h => h.Value > 0)
-                    .Select(h => h.Key)
-                    .OrderBy(h => h)
-                    .ToList();
-                
-                // If we have no non-zero hours, include the current hour
                 if (nonZeroHours.Count == 0)
                 {
-                    int currentHour = DateTime.Now.Hour;
-                    hourlyUsage[currentHour] = 0.001;
-                    nonZeroHours.Add(currentHour);
+                    hourlyUsage[(now.Hour, false)] = 0.001;
+                    nonZeroHours.Add(now.Hour);
                 }
-                
+
                 // Determine if we should show a compact view (no empty bars)
                 bool showCompact = selectedEndDate == null &&
                                    (selectedDate.Date == DateTime.Today || selectedDate.Date == DateTime.Today.AddDays(-1));
@@ -219,8 +140,6 @@ namespace ScreenTimeTracker.Helpers
 
                 foreach (int hr in displayHours)
                 {
-                    values.Add(hourlyUsage[hr]);
-
                     string label = "";
                     if (useShortLabels)
                     {
@@ -234,7 +153,17 @@ namespace ScreenTimeTracker.Helpers
                     {
                         label = $"{(hr % 12 == 0 ? 12 : hr % 12)} {(hr >= 12 ? "PM" : "AM")}";
                     }
-                    labels.Add(label);
+                    bool hasRepeatedHour = hourlyUsage.TryGetValue((hr, true), out var repeated);
+                    if (!showCompact || !hasRepeatedHour || hourlyUsage.ContainsKey((hr, false)))
+                    {
+                        values.Add(hourlyUsage.GetValueOrDefault((hr, false)));
+                        labels.Add(hasRepeatedHour ? $"{label} (1st)" : label);
+                    }
+                    if (hasRepeatedHour)
+                    {
+                        values.Add(repeated);
+                        labels.Add($"{label} (2nd)");
+                    }
                 }
 
                 double maxValue = values.Count > 0 ? values.Max() : 0;
@@ -382,7 +311,7 @@ namespace ScreenTimeTracker.Helpers
                 // Merge intervals per day and convert to hours
                 foreach (var kvp in perDayIntervals)
                 {
-                    var merged = TimeUtil.MergeIntervals(kvp.Value);
+                    var merged = UsageIntervals.Merge(kvp.Value);
                     double hrs  = merged.Sum(iv => (iv.End - iv.Start).TotalHours);
                     if (hrs > 24) hrs = 24; // safety clamp – a single day cannot exceed 24 h
                     dayData[kvp.Key] = hrs;

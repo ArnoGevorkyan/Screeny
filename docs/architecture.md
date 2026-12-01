@@ -22,6 +22,8 @@ The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. W
 
 Reports merge three sources at read time: SQLite rows, finalized slices still in the writer queue, and the open record. A row already in SQLite wins over its queued or open copy. The merge uses the same date, process, start, and end key as the writer. Reports never save usage.
 
+The hourly chart uses saved offsets to split visits at local hour and offset changes. The two occurrences of a repeated hour have separate bars when the second has usage. Rows without offsets keep their wall-clock placement, and the headline still uses stored durations.
+
 The app list skips stored rows without an end time and never rewrites them. A row with an end time counts its stored duration, even when an older version saved it with `is_focused = 1`. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. Headline totals and the active-day average include short visits that the daily list filters out.
 
 The range list groups visits by process with the same ranking as Most Used. Switching to individual visits uses the loaded report; it doesn't reread SQLite or redraw the chart. Range rows and live overlay rows follow the daily list's rules in `DashboardUsage`: visits shorter than `ShortestListedVisit` (5 s), Screeny's own process, and filtered system processes are left out, and Idle / Away stays. A ranked app shows once its total reaches 5 s, so the top row matches Most Used.

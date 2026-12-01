@@ -34,34 +34,6 @@ namespace ScreenTimeTracker.Helpers
         }
 
         /// <summary>
-        /// Merges potentially overlapping intervals into a non-overlapping list.
-        /// </summary>
-        internal static List<(DateTime Start, DateTime End)> MergeIntervals(List<(DateTime Start, DateTime End)> intervals)
-        {
-            if (intervals == null || intervals.Count == 0) return new List<(DateTime Start, DateTime End)>();
-
-            var ordered = intervals.OrderBy(iv => iv.Start).ToList();
-            var merged  = new List<(DateTime Start, DateTime End)> { ordered[0] };
-
-            for (int i = 1; i < ordered.Count; i++)
-            {
-                var current = ordered[i];
-                var last    = merged[^1];
-
-                if (current.Start <= last.End) // overlap
-                {
-                    merged[^1] = (last.Start, current.End > last.End ? current.End : last.End);
-                }
-                else
-                {
-                    merged.Add(current);
-                }
-            }
-
-            return merged;
-        }
-
-        /// <summary>
         /// Sums durations of <see cref="AppUsageRecord"/> collection (already de-duplicated upstream).
         /// </summary>
         public static TimeSpan CalculateUniqueTotalTime(IEnumerable<AppUsageRecord> records)
