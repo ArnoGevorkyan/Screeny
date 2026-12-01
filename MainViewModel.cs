@@ -22,11 +22,7 @@ namespace ScreenTimeTracker
         public DateTime SelectedDate
         {
             get => _selectedDate;
-            set 
-            { 
-                SetProperty(ref _selectedDate, value);
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(FormattedSelectedDate)));
-            }
+            set => SetProperty(ref _selectedDate, value);
         }
 
         private DateTime? _selectedEndDate;
@@ -100,7 +96,6 @@ namespace ScreenTimeTracker
             }
         }
         public string ChartViewModeLabel => CurrentChartViewMode == ChartViewMode.Hourly ? "Hourly View" : "Daily View";
-        public string FormattedSelectedDate => SelectedDate.ToString("MMM dd, yyyy");
 
         public ICommand StartTrackingCommand { get; }
         public ICommand StopTrackingCommand { get; }

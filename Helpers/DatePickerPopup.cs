@@ -13,15 +13,34 @@ namespace ScreenTimeTracker.Helpers
         private const double CalendarDayMinHeight = 46;
 
         private readonly Window _owner;
-        private readonly List<(Button Button, Func<DateTime, Selection> GetSelection)> _presets = new();
+        private static readonly (string Label, Func<DateTime, Selection> GetSelection)[] Presets =
+        [
+            ("Today", today => new Selection(today)),
+            ("Yesterday", today => new Selection(today.AddDays(-1))),
+            ("Last 7 days", today => new Selection(today.AddDays(-6), today)),
+            ("Last 30 days", today => new Selection(today.AddDays(-29), today)),
+            ("This month", today => new Selection(new DateTime(today.Year, today.Month, 1), today))
+        ];
+        private readonly List<Button> _presetButtons = new();
         private (Popup Popup, CalendarView Calendar, TextBlock Caption)? _view;
         private Selection _draft;
+        private string? _draftLabel;
+
+        internal string? CommittedLabel { get; private set; }
 
         public event EventHandler<DateTime>? SingleDateSelected;
         public event EventHandler<(DateTime Start, DateTime End)>? DateRangeSelected;
         public event EventHandler? PopupClosed;
 
         private readonly record struct Selection(DateTime Start, DateTime? End = null);
+
+        internal static string? GetPresetLabel(DateTime start, DateTime? end, DateTime today)
+        {
+            var selection = new Selection(start, end);
+            foreach (var (label, getSelection) in Presets)
+                if (getSelection(today) == selection) return label;
+            return null;
+        }
 
         public DatePickerPopup(Window owner)
         {
@@ -36,6 +55,7 @@ namespace ScreenTimeTracker.Helpers
             _view ??= CreatePopup();
             var (popup, calendar, caption) = _view.Value;
             _draft = new Selection(currentDate, isDateRange ? currentEndDate : null);
+            _draftLabel = CommittedLabel;
 
             var date = new DateTimeOffset(_draft.Start);
             calendar.SelectedDatesChanged -= CalendarSelectedDatesChanged;
@@ -100,11 +120,8 @@ namespace ScreenTimeTracker.Helpers
             var presets = new StackPanel { Spacing = 4 };
             Grid.SetColumn(presets, 1);
             root.Children.Add(presets);
-            AddPreset("Today", today => new Selection(today));
-            AddPreset("Yesterday", today => new Selection(today.AddDays(-1)));
-            AddPreset("Last 7 days", today => new Selection(today.AddDays(-6), today));
-            AddPreset("Last 30 days", today => new Selection(today.AddDays(-29), today));
-            AddPreset("This month", today => new Selection(new DateTime(today.Year, today.Month, 1), today));
+            foreach (var (label, getSelection) in Presets)
+                AddPreset(label, getSelection);
 
             var calendar = new CalendarView
             {
@@ -156,7 +173,7 @@ namespace ScreenTimeTracker.Helpers
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 Style = resources["AccentButtonStyle"] as Style
             };
-            done.Click += (_, _) => Apply(popup, _draft);
+            done.Click += (_, _) => Apply(popup, _draft, _draftLabel);
             Grid.SetColumn(done, 1);
             actions.Children.Add(done);
             root.Children.Add(actions);
@@ -171,9 +188,9 @@ namespace ScreenTimeTracker.Helpers
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     Margin = new Thickness(0, 0, 0, 4)
                 };
-                button.Click += (_, _) => Apply(popup, getSelection(DateTime.Today));
+                button.Click += (_, _) => Apply(popup, getSelection(DateTime.Today), label);
                 presets.Children.Add(button);
-                _presets.Add((button, getSelection));
+                _presetButtons.Add(button);
             }
         }
 
@@ -183,6 +200,7 @@ namespace ScreenTimeTracker.Helpers
                 return;
 
             _draft = new Selection(args.AddedDates[0].Date);
+            _draftLabel = null;
             RenderSelection(view.Caption, "MMM dd, yyyy");
         }
 
@@ -192,22 +210,18 @@ namespace ScreenTimeTracker.Helpers
             var resources = Application.Current.Resources;
             var accent = resources["AccentButtonStyle"] as Style;
             var normal = resources["DefaultButtonStyle"] as Style;
-            string? label = null;
-            foreach (var (button, getSelection) in _presets)
-            {
-                bool selected = label == null && getSelection(today) == _draft;
-                button.Style = selected ? accent : normal;
-                if (selected)
-                    label = (string)button.Content;
-            }
+            var label = _draftLabel ?? GetPresetLabel(_draft.Start, _draft.End, today);
+            foreach (var button in _presetButtons)
+                button.Style = Equals(button.Content, label) ? accent : normal;
 
             caption.Text = label ?? (_draft.End is DateTime end
                 ? $"{_draft.Start:MMM dd} - {end:MMM dd}"
                 : _draft.Start.ToString(singleDateFormat));
         }
 
-        private void Apply(Popup popup, Selection selection)
+        private void Apply(Popup popup, Selection selection, string? label)
         {
+            CommittedLabel = label ?? GetPresetLabel(selection.Start, selection.End, DateTime.Today);
             if (selection.End is DateTime end)
                 DateRangeSelected?.Invoke(this, (selection.Start, end));
             else

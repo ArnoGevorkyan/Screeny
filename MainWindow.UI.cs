@@ -204,59 +204,20 @@ namespace ScreenTimeTracker
             UpdateUsageChart(hourlyRecords);
         }
 
-        private void UpdateDatePickerButtonText()
+        private void UpdatePeriodCaptions()
         {
-            try
+            var start = _viewModel.SelectedDate.Date;
+            var end = _viewModel.SelectedEndDate?.Date;
+            var dates = start.ToString("MMM d, yyyy");
+            if (end is DateTime last && last != start)
             {
-                if (DatePickerButton == null) return;
-
-                var today = DateTime.Today;
-
-                if (_viewModel.SelectedDate == today && !_viewModel.IsDateRangeSelected)
-                {
-                    DatePickerButton.Content = "Today";
-                    return;
-                }
-
-                if (_viewModel.SelectedDate == today.AddDays(-1) && !_viewModel.IsDateRangeSelected)
-                {
-                    DatePickerButton.Content = "Yesterday";
-                    return;
-                }
-
-                if (_viewModel.SelectedDate == today && _viewModel.IsDateRangeSelected && _viewModel.CurrentTimePeriod == TimePeriod.Weekly)
-                {
-                    DatePickerButton.Content = "Last 7 days";
-                    return;
-                }
-
-                if (_viewModel.SelectedDate == today.AddDays(-29) && _viewModel.IsDateRangeSelected && _viewModel.CurrentTimePeriod == TimePeriod.Custom)
-                {
-                    DatePickerButton.Content = "Last 30 days";
-                    return;
-                }
-
-                if (_viewModel.SelectedDate == new DateTime(today.Year, today.Month, 1) && _viewModel.IsDateRangeSelected && _viewModel.CurrentTimePeriod == TimePeriod.Custom)
-                {
-                    DatePickerButton.Content = "This month";
-                    return;
-                }
-
-                if (!_viewModel.IsDateRangeSelected)
-                {
-                    DatePickerButton.Content = _viewModel.SelectedDate.ToString("MMM dd");
-                }
-                else if (_viewModel.SelectedEndDate.HasValue)
-                {
-                    DatePickerButton.Content = $"{_viewModel.SelectedDate:MMM dd} - {_viewModel.SelectedEndDate:MMM dd}";
-                }
+                var first = start.ToString(start.Year == last.Year ? "MMM d" : "MMM d, yyyy");
+                dates = $"{first} – {last:MMM d, yyyy}";
             }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error in UpdateDatePickerButtonText: {ex.Message}");
-                if (DatePickerButton != null)
-                    DatePickerButton.Content = _viewModel.SelectedDate.ToString("MMM dd");
-            }
+
+            DatePickerButton.Content = _datePickerPopup?.CommittedLabel ?? DatePickerPopup.GetPresetLabel(start, end, DateTime.Today) ?? dates;
+            SummaryTitle.Text = end.HasValue ? "Screen Time Summary" : "Daily Screen Time Summary";
+            DateDisplay.Text = dates;
         }
 
         // Helper returns the date-span currently shown in the UI
@@ -344,14 +305,6 @@ namespace ScreenTimeTracker
         }
 
         // ---------------- UI refresh & tracking events migrated from XAML partial ----------------
-        private void SetUpUiElements()
-        {
-            // Initialize the date button text
-            UpdateDatePickerButtonText();
-
-            // _usageRecords collection already initialised in MainWindow constructor.
-        }
-
         private void UpdateTimer_Tick(object? sender, object e)
         {
             try

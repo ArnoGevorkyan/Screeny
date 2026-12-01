@@ -65,7 +65,7 @@
                         VerticalAlignment="Center">
                 <TextBlock Text="Select Date:" VerticalAlignment="Center"/>
                 <Button x:Name="DatePickerButton"
-                       Content="{Binding FormattedSelectedDate}"
+                       Content="Today"
                        Command="{Binding PickDateCommand}"/>
             </StackPanel>
 
@@ -253,7 +253,6 @@
                         <!-- Date Display (moved from header) -->
                         <TextBlock Grid.Row="0"
                                    x:Name="DateDisplay"
-                                   Text="{Binding FormattedSelectedDate}"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    VerticalAlignment="Center"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
