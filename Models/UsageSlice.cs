@@ -2,6 +2,8 @@ namespace ScreenTimeTracker.Models
 {
     public sealed record UsageSlice
     {
+        internal static readonly TimeSpan MaximumDuration = TimeSpan.FromHours(24);
+
         private UsageSlice(string processName, string applicationName, string windowTitle,
             DateTimeOffset startTime, DateTimeOffset endTime, TimeSpan duration)
         {
@@ -44,9 +46,9 @@ namespace ScreenTimeTracker.Models
             }
 
             var duration = endTime - startTime;
-            if (duration.TotalHours > 24)
+            if (duration > MaximumDuration)
             {
-                duration = TimeSpan.FromHours(24);
+                duration = MaximumDuration;
             }
 
             var stableProcessName = processName.Trim();

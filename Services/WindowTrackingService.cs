@@ -130,7 +130,7 @@ namespace ScreenTimeTracker.Services
             {
                 lock (_lockObject)
                 {
-                    return _currentRecord?.CreateSnapshot();
+                    return _currentRecord?.CreateSnapshot(LiveElapsed);
                 }
             }
         }
@@ -304,8 +304,8 @@ namespace ScreenTimeTracker.Services
             lock (_lockObject)
             {
                 var live = new List<AppUsageRecord>();
-                if (_currentRecord != null) live.Add(_currentRecord.CreateSnapshot());
-                if (_idleRecord != null) live.Add(_idleRecord.CreateSnapshot());
+                if (_currentRecord != null) live.Add(_currentRecord.CreateSnapshot(LiveElapsed));
+                if (_idleRecord != null) live.Add(_idleRecord.CreateSnapshot(LiveElapsed));
                 return live;
             }
         }
@@ -322,13 +322,16 @@ namespace ScreenTimeTracker.Services
                 if (_reportingVisit is not { } visit || !ReferenceEquals(visit.Record, record) || visit.Start != _segmentStart)
                     _reportingVisit = visit = (record, _segmentStart, new(TaskCreationOptions.RunContinuationsAsynchronously));
 
-                return new(record.CreateSnapshot(), visit.Completion.Task);
+                return new(record.CreateSnapshot(LiveElapsed), visit.Completion.Task);
             }
         }
 
+        private TimeSpan LiveElapsed => _lastRecordObservation > _segmentStart
+            ? _lastRecordObservation - _segmentStart : TimeSpan.Zero;
+
         private void PublishUsageRecord(AppUsageRecord record)
         {
-            UsageRecordUpdated?.Invoke(this, record.CreateSnapshot());
+            UsageRecordUpdated?.Invoke(this, record.CreateSnapshot(LiveElapsed));
         }
 
         private void FinalizeRecord(AppUsageRecord record, DateTimeOffset endTime)
@@ -337,12 +340,11 @@ namespace ScreenTimeTracker.Services
             if (startTime != _segmentStart && startTime == endTime) return;
 
             var slice = FinalizeSegment(record, startTime, endTime);
-            var ended = record.CreateSnapshot();
+            var ended = record.CreateSnapshot(slice?.Duration ?? TimeSpan.Zero);
             ended.StartTime = startTime.DateTime;
             ended.Date = startTime.Date;
             ended.IsFocused = false;
             ended.EndTime = endTime.DateTime;
-            ended._accumulatedDuration = slice?.Duration ?? TimeSpan.Zero;
             if (slice?.Duration.TotalMilliseconds >= 1) ended.FinalizedForReport = slice;
             UsageRecordUpdated?.Invoke(this, ended);
         }
@@ -441,7 +443,6 @@ namespace ScreenTimeTracker.Services
                 if (record.IsFocused) record.SetIdleAnchor(start.DateTime);
             }
 
-            if (_isIdle) record._accumulatedDuration = now - start;
             _lastRecordObservation = now;
             PublishUsageRecord(record);
         }

@@ -84,10 +84,7 @@ namespace ScreenTimeTracker.Models
         private bool _durationIsSnapshot;
         internal bool IsAggregate { get; init; }
         internal List<StoredUsageSliceKey>? PendingReportKeys { get; set; }
-        internal static readonly TimeSpan MaxVisitDuration = TimeSpan.FromHours(16);
-
-        internal static TimeSpan BoundVisitDuration(TimeSpan duration) =>
-            duration > MaxVisitDuration ? MaxVisitDuration : duration;
+        internal static readonly TimeSpan LegacyVisitLimit = TimeSpan.FromHours(16);
 
         public TimeSpan Duration
         {
@@ -108,7 +105,8 @@ namespace ScreenTimeTracker.Models
                     baseDuration += focusedDuration;
                 }
                 
-                return IsAggregate ? baseDuration : BoundVisitDuration(baseDuration);
+                var limit = Id > 0 && EndTime == null ? LegacyVisitLimit : UsageSlice.MaximumDuration;
+                return IsAggregate || baseDuration <= limit ? baseDuration : limit;
             }
         }
 
@@ -188,7 +186,7 @@ namespace ScreenTimeTracker.Models
             NotifyPropertyChanged(nameof(FormattedDuration));
         }
 
-        internal AppUsageRecord CreateSnapshot()
+        internal AppUsageRecord CreateSnapshot(TimeSpan? elapsed = null)
         {
             return new AppUsageRecord
             {
@@ -203,7 +201,7 @@ namespace ScreenTimeTracker.Models
                 LastUpdated = LastUpdated,
                 StartTime = StartTime,
                 EndTime = EndTime,
-                _accumulatedDuration = Duration,
+                _accumulatedDuration = elapsed ?? Duration,
                 IsAggregate = IsAggregate,
                 _lastFocusTime = DateTime.Now,
                 _durationIsSnapshot = true
