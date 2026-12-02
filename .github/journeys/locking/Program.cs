@@ -19,7 +19,7 @@ internal sealed class Probe(Process app, string fixture, string db)
             var thread = new Thread(() =>
             {
                 SetProcessDpiAwarenessContext(-4);
-                using var form = new Forms.Form
+                using var form = new TargetForm
                 {
                     Text = "Screeny synthetic save target", TopMost = true,
                     StartPosition = Forms.FormStartPosition.Manual, Left = 40, Top = 220, Width = 290, Height = 180
@@ -59,40 +59,59 @@ internal sealed class Probe(Process app, string fixture, string db)
             ?? throw new InvalidOperationException("expected an interactive monitor, found none");
         Expect("window size", "positioned", SetWindowPos(_window, 0, area.Left + 8, area.Top + 8, 1000, area.Height - 16, 0x0004)
             ? "positioned" : "SetWindowPos failed");
-        Foreground(_window, area.Left + 550, area.Top + 35);
+        var neutralX = area.Left + 550;
+        var neutralY = area.Top + 35;
+        Foreground(_window, neutralX, neutralY);
         WaitFor("tracking status", "Active", Status, 30000);
-        var initial = ReadLedger();
-        Expect("initial synthetic seed", 1, initial.Seeds);
-        Expect("initial target visits", 0, initial.Visits);
-        Expect("initial ledger integrity", "ok", initial.Integrity);
-
+        Invoke(Id("TrackingStatusButton"), "Pause");
+        WaitFor("tracking status", "Paused", Status);
+        Invoke(Id("TrackingStatusButton"), "Resume");
+        WaitFor("tracking status", "Active", Status);
+        Thread.Sleep(1800);
         using (var hold = HoldLedger())
         {
             var output = hold.StandardOutput.ReadLineAsync();
             Expect("foreign SQLite writer", "HOLD reserved",
                 output.Wait(10000) ? output.Result ?? "empty output" : "timed out");
+            var initial = ReadLedger();
+            Expect("initial synthetic seed", 1, initial.Seeds);
+            Expect("initial target visits", 0, initial.Visits);
+            Expect("initial ledger integrity", "ok", initial.Integrity);
             using var target = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Probe.exe"))
             {
-                UseShellExecute = false, ArgumentList = { "--target" }
+                UseShellExecute = false, CreateNoWindow = true, ArgumentList = { "--target" }
             })!;
             try
             {
                 var targetWindow = Window(target);
                 Foreground(targetWindow, 120, 280);
-                Thread.Sleep(7000);
-                Expect("active foreground target after seven seconds", targetWindow, GetForegroundWindow());
+                var targetName = FileVersionInfo.GetVersionInfo(Path.Combine(AppContext.BaseDirectory, "Probe.exe")).ProductName;
+                WaitFor("synthetic target displayed while still foreground", "listed", () =>
+                {
+                    Expect("active foreground target", targetWindow, GetForegroundWindow());
+                    var names = Id("UsageListView")?.FindAll(TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem))
+                        .Cast<AutomationElement>().Select(item => item.Current.Name).ToArray() ?? [];
+                    return names.Any(n => n.StartsWith("Probe,", StringComparison.OrdinalIgnoreCase) ||
+                        !string.IsNullOrEmpty(targetName) && n.StartsWith(targetName + ",", StringComparison.OrdinalIgnoreCase))
+                        ? "listed" : $"not listed ({string.Join(" | ", names)})";
+                }, 18000);
                 Expect("ledger while visit is open", initial, ReadLedger());
-                Foreground(_window, area.Left + 550, area.Top + 35);
+                Foreground(_window, neutralX, neutralY);
                 WaitFor("tracking status during lock", "Active · Saving delayed", Status, 12000);
                 Expect("ledger while save is delayed", initial, ReadLedger());
+                Release(hold);
                 Console.WriteLine("PASS Save delayed: Active → Saving delayed; unfinished and queued visits are not in SQLite");
             }
-            finally { Stop(target); }
-            Release(hold);
+            finally
+            {
+                Stop(target);
+                Stop(hold);
+            }
         }
 
-        WaitFor("queued target visit after lock release", "1 finalized visit",
-            () => $"{ReadLedger().Finished} finalized visit", 15000);
+        WaitFor("queued target visit after lock release", "1 target visit, 1 finalized",
+            () => { var rows = ReadLedger(); return $"{rows.Visits} target visit, {rows.Finished} finalized"; }, 15000);
         WaitFor("tracking status after lock release", "Active", Status, 15000);
         var recovered = ReadLedger();
         Expect("recovered save", "1 seed, 1 target visit, 1 finalized, integrity ok",
@@ -278,11 +297,9 @@ internal sealed class Probe(Process app, string fixture, string db)
 
     private static void Foreground(nint hwnd, int x, int y)
     {
-        if (GetForegroundWindow() != hwnd)
-        {
+        if (GetForegroundWindow() != hwnd && GetAncestor(WindowFromPoint(new Point(x, y)), 2) != hwnd)
             SetForegroundWindow(hwnd);
-            if (GetForegroundWindow() != hwnd) Click(hwnd, x, y, allowChild: true);
-        }
+        Click(hwnd, x, y, allowChild: true);
         WaitFor("foreground window", hwnd.ToString(), () => GetForegroundWindow().ToString());
     }
 
@@ -292,6 +309,8 @@ internal sealed class Probe(Process app, string fixture, string db)
         Expect("click target window", expected, allowChild ? GetAncestor(hit, 2) : hit);
         SetCursorPos(x, y);
         Thread.Sleep(80);
+        hit = WindowFromPoint(new Point(x, y));
+        Expect("click target after moving pointer", expected, allowChild ? GetAncestor(hit, 2) : hit);
         mouse_event(0x0002, 0, 0, 0, 0);
         mouse_event(0x0004, 0, 0, 0, 0);
     }
@@ -356,6 +375,11 @@ internal sealed class Probe(Process app, string fixture, string db)
     {
         GetWindowThreadProcessId(hwnd, out var pid);
         return pid;
+    }
+
+    private sealed class TargetForm : Forms.Form
+    {
+        protected override bool ShowWithoutActivation => true;
     }
 
     private sealed record Snapshot(int Rows, string Hash, int Seeds, int Visits, int Finished, string Integrity);

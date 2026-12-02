@@ -9,6 +9,7 @@ $stage = 'arguments'
 $createdProfile = $false
 $transcript = $false
 $work = $null
+$originalZone = $null
 $profile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ScreenTimeTracker'
 
 try {
@@ -56,12 +57,20 @@ try {
     New-Item -ItemType Directory -Path $profile -ErrorAction Stop | Out-Null
     $createdProfile = $true
     $stage = 'native'
+    if ((Get-Date).TimeOfDay.TotalMinutes -gt 1430) {
+        $originalZone = (Get-TimeZone).Id
+        Set-TimeZone -Id $(if ($originalZone -eq 'Tokyo Standard Time') { 'UTC' } else { 'Tokyo Standard Time' })
+    }
     & (Join-Path $out 'Probe.exe') $App (Join-Path $out 'TrackerSmokeA.exe') (Join-Path $out 'TrackerSmokeB.exe') $python $fixture (Join-Path $profile 'screentime.db')
     if ($LASTEXITCODE -ne 0) { throw "expected probe exit 0; found $LASTEXITCODE" }
 } catch {
     Write-Host "STOP stage=$stage expected=success found=$($_.Exception.Message)"
     $failed = $true
 } finally {
+    if ($originalZone) {
+        try { Set-TimeZone -Id $originalZone }
+        catch { Write-Host "STOP stage=cleanup expected=timezone-restored found=$($_.Exception.Message)"; $failed = $true }
+    }
     if ($createdProfile) {
         try { Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction Stop }
         catch { Write-Host "STOP stage=cleanup expected=profile-removed found=$($_.Exception.Message)"; $failed = $true }
