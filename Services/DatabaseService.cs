@@ -598,58 +598,19 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        /// <summary>
-        /// Performs database maintenance and integrity checks
-        /// </summary>
-        /// <returns>True if the database passes integrity checks</returns>
-        public bool PerformDatabaseMaintenance()
+        public void PerformDatabaseMaintenance()
         {
             if (!_initializedSuccessfully)
             {
                 Debug.WriteLine("Database not initialized, skipping maintenance");
-                return false;
+                return;
             }
-            
+
             using var connection = CreateConnection();
             OpenConnection(connection);
-            bool integrityPassed = true;
-            
-            // Run integrity check
-            using (var command = connection.CreateCommand())
-            {
-                command.CommandText = "PRAGMA integrity_check;";
-                var resultObj = command.ExecuteScalar();
-                string? result = resultObj as string;
-                integrityPassed = result != null && result.Equals("ok", StringComparison.OrdinalIgnoreCase);
-                Debug.WriteLine($"Database integrity check: {result ?? "null"}");
-            }
-            
-            // If check failed, try to recover
-            if (!integrityPassed)
-            {
-                Debug.WriteLine("Database integrity check failed, attempting recovery");
-                // Integrity check failed, we should try to repair if possible
-                // For SQLite, often the best approach is to make a new copy
-                // But for simplicity, we'll just run basic optimization commands
-            }
-            
-            // Optimize the database
-            using (var command = connection.CreateCommand())
-            {
-                command.CommandText = "PRAGMA optimize;";
-                command.ExecuteNonQuery();
-                Debug.WriteLine("Database optimized");
-            }
-            
-            // Analyze the database to improve query performance
-            using (var command = connection.CreateCommand())
-            {
-                command.CommandText = "ANALYZE;";
-                command.ExecuteNonQuery();
-                Debug.WriteLine("Database analyzed");
-            }
-            
-            return integrityPassed;
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA optimize;";
+            command.ExecuteNonQuery();
         }
 
         public void Dispose()
