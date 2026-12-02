@@ -59,6 +59,16 @@ def observe(path, expected):
     if "clock" in expected:
         return observe_clock(timeline, expected["clock"])
 
+    if "shortReturn" in expected:
+        durations = [row[3] for row in timeline if row[2] == "trackersmokea"]
+        count = expected["shortReturn"]
+        if len(durations) < count:
+            return "WAIT"
+        if len(durations) != count or not 3000 <= durations[0] < 5000 or (count == 2 and durations[1] < 6000):
+            return f"FAIL ShortReturn expected=one-short-and-one-long-visit found={durations}"
+        minutes, seconds = divmod(sum(durations) // 1000, 60)
+        return f"SHORT {minutes}m {seconds}s" if minutes else f"SHORT {seconds}s"
+
     timeline = [row[:3] for row in timeline]
     timeline.sort()
     if any(cur[0] < prev[1] for prev, cur in zip(timeline, timeline[1:])):

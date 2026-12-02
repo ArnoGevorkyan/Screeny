@@ -284,25 +284,32 @@ namespace ScreenTimeTracker
             return (records, isRange ? records.Select(record => record.CreateSnapshot()).ToList() : visits);
         }
 
-        private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange)
+        private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange, bool preserveDayRows = false)
         {
-            _usageRecords.Clear();
-            foreach (var record in records.Where(r => !isRange || (DashboardUsage.IsListed(r) && (r.Id == 0 || r.EndTime.HasValue))).OrderByDescending(r => r.Duration))
+            if (preserveDayRows)
             {
-                if (isRange && record.Id == 0 && record.IsFocused)
+                UpdateAppTotals(_usageRecords, records.Select(row => (row.ProcessName, row, row.Duration)));
+            }
+            else
+            {
+                _usageRecords.Clear();
+                foreach (var record in records.Where(r => !isRange || (DashboardUsage.IsListed(r) && (r.Id == 0 || r.EndTime.HasValue))).OrderByDescending(r => r.Duration))
                 {
-                    record.EndTime = null;
-                    record.SetFocus(true);
+                    if (isRange && record.Id == 0 && record.IsFocused)
+                    {
+                        record.EndTime = null;
+                        record.SetFocus(true);
+                    }
+                    record.LoadAppIconIfNeeded();
+                    _usageRecords.Add(record);
                 }
-                record.LoadAppIconIfNeeded();
-                _usageRecords.Add(record);
             }
 
             CleanupSystemProcesses();
             _unconfirmedReportSlices.Clear();
             _terminalReportSlices.Clear();
             _listedOpenVisit = evidence.ListedOpenVisit;
-            foreach (var row in _usageRecords)
+            foreach (var row in preserveDayRows ? records.AsEnumerable() : _usageRecords)
             {
                 if (row.PendingReportKeys is not { } keys) continue;
                 _unconfirmedReportSlices.UnionWith(keys);

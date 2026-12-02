@@ -7,6 +7,7 @@ using System.Linq;
 using System;
 using ScreenTimeTracker.Helpers;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using ScreenTimeTracker.Services;
 
 namespace ScreenTimeTracker
@@ -342,19 +343,22 @@ namespace ScreenTimeTracker
                         return;
 
                     var refused = _terminalReportSlices.ToArray();
-                    var evidence = _unconfirmedReportSlices.Count > 0 ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
+                    var isRange = _viewModel.IsDateRangeSelected;
+                    var refreshDay = !isRange && start == DateTime.Today;
+                    var evidence = refreshDay || _unconfirmedReportSlices.Count > 0
+                        ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
+                    var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
                     var reconcile = refused.Length > 0;
                     if (reconcile && !CanRefreshAfterDrain) return;
                     _reconcilingReport = reconcile;
-                    var isRange = _viewModel.IsDateRangeSelected;
                     var readEnd = mode == ChartViewMode.Hourly ? start : end;
                     var report = await Task.Run<(List<AppUsageRecord>? Rows, List<AppUsageRecord>? Visits)>(() =>
                     {
                         if (!_dashboardVisible || !IsCurrentUsageView(revision) || _databaseService is not { } database)
                             return (null, null);
-                        if (reconcile)
+                        if (refreshDay || reconcile)
                         {
-                            var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: true);
+                            var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: !refreshDay);
                             return full is { } present ? (present.Rows, present.Visits) : (null, null);
                         }
                         var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, readEnd, evidence: evidence);
@@ -368,9 +372,14 @@ namespace ScreenTimeTracker
                         return;
 
                     if (report.Visits == null) return;
+                    if (refreshDay && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
+                    {
+                        _chartRefreshRequested = true;
+                        return;
+                    }
                     _terminalReportSlices.ExceptWith(refused);
                     if (report.Rows != null)
-                        PublishReportRows(report.Rows, evidence!, isRange);
+                        PublishReportRows(report.Rows, evidence!, isRange, preserveDayRows: refreshDay);
                     else if (evidence != null)
                         _unconfirmedReportSlices.ExceptWith(evidence.Committed);
                     UpdateUsageChart(report.Visits);
@@ -402,9 +411,12 @@ namespace ScreenTimeTracker
             _viewModel.ShowAppTotals = ranked;
         }
 
-        private void UpdateRankedApps(IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps)
+        private void UpdateRankedApps(IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps) =>
+            UpdateAppTotals(_viewModel.RankedApps, apps);
+
+        private static void UpdateAppTotals(ObservableCollection<AppUsageRecord> displayed,
+            IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps)
         {
-            var displayed = _viewModel.RankedApps;
             var existing = displayed.ToDictionary(row => row.ProcessName, StringComparer.OrdinalIgnoreCase);
             int index = 0;
             foreach (var app in apps)
@@ -474,7 +486,10 @@ namespace ScreenTimeTracker
                     if (record.ProcessName.Equals(currentProcessName, StringComparison.OrdinalIgnoreCase)) return;
                     if (ProcessFilter.ShouldIgnoreProcess(record.ProcessName)) return;
 
-                    UpdateOrAddLiveRecord(record);
+                    if (_viewModel.IsDateRangeSelected)
+                        UpdateOrAddLiveRecord(record);
+                    else
+                        _isChartDirty = true;
                 }
                 catch (Exception ex)
                 {
@@ -490,8 +505,8 @@ namespace ScreenTimeTracker
 
             var existing = _usageRecords.FirstOrDefault(r =>
                 r.ProcessName.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase) &&
-                (!_viewModel.IsDateRangeSelected || r.StartTime == record.StartTime));
-            if (_viewModel.IsDateRangeSelected && existing is { Id: not 0 }) return;
+                r.StartTime == record.StartTime);
+            if (existing is { Id: not 0 }) return;
             bool isFocused = record.IsFocused && _trackingService?.IsTracking == true;
             var finalized = record.FinalizedForReport;
             record.FinalizedForReport = null;

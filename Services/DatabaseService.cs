@@ -1,6 +1,7 @@
 using Microsoft.Data.Sqlite;
 using ScreenTimeTracker.Models;
 using System;
+using ScreenTimeTracker.Helpers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -873,31 +874,18 @@ namespace ScreenTimeTracker.Services
                 return null;
             }
 
-            var aggregated = AggregateRecords(dbRecords, date);
-            if (snapshot.Live?.UnrepresentedRecord is { } liveRecord)
+            if (snapshot.Live?.UnrepresentedRecord is { } live && DashboardUsage.IsListed(live))
             {
-                var liveAggregated = AggregateRecords([liveRecord], date);
-                
-                foreach (var (processName, liveAggregate) in liveAggregated)
-                {
-                    if (snapshot.Evidence is { } evidence)
-                        evidence.ListedOpenVisit = (processName, liveRecord.StartTime);
-                    if (aggregated.TryGetValue(processName, out var existing))
-                    {
-                        existing._accumulatedDuration += liveAggregate.Duration;
-                        existing.WindowHandle = liveAggregate.WindowHandle;
-                        if (!string.IsNullOrEmpty(liveAggregate.WindowTitle)) existing.WindowTitle = liveAggregate.WindowTitle;
-                    }
-                    else
-                    {
-                        aggregated[processName] = liveAggregate;
-                    }
-                }
+                dbRecords.Add(live);
+                if (snapshot.Evidence is { } evidence)
+                    evidence.ListedOpenVisit = (ApplicationNameNormalizer.NormalizeProcessName(live.ProcessName), live.StartTime);
             }
 
+            var aggregated = AggregateRecords(dbRecords, date);
             if (hourlyRecords != null && !representedOnChart && open != null)
                 AddHourlyLiveRecord(hourlyRecords, open);
-            return aggregated.Values.OrderByDescending(r => r.Duration.TotalSeconds).ToList();
+            return aggregated.Values.Where(DashboardUsage.IsListed)
+                .OrderByDescending(r => r.Duration).ThenBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         internal List<AppUsageRecord>? GetDashboardRecordsWithLive(DateTime start, DateTime end, UsageReportSnapshot snapshot,
@@ -932,43 +920,35 @@ namespace ScreenTimeTracker.Services
         {
             var aggregated = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
 
-            foreach (var rec in records)
+            foreach (var record in records)
             {
-                if (rec.Duration < Helpers.DashboardUsage.ShortestListedVisit) continue;
-                
-                var temp = new AppUsageRecord { ProcessName = rec.ProcessName, WindowTitle = rec.WindowTitle };
-                Helpers.ApplicationProcessingHelper.ProcessApplicationRecord(temp);
-                var processName = temp.ProcessName;
+                var duration = record.Duration;
+                var processName = ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName);
+                if (duration <= TimeSpan.Zero || ProcessFilter.ShouldIgnoreProcess(processName)) continue;
 
-                if (Models.ProcessFilter.ShouldIgnoreProcess(processName)) continue;
-
-                if (aggregated.TryGetValue(processName, out var existing))
+                if (!aggregated.TryGetValue(processName, out var app))
                 {
-                    if (rec.PendingReportKeys is { } keys)
-                        (existing.PendingReportKeys ??= []).AddRange(keys);
-                    existing._accumulatedDuration += rec.Duration;
-                    if (rec.StartTime < existing.StartTime) existing.StartTime = rec.StartTime;
-                    if (rec.EndTime.HasValue)
-                    {
-                        if (!existing.EndTime.HasValue || rec.EndTime > existing.EndTime) existing.EndTime = rec.EndTime;
-                    }
-                }
-                else
-                {
-                    var newRecord = new AppUsageRecord
+                    app = new AppUsageRecord
                     {
                         ProcessName = processName,
                         IsAggregate = true,
-                        PendingReportKeys = rec.PendingReportKeys,
-                        ApplicationName = rec.ApplicationName,
-                        _accumulatedDuration = rec.Duration,
-                        Date = rec.Date != default ? rec.Date : (fallbackDate ?? DateTime.Today),
-                        StartTime = rec.StartTime,
-                        EndTime = rec.EndTime,
-                        WindowTitle = rec.WindowTitle
+                        ApplicationName = record.ApplicationName,
+                        Date = record.Date != default ? record.Date : (fallbackDate ?? DateTime.Today),
+                        StartTime = record.StartTime
                     };
-                    aggregated[processName] = newRecord;
+                    aggregated.Add(processName, app);
                 }
+
+                app._accumulatedDuration += duration;
+                if (record.PendingReportKeys is { } keys) (app.PendingReportKeys ??= []).AddRange(keys);
+                if (record.StartTime < app.StartTime) app.StartTime = record.StartTime;
+                if (record.EndTime.HasValue && (!app.EndTime.HasValue || record.EndTime > app.EndTime)) app.EndTime = record.EndTime;
+                if (record.WindowHandle != IntPtr.Zero)
+                {
+                    app.WindowHandle = record.WindowHandle;
+                    app.ProcessId = record.ProcessId;
+                }
+                if (!string.IsNullOrEmpty(record.WindowTitle)) app.WindowTitle = record.WindowTitle;
             }
 
             return aggregated;
