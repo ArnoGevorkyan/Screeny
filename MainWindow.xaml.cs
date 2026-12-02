@@ -52,6 +52,7 @@ namespace ScreenTimeTracker
         private AppWindow _appWindow; // Field to hold the AppWindow
 
         // P/Invoke constants and structures for power notifications
+        private const int WM_ENDSESSION = 0x0016;
         private const int WM_POWERBROADCAST = 0x0218;
         private const int PBT_APMSUSPEND = 0x0004;
         private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
@@ -253,6 +254,15 @@ namespace ScreenTimeTracker
 
             try
             {
+                if (msg == WM_ENDSESSION && wParam != IntPtr.Zero && !_disposed &&
+                    (_trackingPauseReasons & TrackingPauseReason.SessionEnding) == 0)
+                {
+                    _trackingPauseReasons |= TrackingPauseReason.SessionEnding;
+                    _trackingService.StopTracking();
+                    _updateTimer.Stop();
+                    _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
+                }
+
                 _trayIconHelper?.HandleWindowMessage(msg, wParam, lParam);
                 if (msg == WM_POWERBROADCAST)
                 {
