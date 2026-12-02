@@ -54,8 +54,12 @@ def observe(path, expected):
             return "FAIL InvalidSlice"
         if abs(duration - min((e - s) // TICKS_PER_MS, 86_400_000)) > 1:
             return "FAIL InvalidDuration"
-        timeline.append((s, e, name.casefold()))
+        timeline.append((s, e, name.casefold(), duration))
 
+    if "clock" in expected:
+        return observe_clock(timeline, expected["clock"])
+
+    timeline = [row[:3] for row in timeline]
     timeline.sort()
     if any(cur[0] < prev[1] for prev, cur in zip(timeline, timeline[1:])):
         return "FAIL Overlap"
@@ -81,6 +85,25 @@ def observe(path, expected):
     if any(cur[0] - prev[1] > 3000 * TICKS_PER_MS for prev, cur in zip(visits, visits[1:])):
         return "FAIL OwnedGap"
     return "OK " + hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def observe_clock(timeline, spec):
+    def within(tick, moment):
+        return ticks(moment["Min"]) <= tick <= ticks(moment["Max"])
+
+    a = [row for row in timeline if row[2] == "trackersmokea" and within(row[0], spec["first"])]
+    b = [row for row in timeline if row[2] == "trackersmokeb" and within(row[0], spec["second"])]
+    if not b and not spec["diagnose"]:
+        return "WAIT"
+    step = spec["wantedSeconds"]
+    if len(b) != 1 or not within(b[0][1], spec["last"]) or b[0][3] < 3000:
+        observed = [row for row in timeline if row[2] == "trackersmokeb"]
+        return f"FAIL ClockPositiveControl stepSeconds={step} expected=one-committed-B found={observed!r}"
+    measured = spec["measuredMs"]
+    saved = [row[3] for row in a]
+    if len(saved) != 1 or abs(saved[0] - measured) > 1000:
+        return f"FAIL ClockDuration stepSeconds={step} expected={measured}ms+/-1000 found={saved}"
+    return f"PASS ClockDuration stepSeconds={step} measuredMs={measured} savedMs={saved[0]} bMs={b[0][3]}"
 
 
 def control(parent):
@@ -127,6 +150,23 @@ def control(parent):
             bad_start = "2026-11-30T09:00:00.0000000+00:00"
             expected["visits"][0]["Start"] = {"Min": bad_start, "Max": bad_start}
             assert observe(path, expected).startswith("FAIL WrongOwnedTiming ")
+            for step in (-120, 120):
+                first, second = ticks(a), ticks(b) + step * 1000 * TICKS_PER_MS
+                b_end = second + 6000 * TICKS_PER_MS
+                b_time = datetime.fromisoformat(b) + timedelta(seconds=step)
+                end_time = b_time + timedelta(seconds=6)
+                spec = {"wantedSeconds": step, "measuredMs": 6000, "diagnose": True,
+                        "first": {"Min": a, "Max": a},
+                        "second": {"Min": b_time.isoformat(), "Max": (b_time + timedelta(seconds=1)).isoformat()},
+                        "last": {"Min": end_time.isoformat(), "Max": (end_time + timedelta(seconds=1)).isoformat()}}
+                first_row = (first, ticks(b), "trackersmokea", 6000)
+                second_row = (second, b_end, "trackersmokeb", 6000)
+                assert observe_clock([first_row, second_row], spec).startswith("PASS ClockDuration")
+                assert observe_clock([second_row], spec).startswith("FAIL ClockDuration")
+                assert observe_clock([first_row, first_row, second_row], spec).startswith("FAIL ClockDuration")
+                inflated = (first, ticks(b) + 120_000 * TICKS_PER_MS, "trackersmokea", 126000)
+                assert observe_clock([inflated, second_row], spec).startswith("FAIL ClockDuration")
+                assert observe_clock([first_row], spec).startswith("FAIL ClockPositiveControl")
     print("CONTROL ledgerOracle=pass")
 
 

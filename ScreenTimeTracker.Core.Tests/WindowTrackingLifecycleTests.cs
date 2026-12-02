@@ -15,7 +15,7 @@ public sealed class WindowTrackingLifecycleTests
     [TestInitialize]
     public void StartTracker()
     {
-        _tracker = new WindowTrackingService { ClockForTest = () => _now };
+        _tracker = new WindowTrackingService { ClockForTest = () => new(_now, _now - Start) };
         _tracker.UsageSliceFinalized += (_, slice) => _finalized.Add(slice);
         _tracker.StartTracking();
         Assert.IsEmpty(_tracker.GetRecords());
@@ -40,7 +40,7 @@ public sealed class WindowTrackingLifecycleTests
         var resumed = suspended.AddMinutes(30);
         _now = resumed;
         ObserveWindow(1, "fixture-editor");
-        _tracker.ApplyIdleStateForTest(true, _now);
+        _tracker.ApplyIdleStateForTest(true);
         Assert.IsEmpty(_tracker.GetRecords());
         Assert.HasCount(1, _finalized);
 
@@ -85,23 +85,78 @@ public sealed class WindowTrackingLifecycleTests
     }
 
     [TestMethod]
+    [DataRow(-120)]
+    [DataRow(120)]
+    [DataRow(90_000)]
+    public void ProcessWindowChange_AfterClockStep_PublishesRealElapsedUsage(int clockStepSeconds)
+    {
+        var elapsed = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(_now, elapsed);
+        ObserveWindow(1, "fixture-editor");
+        _now = Start.AddSeconds(4);
+        elapsed = TimeSpan.FromSeconds(4);
+        ObserveWindow(1, "fixture-editor");
+
+        _now = Start.AddSeconds(6 + clockStepSeconds);
+        elapsed = TimeSpan.FromSeconds(6);
+        ObserveWindow(1, "fixture-editor");
+        Assert.AreEqual(elapsed, _tracker.CurrentRecord?.Duration);
+        Assert.IsEmpty(_finalized);
+
+        var switched = Start.AddSeconds(7 + clockStepSeconds);
+        _now = switched;
+        elapsed = TimeSpan.FromSeconds(7);
+        ObserveWindow(2, "fixture-browser");
+
+        Assert.HasCount(1, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, Start.AddSeconds(7));
+
+        _now = switched.AddSeconds(4);
+        elapsed = TimeSpan.FromSeconds(11);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[1], "fixture-browser", switched, _now);
+    }
+
+    [TestMethod]
+    public void ProcessWindowChange_WhenClocksDifferByMilliseconds_AdjacentVisitsShareABoundary()
+    {
+        var elapsed = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(_now, elapsed);
+        ObserveWindow(1, "fixture-editor");
+
+        _now = Start.AddMilliseconds(6995);
+        elapsed = TimeSpan.FromSeconds(7);
+        ObserveWindow(2, "fixture-browser");
+
+        _now = _now.AddSeconds(4);
+        elapsed += TimeSpan.FromSeconds(4);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, Start.AddSeconds(7));
+        AssertSlice(_finalized[1], "fixture-browser", Start.AddSeconds(7), Start.AddSeconds(11));
+    }
+
+    [TestMethod]
     public void ApplyIdleState_IdleThenActive_FinalizesIdleWithoutCountingForegroundWhileIdle()
     {
         ObserveWindow(1, "fixture-editor");
         var idleSince = Start.AddSeconds(301);
         _now = idleSince;
-        _tracker.ApplyIdleStateForTest(true, _now);
+        _tracker.ApplyIdleStateForTest(true);
         Assert.HasCount(1, _finalized);
 
         _now = idleSince.AddSeconds(5);
         ObserveWindow(2, "fixture-browser");
-        _tracker.ApplyIdleStateForTest(true, _now);
+        _tracker.ApplyIdleStateForTest(true);
         Assert.HasCount(1, _finalized);
         Assert.AreEqual("Idle / Away", _tracker.GetRecords().Single().ProcessName);
 
         var awake = idleSince.AddSeconds(20);
         _now = awake;
-        Assert.IsTrue(_tracker.ApplyIdleStateForTest(false, _now));
+        Assert.IsTrue(_tracker.ApplyIdleStateForTest(false));
         Assert.IsEmpty(_tracker.GetRecords());
         ObserveWindow(2, "fixture-browser");
         Assert.HasCount(2, _finalized);
@@ -118,7 +173,7 @@ public sealed class WindowTrackingLifecycleTests
     [TestMethod]
     public void StopTracking_WhileIdle_FinalizesIdleOnceAndClearsIt()
     {
-        _tracker.ApplyIdleStateForTest(true, _now);
+        _tracker.ApplyIdleStateForTest(true);
         Assert.IsEmpty(_finalized);
 
         _now = Start.AddSeconds(10);

@@ -1,15 +1,29 @@
 param(
-    [Parameter(Mandatory = $true)][string]$App,
-    [Parameter(Mandatory = $true)][string]$Output
+    [string]$App,
+    [string]$Output,
+    [ValidateSet('-2', '2')][string]$AdjustMinutes
 )
 
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ine 'ArnoGevorkyan/Screeny') {
+    throw 'Tracking journeys can change the clock and require a disposable hosted Windows runner.'
+}
+if ($AdjustMinutes) {
+    $target = (Get-Date).AddMinutes([int]$AdjustMinutes)
+    Set-Date -Date $target | Out-Null
+    if ([Math]::Abs(((Get-Date) - $target).TotalSeconds) -gt 2) { throw 'Clock step did not take effect.' }
+    exit 0
+}
+
 $PSNativeCommandUseErrorActionPreference = $false
 $stage = 'arguments'
 $createdProfile = $false
+$failed = $false
 $transcript = $false
 $work = $null
 $originalZone = $null
+$stoppedClockServices = [Collections.Generic.List[string]]::new()
 $profile = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ScreenTimeTracker'
 
 try {
@@ -53,16 +67,56 @@ try {
     foreach ($name in @('TrackerSmokeA', 'TrackerSmokeB')) {
         Copy-Item -LiteralPath (Join-Path $out 'Probe.exe') -Destination (Join-Path $out "$name.exe") -Force
     }
-    if (Test-Path -LiteralPath $profile) { throw "expected absent profile before launch; found $profile" }
-    New-Item -ItemType Directory -Path $profile -ErrorAction Stop | Out-Null
-    $createdProfile = $true
-    $stage = 'native'
-    if ((Get-Date).TimeOfDay.TotalMinutes -gt 1430) {
-        $originalZone = (Get-TimeZone).Id
-        Set-TimeZone -Id $(if ($originalZone -eq 'Tokyo Standard Time') { 'UTC' } else { 'Tokyo Standard Time' })
+    $probe = Join-Path $out 'Probe.exe'
+    $probeArgs = @($App, (Join-Path $out 'TrackerSmokeA.exe'), (Join-Path $out 'TrackerSmokeB.exe'),
+                  $python, $fixture, (Join-Path $profile 'screentime.db'))
+    $pwsh = (Get-Process -Id $PID).Path
+    $stage = 'clockSetup'
+    $originalZone = (Get-TimeZone).Id
+    Set-TimeZone -Id 'India Standard Time'
+    $minute = (Get-Date).TimeOfDay.TotalMinutes
+    if ($minute -lt 5 -or $minute -gt 1425) { Set-TimeZone -Id 'UTC' }
+    foreach ($name in @('vmictimesync', 'w32time')) {
+        if ((Get-Service -Name $name -ErrorAction SilentlyContinue).Status -eq 'Running') {
+            Stop-Service -Name $name -Force
+            $stoppedClockServices.Add($name)
+        }
     }
-    & (Join-Path $out 'Probe.exe') $App (Join-Path $out 'TrackerSmokeA.exe') (Join-Path $out 'TrackerSmokeB.exe') $python $fixture (Join-Path $profile 'screentime.db')
-    if ($LASTEXITCODE -ne 0) { throw "expected probe exit 0; found $LASTEXITCODE" }
+    foreach ($step in @('-2', '2', 'tracking')) {
+        $stage = $step
+        if ((Test-Path -LiteralPath $profile) -or
+            (Get-Process Screeny, TrackerSmokeA, TrackerSmokeB -ErrorAction SilentlyContinue)) {
+            throw 'expected a clean test profile and no fixture or Screeny process'
+        }
+        New-Item -ItemType Directory -Path $profile -ErrorAction Stop | Out-Null
+        $createdProfile = $true
+        if ($step -eq 'tracking') {
+            & $probe @probeArgs
+        } else {
+            $utc = [datetime]::UtcNow
+            $elapsed = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                & $probe @probeArgs $step $pwsh $PSCommandPath
+                $probeExit = $LASTEXITCODE
+            } finally {
+                $restore = $utc.Add($elapsed.Elapsed)
+                Set-Date -Date $restore.ToLocalTime() | Out-Null
+                $drift = [Math]::Abs(([datetime]::UtcNow - $restore).TotalSeconds)
+                if ($drift -gt 3) { throw "Clock restore missed by $drift seconds." }
+                Write-Host "RESTORE stepMinutes=$step driftSeconds=$drift"
+            }
+            $LASTEXITCODE = $probeExit
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "STOP stage=$stage expected=probe-exit-0 found=$LASTEXITCODE"
+            $failed = $true
+        }
+        if (Get-Process Screeny, TrackerSmokeA, TrackerSmokeB -ErrorAction SilentlyContinue) {
+            throw 'expected probe to close all processes before profile cleanup'
+        }
+        Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction Stop
+        $createdProfile = $false
+    }
 } catch {
     Write-Host "STOP stage=$stage expected=success found=$($_.Exception.Message)"
     $failed = $true
@@ -71,7 +125,11 @@ try {
         try { Set-TimeZone -Id $originalZone }
         catch { Write-Host "STOP stage=cleanup expected=timezone-restored found=$($_.Exception.Message)"; $failed = $true }
     }
-    if ($createdProfile) {
+    foreach ($name in $stoppedClockServices) {
+        try { Start-Service -Name $name -ErrorAction Stop }
+        catch { Write-Host "STOP stage=cleanup expected=clock-service-restored found=$($_.Exception.Message)"; $failed = $true }
+    }
+    if ($createdProfile -and -not (Get-Process Screeny, TrackerSmokeA, TrackerSmokeB -ErrorAction SilentlyContinue)) {
         try { Remove-Item -LiteralPath $profile -Recurse -Force -ErrorAction Stop }
         catch { Write-Host "STOP stage=cleanup expected=profile-removed found=$($_.Exception.Message)"; $failed = $true }
     }

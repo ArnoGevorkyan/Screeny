@@ -79,7 +79,7 @@ public sealed class UsageReportAggregationTests : LedgerFixture
         var start = DateTimeOffset.Parse("2026-11-01T00:30:00-04:00", System.Globalization.CultureInfo.InvariantCulture);
         var end = DateTimeOffset.Parse("2026-11-01T17:30:00-05:00", System.Globalization.CultureInfo.InvariantCulture);
         var day = start.Date;
-        Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", start, end, out var slice));
+        Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", start, end, end - start, out var slice));
         Assert.IsNotNull(slice);
 
         using var db = OpenDatabase();

@@ -51,9 +51,10 @@ public sealed class CalendarUsageTests : LedgerFixture
     public async Task StopTracking_VisitCrossesLocalMidnight_ReportsBothDays(int month, int day, bool tickAfterMidnight)
     {
         var midnight = new DateTime(2026, month, day, 0, 0, 0, DateTimeKind.Local);
-        var now = midnight.AddSeconds(-11);
+        var opened = midnight.AddSeconds(-11);
+        var now = opened;
         using var db = OpenDatabase();
-        using var tracker = new WindowTrackingService { ClockForTest = () => now };
+        using var tracker = new WindowTrackingService { ClockForTest = () => new(now, now - opened) };
         var writer = new UsageSliceWriter(db, (_, _, _) => { });
         var finalized = new List<UsageSlice>();
         tracker.UsageSliceFinalized += (_, slice) =>
@@ -69,7 +70,7 @@ public sealed class CalendarUsageTests : LedgerFixture
             if (tickAfterMidnight)
             {
                 now = midnight.AddSeconds(5);
-                tracker.UpdateFocusedRecordForTest(now);
+                tracker.UpdateFocusedRecordForTest();
                 Assert.HasCount(1, finalized);
             }
             now = midnight.AddSeconds(19);
@@ -92,6 +93,43 @@ public sealed class CalendarUsageTests : LedgerFixture
         finally
         {
             writer.Stop();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(2024, 2, 28, 120, 2)]
+    [DataRow(2025, 12, 31, -120, 10)]
+    public void StopTracking_ClockStepNearMidnight_SplitsOnlyElapsedUsage(int year, int month, int day,
+        int stepSeconds, int activeSeconds)
+    {
+        var opened = new DateTimeOffset(new DateTime(year, month, day, 23, 59, 57));
+        var now = opened;
+        var elapsed = TimeSpan.Zero;
+        using var tracker = new WindowTrackingService { ClockForTest = () => new(now, elapsed) };
+        var finalized = new List<UsageSlice>();
+        tracker.UsageSliceFinalized += (_, slice) => finalized.Add(slice);
+        tracker.StartTracking();
+        tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
+
+        elapsed = TimeSpan.FromSeconds(activeSeconds);
+        now = opened.AddSeconds(activeSeconds + stepSeconds);
+        tracker.StopTracking();
+
+        Assert.AreEqual(elapsed, TimeSpan.FromTicks(finalized.Sum(slice => slice.Duration.Ticks)));
+        Assert.AreEqual(opened, finalized[0].StartTime);
+        Assert.AreEqual(opened + elapsed, finalized[^1].EndTime);
+        if (activeSeconds < 3)
+        {
+            Assert.HasCount(1, finalized);
+            Assert.AreEqual(opened.Date, finalized[0].Date);
+        }
+        else
+        {
+            Assert.HasCount(2, finalized);
+            Assert.AreEqual(opened.Date, finalized[0].Date);
+            Assert.AreEqual(opened.Date.AddDays(1), finalized[1].Date);
+            Assert.AreEqual(opened.AddSeconds(3), finalized[0].EndTime);
+            Assert.AreEqual(finalized[0].EndTime, finalized[1].StartTime);
         }
     }
 }

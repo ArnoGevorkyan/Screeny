@@ -95,7 +95,7 @@ public sealed class DaylightSavingReportTests : LedgerFixture
 
     private static UsageSlice MakeSlice(DateTimeOffset from, DateTimeOffset until)
     {
-        Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", from, until, out var slice));
+        Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", from, until, until - from, out var slice));
         Assert.IsNotNull(slice);
         return slice;
     }

@@ -24,7 +24,7 @@ dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
 
 The core suite checks slice finalization, save retries, midnight rollover, and calendar-date report totals. The ledger suite checks save recovery and how reports combine saved, queued, and open visits without counting a visit twice. Its Windows-only case uses real file sharing.
 
-Both projects use synthetic records and temporary SQLite databases, not the user's ledger. The tracking tests drive the service with synthetic foreground and idle observations. They don't launch WinUI.
+Both projects use synthetic records and temporary SQLite databases, not the user's ledger. The tracking tests simulate foreground and idle observations and clock changes without launching WinUI.
 
 If you have the optional local project in the [ignored](../.gitignore) `ScreenTimeTracker.Tests/` directory, also run `dotnet test ScreenTimeTracker.Tests/ScreenTimeTracker.Tests.csproj`. CI does not run it.
 
@@ -32,7 +32,7 @@ If you have the optional local project in the [ignored](../.gitignore) `ScreenTi
 
 [Journeys](../.github/workflows/journeys.yml) runs on pull requests to `master`, pushes to `master`, and nightly. To rerun it on demand, choose **Actions → Journeys → Run workflow** in GitHub. Both jobs run on every trigger.
 
-- **Desktop** launches the unsigned x64 app on a disposable Windows desktop. It checks startup, foreground visits, idle and Pause; Today, Yesterday, Last 7 days, This month, ranking, long visits, and both New York daylight-saving transitions; and save recovery, Reset under a SQLite write lock, and tray Exit.
+- **Desktop** launches the unsigned x64 app on a disposable Windows desktop. It checks startup, foreground visits, manual clock changes in both directions, idle, and Pause. It also checks date presets, ranking, long visits, both New York daylight saving transitions, save recovery, Reset under a SQLite write lock, and tray Exit.
 - **FAT32 and exFAT** checks recovery from a failed write on disposable volumes where Windows cannot return the ledger's file ID.
 
 The jobs use synthetic data. A failed check prints the journey and the expected and observed results. Desktop observations are kept for seven days.

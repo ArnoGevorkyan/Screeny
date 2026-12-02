@@ -35,7 +35,7 @@ internal static class Probe
         var result = 1;
         try
         {
-            Need(args.Length == 6, "arguments");
+            Need(args.Length is 6 or 9, "arguments");
             Need(DateTime.Now.TimeOfDay < TimeSpan.FromHours(24) - TimeSpan.FromMinutes(9), "localDayBoundary");
             SetProcessDpiAwarenessContext(new nint(-4));
             Need(SetThreadExecutionState(0x80000003) != 0, "keepDesktopAwake");
@@ -67,7 +67,7 @@ internal static class Probe
             }
             SetThreadExecutionState(0x80000000);
         }
-        if (result == 0) Console.WriteLine("RESULT nativeTrackerSmoke=pass");
+        if (result == 0 && args.Length == 6) Console.WriteLine("RESULT nativeTrackerSmoke=pass");
         return result;
     }
 
@@ -98,6 +98,12 @@ internal static class Probe
 
         Hold(screeny, app, 2500);
         Need(ReadInput().Age < 10000, "recentInputBeforeMeasurement");
+        if (args.Length == 9)
+        {
+            ObserveClockStep(args, a, aw, b, bw, app, screeny, neutral);
+            return;
+        }
+
         var observationFrom = DateTimeOffset.UtcNow;
         var visits = new List<Visit>();
         DateTimeOffset? screenyFrom = null;
@@ -108,26 +114,7 @@ internal static class Probe
             string? digest = null;
             Wait(() =>
             {
-                var psi = new ProcessStartInfo(args[3])
-                {
-                    UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
-                };
-                foreach (var argument in new[] { "-I", "-B", args[4], "observe", args[5] })
-                    psi.ArgumentList.Add(argument);
-                using var reader = Process.Start(psi)!;
-                var stdout = reader.StandardOutput.ReadToEndAsync();
-                var stderr = reader.StandardError.ReadToEndAsync();
-                reader.StandardInput.Write(payload);
-                reader.StandardInput.Close();
-                if (!reader.WaitForExit(3000))
-                {
-                    reader.Kill();
-                    throw new Stop("ledgerReaderTimeout");
-                }
-                var line = stdout.GetAwaiter().GetResult().Trim();
-                _ = stderr.GetAwaiter().GetResult();
-                Need(reader.ExitCode == 0, "ledgerReaderFailed");
+                var line = ReadLedger(args, payload);
                 if (line == "WAIT") return false;
                 if (line.StartsWith("FAIL ", StringComparison.Ordinal))
                     throw new Stop($"ledger expected=valid-finalized-rows found={line[5..]}");
@@ -214,6 +201,77 @@ internal static class Probe
         Switch(screeny, app, neutral);
         Hold(screeny, app, 2000);
         Need(Ledger("pausedScreeny") == pauseSnapshot && Status(screeny) == "Paused", "pauseNotAuthoritative");
+    }
+
+    private static void ObserveClockStep(string[] args, Process a, nint aw, Process b, nint bw,
+        Process app, nint screeny, Point neutral)
+    {
+        _stage = "clockStep";
+        Need(args[6] is "-2" or "2", "clockStepMustBeTwoMinutes");
+        var first = Switch(aw, a);
+        var elapsed = Stopwatch.StartNew();
+        Hold(aw, a, 6200);
+
+        var before = DateTimeOffset.UtcNow;
+        var adjusting = Stopwatch.StartNew();
+        var psi = new ProcessStartInfo(args[7]) { UseShellExecute = false, CreateNoWindow = true };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-File", args[8], "-AdjustMinutes", args[6] })
+            psi.ArgumentList.Add(argument);
+        using var clock = Process.Start(psi)!;
+        if (!clock.WaitForExit(12000))
+        {
+            clock.Kill(true);
+            clock.WaitForExit(5000);
+            throw new Stop("clockAdjustmentTimeout");
+        }
+        Need(clock.ExitCode == 0, "clockAdjustmentFailed");
+        var deltaSeconds = (DateTimeOffset.UtcNow - before - adjusting.Elapsed).TotalSeconds;
+        var wantedSeconds = args[6] == "-2" ? -120 : 120;
+        Need(Math.Abs(deltaSeconds - wantedSeconds) < 3, $"clockStep expected={wantedSeconds}s found={deltaSeconds:F3}s");
+        Hold(aw, a, 450);
+        Console.WriteLine($"CLOCK stepSeconds={deltaSeconds:F3} sameForeground=true");
+
+        var second = Switch(bw, b);
+        var measuredMs = elapsed.ElapsedMilliseconds;
+        Hold(bw, b, 4200);
+        var last = Switch(screeny, app, neutral);
+        var deadline = Stopwatch.StartNew();
+        Wait(() =>
+        {
+            var line = ReadLedger(args, JsonSerializer.Serialize(new
+            {
+                clock = new { wantedSeconds, first, second, last, measuredMs, diagnose = deadline.ElapsedMilliseconds >= 9500 }
+            }));
+            if (line == "WAIT") return false;
+            if (!line.StartsWith("PASS ", StringComparison.Ordinal)) throw new Stop(line);
+            Console.WriteLine(line);
+            return true;
+        }, "clockLedgerTimeout", 12000);
+    }
+
+    private static string ReadLedger(string[] args, string payload)
+    {
+        var psi = new ProcessStartInfo(args[3])
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var argument in new[] { "-I", "-B", args[4], "observe", args[5] })
+            psi.ArgumentList.Add(argument);
+        using var reader = Process.Start(psi)!;
+        var stdout = reader.StandardOutput.ReadToEndAsync();
+        var stderr = reader.StandardError.ReadToEndAsync();
+        reader.StandardInput.Write(payload);
+        reader.StandardInput.Close();
+        if (!reader.WaitForExit(3000))
+        {
+            reader.Kill();
+            throw new Stop("ledgerReaderTimeout");
+        }
+        var line = stdout.GetAwaiter().GetResult().Trim();
+        _ = stderr.GetAwaiter().GetResult();
+        Need(reader.ExitCode == 0, "ledgerReaderFailed");
+        return line;
     }
 
     private static InputStamp WaitIdle(nint window, Process owner, InputStamp anchor, uint min, uint max)

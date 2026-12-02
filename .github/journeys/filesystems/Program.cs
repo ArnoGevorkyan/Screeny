@@ -13,7 +13,9 @@ try
     var start = new DateTimeOffset(2026, 5, 20, 9, 0, 0, TimeSpan.Zero);
     UsageSlice Slice(string name, int minute)
     {
-        if (!UsageSlice.TryCreate(name, "Synthetic app", "Synthetic window", start.AddMinutes(minute), start.AddMinutes(minute).AddSeconds(30), out var slice))
+        var opened = start.AddMinutes(minute);
+        var duration = TimeSpan.FromSeconds(30);
+        if (!UsageSlice.TryCreate(name, "Synthetic app", "Synthetic window", opened, opened + duration, duration, out var slice))
             throw new InvalidOperationException("Synthetic slice creation failed");
         return slice!;
     }

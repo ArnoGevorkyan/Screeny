@@ -19,7 +19,7 @@ public sealed class DaylightSavingCaptureTests : LedgerFixture
         var now = start;
         var expected = TimeSpan.FromHours(18);
         using (var db = OpenDatabase())
-        using (var tracker = new WindowTrackingService { ClockForTest = () => now })
+        using (var tracker = new WindowTrackingService { ClockForTest = () => new(now, now - start) })
         {
             var writer = new UsageSliceWriter(db, (_, _, _) => { });
             tracker.UsageSliceFinalized += (_, slice) => writer.Enqueue(slice);
@@ -27,14 +27,14 @@ public sealed class DaylightSavingCaptureTests : LedgerFixture
             {
                 tracker.StartTracking();
                 if (idle)
-                    tracker.ApplyIdleStateForTest(true, now.DateTime);
+                    tracker.ApplyIdleStateForTest(true);
                 else
                     tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
 
                 for (int hour = 1; hour <= 18; hour++)
                 {
-                    now = start.AddHours(hour);
-                    tracker.ApplyIdleStateForTest(idle, now.DateTime);
+                    now = TimeZoneInfo.ConvertTime(start.AddHours(hour), TimeZoneInfo.Local);
+                    tracker.ApplyIdleStateForTest(idle);
                 }
 
                 var snapshot = tracker.CaptureLiveVisit(start.Date)?.UnrepresentedRecord;
@@ -65,15 +65,16 @@ public sealed class DaylightSavingCaptureTests : LedgerFixture
     {
         var start = DateTimeOffset.Parse(from, CultureInfo.InvariantCulture);
         var end = DateTimeOffset.Parse(until, CultureInfo.InvariantCulture);
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
         var now = start;
         using (var db = OpenDatabase())
-        using (var tracker = new WindowTrackingService { ClockForTest = () => now })
+        using (var tracker = new WindowTrackingService { ClockForTest = () => new(now, now - start, zone) })
         {
             var writer = new UsageSliceWriter(db, (_, _, _) => { });
             tracker.UsageSliceFinalized += (_, slice) => writer.Enqueue(slice);
             try
             {
-                tracker.SetOpenRecordsForTest(null, null);
+                tracker.StartTracking();
                 tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
                 now = end;
                 tracker.StopTracking();
@@ -108,10 +109,10 @@ public sealed class DaylightSavingCaptureTests : LedgerFixture
         var start = new DateTimeOffset(midnight.AddMinutes(-10));
         var end = new DateTimeOffset(midnight.AddHours(3).AddMinutes(10));
         var now = start;
-        using var tracker = new WindowTrackingService { ClockForTest = () => now };
+        using var tracker = new WindowTrackingService { ClockForTest = () => new(now, now - start) };
         var slices = new List<UsageSlice>();
         tracker.UsageSliceFinalized += (_, slice) => slices.Add(slice);
-        tracker.SetOpenRecordsForTest(null, null);
+        tracker.StartTracking();
         tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
         now = end;
         tracker.StopTracking();

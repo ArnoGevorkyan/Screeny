@@ -17,16 +17,17 @@ public sealed class UsageLedgerTests : LedgerFixture
     public async Task StopTracking_OpenVisit_PersistsOnlyAfterFinalization()
     {
         using var db = OpenDatabase();
-        using var tracker = new WindowTrackingService();
+        var now = Start;
+        using var tracker = new WindowTrackingService { ClockForTest = () => new(now, now - Start) };
         var writer = new UsageSliceWriter(db, (_, _, _) => { });
         tracker.UsageSliceFinalized += (_, slice) => writer.Enqueue(slice);
 
         try
         {
-            tracker.ClockForTest = () => Start;
-            tracker.SetOpenRecordsForTest(null, null);
+            tracker.StartTracking();
             tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
-            tracker.UpdateFocusedRecordForTest(Start.AddSeconds(4));
+            now = Start.AddSeconds(4);
+            tracker.UpdateFocusedRecordForTest();
 
             var live = tracker.GetRecords().Single();
             Assert.IsTrue(live.IsFocused);
@@ -34,7 +35,7 @@ public sealed class UsageLedgerTests : LedgerFixture
             Assert.IsTrue(await writer.WaitForDrainAsync());
             Assert.IsEmpty(db.GetRawRecordsForDateRange(Start, Start));
 
-            tracker.ClockForTest = () => Start.AddSeconds(8);
+            now = Start.AddSeconds(8);
             tracker.StopTracking();
             tracker.StopTracking();
 
