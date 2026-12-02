@@ -5,11 +5,15 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows.Automation;
+using Windows.Media;
+using Windows.Media.Control;
+using Windows.Media.Playback;
 using Forms = System.Windows.Forms;
 
 internal static class Probe
 {
     private const string A = "TrackerSmokeA", B = "TrackerSmokeB", Idle = "Idle / Away";
+    private const string MediaTitle = "Screeny journey synthetic background playback";
     private static string _stage = "preflight";
 
     private sealed record Moment(DateTimeOffset Min, DateTimeOffset Max);
@@ -24,8 +28,22 @@ internal static class Probe
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args is ["--target"])
+        if (args is ["--target"] or ["--playing-target"])
         {
+            using var player = args[0] == "--playing-target" ? new MediaPlayer() : null;
+            if (player != null)
+            {
+                player.CommandManager.IsEnabled = false;
+                var controls = player.SystemMediaTransportControls;
+                controls.IsEnabled = true;
+                controls.IsPlayEnabled = true;
+                controls.IsPauseEnabled = true;
+                var display = controls.DisplayUpdater;
+                display.Type = MediaPlaybackType.Music;
+                display.MusicProperties.Title = MediaTitle;
+                display.Update();
+                controls.PlaybackStatus = MediaPlaybackStatus.Playing;
+            }
             using var target = new TargetForm { Text = "Screeny synthetic foreground", TopMost = true };
             Forms.Application.Run(target);
             return 0;
@@ -85,7 +103,7 @@ internal static class Probe
         Wait(() => Status(screeny) == "Active", "activeScreeny", 20000);
 
         var a = Start(args[1], owned, "--target");
-        var b = Start(args[2], owned, "--target");
+        var b = Start(args[2], owned, args.Length == 6 ? "--playing-target" : "--target");
         Need(a.ProcessName == A && b.ProcessName == B, "fixtureProcessNames");
         var aw = Window(a);
         var bw = Window(b);
@@ -136,6 +154,9 @@ internal static class Probe
         visits.Add(new(A, firstA, firstB));
         Ledger("firstAFinalized");
         Hold(bw, b, 6000);
+        _stage = "backgroundMediaFixture";
+        string? mediaSource = null;
+        Wait(() => (mediaSource = FindPlayingFixture()) != null, "syntheticMediaNotPlaying", 12000);
         var longA = Switch(aw, a);
         var lastInput = ReadInput();
         Need(lastInput.Age < 1500, "idleAnchor");
@@ -147,6 +168,8 @@ internal static class Probe
         Ledger("activeBeforeCutoff");
         _stage = "realIdle";
         var afterCutoff = WaitIdle(aw, a, lastInput, 312000, 325000);
+        Need(FindPlayingFixture() == mediaSource, "syntheticMediaStoppedBeforeIdle");
+        Console.WriteLine("MEDIA samePlayingSession=true ownerWasBackground=true");
         Console.WriteLine($"IDLE beforeMs={nearCutoff.Age} afterMs={afterCutoff.Age} sameInputTick=true ownedForeground=true");
         var inputAt = afterCutoff.At.AddMilliseconds(-afterCutoff.Age);
         var idleStart = new Moment(inputAt.AddMilliseconds(300750), inputAt.AddSeconds(309));
@@ -201,6 +224,22 @@ internal static class Probe
         Switch(screeny, app, neutral);
         Hold(screeny, app, 2000);
         Need(Ledger("pausedScreeny") == pauseSnapshot && Status(screeny) == "Paused", "pauseNotAuthoritative");
+    }
+
+    private static string? FindPlayingFixture()
+    {
+        var manager = GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask()
+            .WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+        foreach (var session in manager.GetSessions())
+        {
+            if (session.GetPlaybackInfo()?.PlaybackStatus != GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                continue;
+            var properties = session.TryGetMediaPropertiesAsync().AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            if (properties?.Title == MediaTitle && session.SourceAppUserModelId is { Length: > 0 } source)
+                return source;
+        }
+        return null;
     }
 
     private static void ObserveClockStep(string[] args, Process a, nint aw, Process b, nint bw,

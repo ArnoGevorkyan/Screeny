@@ -6,6 +6,7 @@ using System.Threading;
 using ScreenTimeTracker.Models;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using ScreenTimeTracker.Helpers;
 using System.Threading.Tasks;
@@ -87,10 +88,10 @@ namespace ScreenTimeTracker.Services
             public uint dwTime;
         }
 
-        private int? GetIdleSeconds()
+        private bool? ReadInputIdleState()
         {
             var (success, tick) = ReadLastInput();
-            return success ? (Environment.TickCount - (int)tick) / 1000 : null;
+            return success ? (Environment.TickCount - (int)tick) / 1000 > 300 : null;
         }
 
         private (bool Success, uint Tick) ReadLastInput()
@@ -102,17 +103,40 @@ namespace ScreenTimeTracker.Services
             return (GetLastInputInfo(ref info), info.dwTime);
         }
 
-        // Helper to detect any system media session that is actively playing
-        private bool IsAnyMediaPlaying()
+        private bool IsForegroundMediaPlaying()
         {
             try
             {
+#if UNIT_TEST
+                var mgr = RequestMediaManagerForTest().GetAwaiter().GetResult();
+#else
                 var mgr = GlobalSystemMediaTransportControlsSessionManager.RequestAsync().GetAwaiter().GetResult();
-                foreach (var session in mgr.GetSessions())
+#endif
+                var sessions = mgr.GetSessions();
+                if (sessions.Count == 0) return false;
+
+                var window = ReadForegroundWindow();
+                if (window == IntPtr.Zero) return false;
+                var owner = ReadWindowOwner(window);
+                if (owner.ThreadId == 0 || owner.ProcessId == 0) return false;
+#if UNIT_TEST
+                var (appId, executablePath) = ReadMediaIdentityForTest?.Invoke(window, owner.ProcessId) ?? default;
+#else
+                var (appId, executablePath) = Win32Interop.ReadMediaIdentity(window, (int)owner.ProcessId);
+#endif
+                if (appId == null && executablePath == null) return false;
+
+                var comparison = StringComparison.OrdinalIgnoreCase;
+                foreach (var session in sessions)
                 {
-                    var info = session.GetPlaybackInfo();
-                    if (info != null && info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
-                        return true;
+                    var source = session.SourceAppUserModelId;
+                    bool ownsSession = appId != null
+                        ? string.Equals(source, appId, comparison)
+                        : string.Equals(source, executablePath, comparison) ||
+                          string.Equals(source, Path.GetFileName(executablePath), comparison);
+                    if (ownsSession && session.GetPlaybackInfo()?.PlaybackStatus ==
+                        GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                        return ReadForegroundWindow() == window && ReadWindowOwner(window) == owner;
                 }
             }
             catch (Exception ex)
@@ -138,6 +162,9 @@ namespace ScreenTimeTracker.Services
         internal Func<ClockReading> ClockForTest { get; set; } = ReadClock;
         internal Func<(bool Success, uint Tick)>? ReadLastInputForTest { get; set; }
         internal Func<IntPtr, (uint ThreadId, uint ProcessId)>? ReadWindowOwnerForTest { get; set; }
+        internal Func<Task<GlobalSystemMediaTransportControlsSessionManager>> RequestMediaManagerForTest { get; set; } =
+            GlobalSystemMediaTransportControlsSessionManager.RequestAsync;
+        internal Func<IntPtr, uint, (string? AppId, string? ExecutablePath)>? ReadMediaIdentityForTest { get; set; }
         internal IntPtr ForegroundWindowForTest { get; set; }
         private ClockReading Now => ClockForTest();
 #else
@@ -215,13 +242,13 @@ namespace ScreenTimeTracker.Services
                 if (GetTrackingGeneration() is not int generation) return;
 
                 long observation = NextObservation();
-                bool mediaPlaying = IsAnyMediaPlaying();
+                bool? inputIdle = ReadInputIdleState();
+                bool mediaPlaying = inputIdle != false && IsForegroundMediaPlaying();
                 int? refreshGeneration = null;
 
                 lock (_lockObject)
                 {
-                    bool? currentlyIdle = mediaPlaying ? false
-                        : GetIdleSeconds() is int idleSeconds ? idleSeconds > 300 : null;
+                    bool? currentlyIdle = mediaPlaying || inputIdle is false ? false : ReadInputIdleState();
                     if (ApplyIdleObservation(currentlyIdle, Now, generation, observation))
                         refreshGeneration = _trackingGeneration;
                 }
@@ -252,11 +279,7 @@ namespace ScreenTimeTracker.Services
             try
             {
                 long order = observation ?? NextObservation();
-#if UNIT_TEST
-                var foregroundWindow = window ?? ForegroundWindowForTest;
-#else
-                var foregroundWindow = window ?? GetForegroundWindow();
-#endif
+                var foregroundWindow = window ?? ReadForegroundWindow();
                 if (foregroundWindow == IntPtr.Zero) return;
                 var owner = ReadWindowOwner(foregroundWindow);
                 if (owner.ThreadId == 0 || owner.ProcessId == 0) return;
@@ -271,6 +294,15 @@ namespace ScreenTimeTracker.Services
             {
                 App.LogException("Foreground window check failed", ex);
             }
+        }
+
+        private IntPtr ReadForegroundWindow()
+        {
+#if UNIT_TEST
+            return ForegroundWindowForTest;
+#else
+            return GetForegroundWindow();
+#endif
         }
 
         private (uint ThreadId, uint ProcessId) ReadWindowOwner(IntPtr handle)
@@ -564,7 +596,7 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        internal bool IsAnyMediaPlayingForTest() => IsAnyMediaPlaying();
+        internal bool IsForegroundMediaPlayingForTest() => IsForegroundMediaPlaying();
         internal void PollForTest() => Timer_Elapsed(null, null!);
 #endif
 

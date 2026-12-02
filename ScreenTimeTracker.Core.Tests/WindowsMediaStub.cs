@@ -2,23 +2,24 @@ namespace Windows.Foundation { }
 
 namespace Windows.Media.Control
 {
-    internal abstract class GlobalSystemMediaTransportControlsSessionManager
+    internal sealed class GlobalSystemMediaTransportControlsSessionManager(params MediaSession[] sessions)
     {
         public static Task<GlobalSystemMediaTransportControlsSessionManager> RequestAsync() =>
             throw new PlatformNotSupportedException();
 
-        public abstract IEnumerable<MediaSession> GetSessions();
+        public IReadOnlyList<MediaSession> GetSessions() => sessions;
     }
 
-    internal abstract class MediaSession
+    internal sealed class MediaSession(string sourceAppUserModelId, GlobalSystemMediaTransportControlsSessionPlaybackStatus status)
     {
-        public abstract PlaybackInfo GetPlaybackInfo();
+        public string SourceAppUserModelId => sourceAppUserModelId;
+        public PlaybackInfo GetPlaybackInfo() => new(status);
     }
 
-    internal abstract class PlaybackInfo
+    internal sealed class PlaybackInfo(GlobalSystemMediaTransportControlsSessionPlaybackStatus status)
     {
-        public abstract GlobalSystemMediaTransportControlsSessionPlaybackStatus PlaybackStatus { get; }
+        public GlobalSystemMediaTransportControlsSessionPlaybackStatus PlaybackStatus => status;
     }
 
-    internal enum GlobalSystemMediaTransportControlsSessionPlaybackStatus { Playing }
+    internal enum GlobalSystemMediaTransportControlsSessionPlaybackStatus { Playing, Paused }
 }
