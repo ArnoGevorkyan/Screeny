@@ -112,6 +112,7 @@ namespace ScreenTimeTracker
 
         private void Chart_Loaded(object sender, RoutedEventArgs args)
         {
+            ((FrameworkElement)sender).ActualThemeChanged += Chart_ActualThemeChanged;
             _chartColors.ColorValuesChanged += ChartColorsChanged;
             _chartContrast.HighContrastChanged += ChartColorsChanged;
             RefreshChartLabelPaint();
@@ -119,6 +120,7 @@ namespace ScreenTimeTracker
 
         private void Chart_Unloaded(object sender, RoutedEventArgs args)
         {
+            ((FrameworkElement)sender).ActualThemeChanged -= Chart_ActualThemeChanged;
             _chartColors.ColorValuesChanged -= ChartColorsChanged;
             _chartContrast.HighContrastChanged -= ChartColorsChanged;
         }
@@ -131,7 +133,7 @@ namespace ScreenTimeTracker
 
         private void RefreshChartLabelPaint()
         {
-            if (_disposed || !UsageChartLive.IsLoaded) return;
+            if (_disposed || UsageChartLive is not { IsLoaded: true, XAxes: { } xAxes, YAxes: { } yAxes }) return;
             var ink = UsageChartLive.ActualTheme == ElementTheme.Dark ? SKColors.White : SKColors.Black;
             if (_chartContrast.HighContrast)
             {
@@ -139,7 +141,7 @@ namespace ScreenTimeTracker
                 ink = new SKColor(color.R, color.G, color.B);
             }
 
-            foreach (var axis in UsageChartLive.XAxes.Concat(UsageChartLive.YAxes))
+            foreach (var axis in xAxes.Concat(yAxes))
             {
                 if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
                     axis.LabelsPaint = new SolidColorPaint(ink);

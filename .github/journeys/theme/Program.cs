@@ -111,6 +111,8 @@ internal sealed class Probe(Process app, string output)
             throw new InvalidOperationException($"SCRE-136 pixel regions require 96 DPI and a 1000×704 window; working area is {area}.");
         WaitFor("foreground Screeny window", () =>
         {
+            if (app.HasExited)
+                throw new InvalidOperationException($"Screeny exited before foreground activation (exit code {app.ExitCode}).");
             if (GetForegroundWindow() != _window) SetForegroundWindow(_window);
             return GetForegroundWindow();
         }, hwnd => hwnd == _window);
@@ -283,6 +285,8 @@ internal sealed class Probe(Process app, string output)
 
     private void RequireForeground()
     {
+        if (app.HasExited)
+            throw new InvalidOperationException($"Screeny exited during the theme journey (exit code {app.ExitCode}).");
         GetWindowThreadProcessId(_window, out var pid);
         if (GetForegroundWindow() != _window || pid != app.Id)
             throw new InvalidOperationException($"Original Screeny window 0x{_window:x} is not in the foreground.");
