@@ -25,12 +25,14 @@ namespace ScreenTimeTracker.Services
         private long _lastAppliedForegroundObservation;
         private long _lastAppliedIdleObservation;
         private ClockReading _segmentStart;
+        private ClockReading? _lastFinalizedEnd;
         private TimeSpan _lastRecordObservation;
         private bool _isIdle = false;
         private bool _pendingForegroundAfterIdle;
         private bool _mediaCheckFailed;
         private AppUsageRecord? _idleRecord;
         private static readonly TimeSpan MaximumUnobservedInterval = TimeSpan.FromHours(24);
+        private static readonly TimeSpan MaximumBoundarySkew = TimeSpan.FromSeconds(1);
 
 #if !UNIT_TEST
         // ---------- WinEvent hook fields ----------
@@ -391,7 +393,10 @@ namespace ScreenTimeTracker.Services
             }
 
             if (slice?.Duration.TotalMilliseconds >= 1)
+            {
+                _lastFinalizedEnd = end;
                 UsageSliceFinalized?.Invoke(this, slice);
+            }
             return slice;
         }
 
@@ -470,6 +475,19 @@ namespace ScreenTimeTracker.Services
             PublishUsageRecord(record);
         }
 
+        private DateTimeOffset StartSegment(ClockReading now)
+        {
+            if (_lastFinalizedEnd is { } previous && previous.Zone.Equals(now.Zone))
+            {
+                var skew = previous.WallTime - now.WallTime;
+                if (skew > TimeSpan.Zero && skew <= MaximumBoundarySkew)
+                    now = now with { WallTime = previous.WallTime };
+            }
+            _segmentStart = now;
+            _lastRecordObservation = now.MonotonicTime;
+            return now.WallTime;
+        }
+
         private bool ApplyIdleObservation(bool? currentlyIdle, ClockReading now, int generation, long observation)
         {
             if (!IsTracking || generation != _trackingGeneration || observation <= _lastAppliedIdleObservation)
@@ -502,14 +520,13 @@ namespace ScreenTimeTracker.Services
 
                 if (_idleRecord == null)
                 {
-                    _segmentStart = now;
-                    _lastRecordObservation = now.MonotonicTime;
+                    var started = StartSegment(now);
                     _idleRecord = new AppUsageRecord
                     {
                         ProcessName = "Idle / Away",
                         ApplicationName = "Idle / Away",
-                        StartTime = now.WallTime.DateTime,
-                        Date = now.WallTime.Date
+                        StartTime = started.DateTime,
+                        Date = started.Date
                     };
                     PublishUsageRecord(_idleRecord);
                 }
@@ -631,19 +648,18 @@ namespace ScreenTimeTracker.Services
                 }
 
                 // Start new slice
+                var started = StartSegment(now);
                 _currentRecord = new AppUsageRecord
                 {
                     ProcessName    = processName,
                     WindowTitle    = windowTitle,
-                    StartTime      = now.WallTime.DateTime,
+                    StartTime      = started.DateTime,
                     ProcessId      = processId,
                     WindowHandle   = foregroundWindow,
-                    Date           = now.WallTime.Date,
+                    Date           = started.Date,
                     ApplicationName= processName
                 };
                 _pendingForegroundAfterIdle = false;
-                _segmentStart = now;
-                _lastRecordObservation = now.MonotonicTime;
                 ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);
                 _currentRecord.SetFocus(true);
                 PublishUsageRecord(_currentRecord);

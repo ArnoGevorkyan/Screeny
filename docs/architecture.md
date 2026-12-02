@@ -8,7 +8,7 @@
 
 A failed input-age read does not change idle state. The tracker resolves the process name from the observed window owner and discards the capture if that owner changes during the read. If the capture fails after idle ends, the tracker retries on the next poll that observes recent input or media playback. The visit starts when a capture succeeds; the gap stays untracked.
 
-The tracker measures elapsed time with a monotonic clock. It stamps each visit from the wall time and time zone captured at its start, then projects the end from that start plus elapsed time. A manual clock adjustment in either direction does not change an open visit's stamps or duration. The next visit starts at the corrected wall time, so after a rollback its timestamps can overlap earlier history even though tracking counts each elapsed interval once.
+The tracker measures elapsed time with a monotonic clock. It stamps each visit from the wall time and time zone captured at its start, then projects the end from that start plus elapsed time. A manual clock adjustment does not change an open visit's stamps or duration. If a new visit would start up to one second before the previous visit ended in the same zone, the tracker uses the previous end as the boundary. After a larger rollback, the next visit uses the corrected wall time. Its timestamps can overlap earlier history even though tracking counts each elapsed interval once.
 
 A visit that reaches midnight on its projected timeline is split at the first instant of the new day in the capture zone. Endpoints keep their local UTC offsets, including across daylight saving changes, and each slice uses its local start date for the ledger day. Screeny does not recalculate older saved durations.
 

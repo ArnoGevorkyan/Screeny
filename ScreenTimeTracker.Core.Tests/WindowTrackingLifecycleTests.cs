@@ -120,6 +120,26 @@ public sealed class WindowTrackingLifecycleTests
     }
 
     [TestMethod]
+    public void ProcessWindowChange_WhenClocksDifferByMilliseconds_AdjacentVisitsShareABoundary()
+    {
+        var elapsed = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(_now, elapsed);
+        ObserveWindow(1, "fixture-editor");
+
+        _now = Start.AddMilliseconds(6995);
+        elapsed = TimeSpan.FromSeconds(7);
+        ObserveWindow(2, "fixture-browser");
+
+        _now = _now.AddSeconds(4);
+        elapsed += TimeSpan.FromSeconds(4);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", Start, Start.AddSeconds(7));
+        AssertSlice(_finalized[1], "fixture-browser", Start.AddSeconds(7), Start.AddSeconds(11));
+    }
+
+    [TestMethod]
     public void ApplyIdleState_IdleThenActive_FinalizesIdleWithoutCountingForegroundWhileIdle()
     {
         ObserveWindow(1, "fixture-editor");
