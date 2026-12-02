@@ -24,6 +24,7 @@ namespace ScreenTimeTracker
         private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
         private (string Process, DateTime Start)? _listedOpenVisit;
         private volatile bool _dashboardVisible;
+        private DateTime _dateLabelsDay;
         private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
 
         private int InvalidateUsageView()
@@ -52,7 +53,11 @@ namespace ScreenTimeTracker
             ++_usageViewRevision;
             _chartRefreshRequested = false;
             _isChartDirty = false;
-            if (visible && (_isReloading || CanRefreshHistory))
+            UpdateDashboardTimer();
+            if (!visible) return;
+
+            RefreshPeriodCaptionsForNewDay();
+            if (_isReloading || CanRefreshHistory)
                 _ = LoadCurrentSelectionAsync(restoring: !_isReloading);
         }
 
@@ -186,18 +191,24 @@ namespace ScreenTimeTracker
 
         private void UpdatePeriodCaptions()
         {
+            var today = DateTime.Today;
+            _dateLabelsDay = today;
             var start = _viewModel.SelectedDate.Date;
             var end = _viewModel.SelectedEndDate?.Date;
-            var dates = start.ToString("MMM d, yyyy");
-            if (end is DateTime last && last != start)
-            {
-                var first = start.ToString(start.Year == last.Year ? "MMM d" : "MMM d, yyyy");
-                dates = $"{first} – {last:MMM d, yyyy}";
-            }
+            var dates = DatePickerPopup.FormatPeriod(start, end);
 
-            DatePickerButton.Content = _datePickerPopup?.CommittedLabel ?? DatePickerPopup.GetPresetLabel(start, end, DateTime.Today) ?? dates;
+            DatePickerButton.Content = DatePickerPopup.GetPresetLabel(start, end, today, _datePickerPopup?.CommittedPreset) ?? dates;
             SummaryTitle.Text = end.HasValue ? "Screen Time Summary" : "Daily Screen Time Summary";
             DateDisplay.Text = dates;
+        }
+
+        private void RefreshPeriodCaptionsForNewDay()
+        {
+            if (_dateLabelsDay == DateTime.Today) return;
+
+            UpdatePeriodCaptions();
+            if (_viewModel.IsDateRangeSelected && CanRefreshHistory && _loadedDashboardVisits != null)
+                UpdateUsageChart();
         }
 
         // Helper returns the date-span currently shown in the UI
@@ -278,15 +289,26 @@ namespace ScreenTimeTracker
         }
 
         // ---------------- UI refresh & tracking events migrated from XAML partial ----------------
+        private void UpdateDashboardTimer()
+        {
+            bool shouldRun = _dashboardVisible || _trackingService.IsTracking;
+            if (_updateTimer.IsEnabled == shouldRun) return;
+            if (shouldRun) _updateTimer.Start();
+            else _updateTimer.Stop();
+        }
+
         private async void UpdateTimer_Tick(object? sender, object e)
         {
             try
             {
                 if (_disposed || _usageRecords == null) return;
+                if (_dashboardVisible && IsDashboardVisible) RefreshPeriodCaptionsForNewDay();
+                if (!_trackingService.IsTracking) return;
+
                 _tickCount++;
                 if (CanRefreshHistory)
                 {
-                    int chartRefreshInterval = _viewModel.IsDateRangeSelected && _trackingService.IsTracking ? 10 : 5;
+                    int chartRefreshInterval = _viewModel.IsDateRangeSelected ? 10 : 5;
                     if (_tickCount % chartRefreshInterval == 0 && _isChartDirty) DoChartRefresh();
 
                     if (_tickCount % 30 == 0) DoIconRetry();

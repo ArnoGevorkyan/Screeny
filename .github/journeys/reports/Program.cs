@@ -72,20 +72,10 @@ internal sealed class Probe(Process app)
         WaitFor("tracking status", "Paused", () => Text(Id("TrackingStatusText")));
         var reports = ReadLedger(fixture, db);
 
-        foreach (var report in reports)
+        foreach (var report in reports.Where(report => !report.Label.EndsWith(" first day", StringComparison.Ordinal)))
         {
             _journey = report.Label == "Yesterday" ? "Yesterday and visits over 16h" : report.Label;
-            Invoke(Id("DatePickerButton"), "date picker");
-            AutomationElement? item = null;
-            WaitFor("preset button", report.Label, () =>
-            {
-                item = Find(new AndCondition(
-                    new PropertyCondition(AutomationElement.NameProperty, report.Label),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)));
-                return Visible(item) && Visible(Calendar()) ? Text(item) : "picker not open";
-            });
-            Invoke(item, report.Label);
-            WaitFor("picker state", "closed", () => Visible(Calendar()) ? "open" : "closed");
+            SelectPreset(report.Label);
 
             var title = report.Ranked ? "Screen Time Summary" : "Daily Screen Time Summary";
             var total = FormatDuration(report.Seconds);
@@ -114,6 +104,106 @@ internal sealed class Probe(Process app)
             }
             Console.WriteLine($"PASS {_journey}: {expected} | idle={idle}");
         }
+
+        foreach (var range in reports.Where(report => report.Label is "Last 7 days" or "Last 30 days"))
+        {
+            var first = reports.Single(report => report.Label == range.Label + " first day");
+            CheckPresetFirstDay(range, first, "Done", keyboard: false);
+            CheckPresetFirstDay(range, first, "Done", keyboard: true);
+            CheckPresetFirstDay(range, first, "Cancel", keyboard: false);
+        }
+    }
+
+    private void SelectPreset(string label)
+    {
+        Invoke(Id("DatePickerButton"), "date picker");
+        AutomationElement? item = null;
+        WaitFor("preset button", label, () =>
+        {
+            item = NamedButton(label);
+            return Visible(item) && Visible(Calendar()) ? Text(item) : "picker not open";
+        });
+        Invoke(item, label);
+        WaitFor("picker state", "closed", () => Visible(Calendar()) ? "open" : "closed");
+    }
+
+    private void CheckPresetFirstDay(Report range, Report first, string action, bool keyboard)
+    {
+        _journey = $"ARN-125 {range.Label} {(keyboard ? "Space" : "pointer")} then {action}";
+        SelectPreset(range.Label);
+        CheckDashboard(range, range.Label);
+        Invoke(Id("DatePickerButton"), "date picker");
+
+        var culture = CultureInfo.GetCultureInfo("en-US");
+        var date = DateOnly.ParseExact(first.Start, "yyyy-MM-dd", culture);
+        WaitFor("displayed start month", date.ToString("MMMM yyyy", culture), () =>
+            Text(Id("HeaderButton")).Replace("\u200e", "").Replace("\u200f", ""));
+
+        AutomationElement? cell = null;
+        WaitFor("first day cell", first.Start, () =>
+        {
+            var calendar = Calendar();
+            if (!Visible(calendar)) return "picker not open";
+            var cells = calendar!.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ClassNameProperty, "CalendarViewDayItem"))
+                .Cast<AutomationElement>().Where(Visible).ToArray();
+            var columns = cells.Select(c => c.Current.BoundingRectangle.X).Distinct().Order().ToArray();
+            if (columns.Length != 7) return $"{columns.Length} weekday columns";
+            var x = columns[((int)date.DayOfWeek + 6) % 7];
+            var matches = cells.Where(c => Text(c) == date.Day.ToString(culture) && c.Current.BoundingRectangle.X == x)
+                .OrderBy(c => c.Current.BoundingRectangle.Y).ToArray();
+            cell = date.Day <= 15 ? matches.FirstOrDefault() : matches.LastOrDefault();
+            return Visible(cell) && cell!.Current.IsEnabled ? first.Start : "no enabled day in its weekday column";
+        });
+
+        if (keyboard)
+        {
+            cell!.SetFocus();
+            WaitFor("native focus on first day", "True", () =>
+                (AutomationElement.FocusedElement is { } focus && Automation.Compare(cell, focus)).ToString());
+            Key(0x20);
+            for (var i = 0; i < 24 && !ActionFocused(); i++) Key(0x09);
+            WaitFor("native focus on " + action, "True", () => ActionFocused().ToString());
+            Key(0x0D);
+        }
+        else
+        {
+            Click(cell);
+            if (action == "Cancel")
+            {
+                WaitFor("first day selected before Cancel", "True", () =>
+                    cell!.GetCurrentPattern(SelectionItemPattern.Pattern) is SelectionItemPattern selection
+                        ? selection.Current.IsSelected.ToString() : "selection unavailable");
+            }
+            Click(NamedButton(action));
+        }
+
+        WaitFor("picker state", "closed", () => Visible(Calendar()) ? "open" : "closed");
+        var expected = action == "Cancel" ? CheckDashboard(range, range.Label) : CheckDashboard(first, FormatDate(first));
+        Console.WriteLine($"PASS {_journey}: {expected}");
+        if (action == "Done" && !keyboard)
+        {
+            _journey = "ARN-233 reopen the picked day";
+            Invoke(Id("DatePickerButton"), "date picker");
+            WaitFor("calendar caption with year", FormatDate(first), () => Text(Id("DatePickerCaption")));
+            Invoke(NamedButton("Cancel"), "Cancel");
+            WaitFor("picker state", "closed", () => Visible(Calendar()) ? "open" : "closed");
+            Console.WriteLine($"PASS {_journey}: {FormatDate(first)}");
+        }
+
+        bool ActionFocused() => NamedButton(action) is { } button && AutomationElement.FocusedElement is { } focus
+            && Automation.Compare(button, focus);
+    }
+
+    private string CheckDashboard(Report report, string label)
+    {
+        var title = report.Ranked ? "Screen Time Summary" : "Daily Screen Time Summary";
+        var total = FormatDuration(report.Seconds);
+        var expected = $"{label} | {FormatDate(report)} | {title} | chart={total} | summary={total}";
+        WaitFor("dashboard versus SQLite", expected, () =>
+            $"{Text(Id("DatePickerButton"))} | {Text(Id("DateDisplay"))} | {Text(Id("SummaryTitle"))} | " +
+            $"chart={Text(Id("ChartTimeValue"))} | summary={Text(Id("TotalScreenTime"))}", 15000);
+        return expected;
     }
 
     private static Report[] ReadLedger(string fixture, string db)
@@ -160,6 +250,10 @@ internal sealed class Probe(Process app)
         AutomationElement.FromHandle(_window).FindFirst(TreeScope.Descendants, condition);
     private AutomationElement? Id(string id) => Find(new PropertyCondition(AutomationElement.AutomationIdProperty, id));
     private AutomationElement? Calendar() => Find(new PropertyCondition(AutomationElement.ClassNameProperty, "CalendarView"));
+    private AutomationElement? NamedButton(string label) => Find(new AndCondition(
+        new PropertyCondition(AutomationElement.NameProperty, label),
+        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+        new NotCondition(new PropertyCondition(AutomationElement.AutomationIdProperty, "DatePickerButton"))));
     private static string Text(AutomationElement? element) => element?.Current.Name ?? "absent";
     private bool Visible(AutomationElement? element) => element is not null && element.Current.ProcessId == app.Id &&
         !element.Current.IsOffscreen && element.Current.BoundingRectangle is { Width: > 0, Height: > 0 };
@@ -170,6 +264,29 @@ internal sealed class Probe(Process app)
             !element.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
             throw new InvalidOperationException($"expected enabled, invokable {control}, found {Text(element)} without an enabled invoke target");
         ((InvokePattern)pattern).Invoke();
+    }
+
+    private void Click(AutomationElement? element)
+    {
+        if (!Visible(element) || !element!.Current.IsEnabled || GetForegroundWindow() != _window)
+            throw new InvalidOperationException($"expected a visible, enabled {Text(element)} in foreground Screeny");
+        var bounds = element.Current.BoundingRectangle;
+        var point = new Point((int)(bounds.Left + bounds.Width / 2), (int)(bounds.Top + bounds.Height / 2));
+        GetWindowThreadProcessId(WindowFromPoint(point), out var owner);
+        if (owner != app.Id || !SetCursorPos(point.X, point.Y))
+            throw new InvalidOperationException($"pointer did not hit a Screeny-owned element at {point}");
+        mouse_event(2, 0, 0, 0, 0);
+        mouse_event(4, 0, 0, 0, 0);
+        Thread.Sleep(200);
+    }
+
+    private void Key(byte key)
+    {
+        if (GetForegroundWindow() != _window)
+            throw new InvalidOperationException("keyboard input not sent outside Screeny");
+        keybd_event(key, 0, 0, 0);
+        keybd_event(key, 0, 2, 0);
+        Thread.Sleep(200);
     }
 
     private static void WaitFor(string field, string expected, Func<string> observe, int milliseconds = 8000)
@@ -217,4 +334,8 @@ internal sealed class Probe(Process app)
     [DllImport("user32.dll")] private static extern bool ShowWindow(nint window, int command);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, nuint extra);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, nuint extra);
 }
