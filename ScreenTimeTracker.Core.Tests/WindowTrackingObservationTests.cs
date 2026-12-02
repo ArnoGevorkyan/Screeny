@@ -21,7 +21,7 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
     {
         _tracker = new WindowTrackingService
         {
-            ClockForTest = () => _now,
+            ClockForTest = () => new(_now, _now - Start),
             ReadLastInputForTest = () => _input
         };
         _tracker.UsageSliceFinalized += (_, slice) => _finalized.Add(slice);

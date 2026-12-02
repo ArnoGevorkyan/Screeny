@@ -24,9 +24,8 @@ namespace ScreenTimeTracker.Services
         private long _observation;
         private long _lastAppliedForegroundObservation;
         private long _lastAppliedIdleObservation;
-        private DateTimeOffset _segmentStart;
-        private DateTimeOffset _lastRecordObservation;
-        private TimeZoneInfo _segmentZone = TimeZoneInfo.Local;
+        private ClockReading _segmentStart;
+        private TimeSpan _lastRecordObservation;
         private bool _isIdle = false;
         private bool _pendingForegroundAfterIdle;
         private bool _mediaCheckFailed;
@@ -125,14 +124,22 @@ namespace ScreenTimeTracker.Services
         public event EventHandler<AppUsageRecord>? UsageRecordUpdated;
         public event EventHandler<UsageSlice>? UsageSliceFinalized;
 
+        internal readonly record struct ClockReading(DateTimeOffset WallTime, TimeSpan MonotonicTime, TimeZoneInfo Zone)
+        {
+            internal ClockReading(DateTimeOffset wallTime, TimeSpan monotonicTime)
+                : this(wallTime, monotonicTime, TimeZoneInfo.Local) { }
+        }
+
+        private static ClockReading ReadClock() => new(DateTimeOffset.Now, Stopwatch.GetElapsedTime(0));
+
 #if UNIT_TEST
-        internal Func<DateTimeOffset> ClockForTest { get; set; } = () => DateTimeOffset.Now;
+        internal Func<ClockReading> ClockForTest { get; set; } = ReadClock;
         internal Func<(bool Success, uint Tick)>? ReadLastInputForTest { get; set; }
         internal Func<IntPtr, (uint ThreadId, uint ProcessId)>? ReadWindowOwnerForTest { get; set; }
         internal IntPtr ForegroundWindowForTest { get; set; }
-        private DateTimeOffset Now => ClockForTest();
+        private ClockReading Now => ClockForTest();
 #else
-        private static DateTimeOffset Now => DateTimeOffset.Now;
+        private static ClockReading Now => ReadClock();
 #endif
         
         public bool IsTracking { get; private set; }
@@ -336,47 +343,48 @@ namespace ScreenTimeTracker.Services
                 var record = _idleRecord ?? _currentRecord;
                 if (record == null || !record.IsFromDate(today)) return null;
 
-                if (_reportingVisit is not { } visit || !ReferenceEquals(visit.Record, record) || visit.Start != _segmentStart)
-                    _reportingVisit = visit = (record, _segmentStart, new(TaskCreationOptions.RunContinuationsAsynchronously));
+                if (_reportingVisit is not { } visit || !ReferenceEquals(visit.Record, record) || visit.Start != _segmentStart.WallTime)
+                    _reportingVisit = visit = (record, _segmentStart.WallTime, new(TaskCreationOptions.RunContinuationsAsynchronously));
 
                 return new(record.CreateSnapshot(LiveElapsed), visit.Completion.Task);
             }
         }
 
-        private TimeSpan LiveElapsed => _lastRecordObservation > _segmentStart
-            ? _lastRecordObservation - _segmentStart : TimeSpan.Zero;
+        private TimeSpan LiveElapsed => _lastRecordObservation > _segmentStart.MonotonicTime
+            ? _lastRecordObservation - _segmentStart.MonotonicTime : TimeSpan.Zero;
 
         private void PublishUsageRecord(AppUsageRecord record)
         {
             UsageRecordUpdated?.Invoke(this, record.CreateSnapshot(LiveElapsed));
         }
 
-        private void FinalizeRecord(AppUsageRecord record, DateTimeOffset endTime)
+        private void FinalizeRecord(AppUsageRecord record, ClockReading now)
         {
-            var startTime = FinalizeCompletedDays(record, endTime);
-            if (startTime != _segmentStart && startTime == endTime) return;
+            var start = FinalizeCompletedDays(record, now, out var end);
+            if (start != _segmentStart && start.MonotonicTime == end.MonotonicTime) return;
 
-            var slice = FinalizeSegment(record, startTime, endTime);
+            var slice = FinalizeSegment(record, start, end);
             var ended = record.CreateSnapshot(slice?.Duration ?? TimeSpan.Zero);
-            ended.StartTime = startTime.DateTime;
-            ended.Date = startTime.Date;
+            ended.StartTime = start.WallTime.DateTime;
+            ended.Date = start.WallTime.Date;
             ended.IsFocused = false;
-            ended.EndTime = endTime.DateTime;
+            ended.EndTime = end.WallTime.DateTime;
             if (slice?.Duration.TotalMilliseconds >= 1) ended.FinalizedForReport = slice;
             UsageRecordUpdated?.Invoke(this, ended);
         }
 
-        private UsageSlice? FinalizeSegment(AppUsageRecord record, DateTimeOffset startTime, DateTimeOffset endTime)
+        private UsageSlice? FinalizeSegment(AppUsageRecord record, ClockReading start, ClockReading end)
         {
             UsageSlice.TryCreate(
                 record.ProcessName,
                 record.ApplicationName,
                 record.WindowTitle,
-                startTime,
-                endTime,
+                start.WallTime,
+                end.WallTime,
+                end.MonotonicTime - start.MonotonicTime,
                 out var slice);
 
-            if (_reportingVisit is { } visit && ReferenceEquals(record, visit.Record) && visit.Start == startTime)
+            if (_reportingVisit is { } visit && ReferenceEquals(record, visit.Record) && visit.Start == start.WallTime)
             {
                 _reportingVisit = null;
                 visit.Completion.SetResult(slice);
@@ -387,47 +395,45 @@ namespace ScreenTimeTracker.Services
             return slice;
         }
 
-        private DateTimeOffset FinalizeCompletedDays(AppUsageRecord record, DateTimeOffset now)
+        private ClockReading FinalizeCompletedDays(AppUsageRecord record, ClockReading now, out ClockReading end)
         {
             var start = _segmentStart;
-            if (now - _lastRecordObservation > MaximumUnobservedInterval)
+            var unobservedGap = now.MonotonicTime - _lastRecordObservation > MaximumUnobservedInterval;
+            var observedUntil = unobservedGap ? _lastRecordObservation : now.MonotonicTime;
+            var projectedWallTime = start.WallTime + (observedUntil - start.MonotonicTime);
+            end = new(TimeZoneInfo.ConvertTime(projectedWallTime, start.Zone), observedUntil, start.Zone);
+            while (start.WallTime < end.WallTime && start.WallTime.Date < end.WallTime.Date)
             {
-                FinalizeSegment(record, start, _lastRecordObservation);
-                return now;
+                var midnight = FirstInstantAfterDay(start.WallTime, end.WallTime, start.Zone);
+                var boundary = new ClockReading(midnight, start.MonotonicTime + (midnight - start.WallTime), start.Zone);
+                FinalizeSegment(record, start, boundary);
+                start = boundary;
             }
-
-            var zoneChanged = !_segmentZone.Equals(TimeZoneInfo.Local);
-            var end = zoneChanged ? TimeZoneInfo.ConvertTime(now, _segmentZone) : now;
-            while (start < end && start.Date < end.Date)
-            {
-                var midnight = FirstInstantAfterDay(start, end);
-                FinalizeSegment(record, start, midnight);
-                start = midnight;
-            }
-            if (zoneChanged)
+            if (unobservedGap || !start.Zone.Equals(now.Zone))
             {
                 FinalizeSegment(record, start, end);
+                end = now;
                 return now;
             }
             return start;
         }
 
-        private DateTimeOffset FirstInstantAfterDay(DateTimeOffset start, DateTimeOffset end)
+        private static DateTimeOffset FirstInstantAfterDay(DateTimeOffset start, DateTimeOffset end, TimeZoneInfo zone)
         {
             var lo = start.UtcTicks;
             var hi = end.UtcTicks;
             while (hi - lo > 1)
             {
                 var mid = lo + (hi - lo) / 2;
-                if (TimeZoneInfo.ConvertTime(new DateTimeOffset(mid, TimeSpan.Zero), _segmentZone).Date <= start.Date)
+                if (TimeZoneInfo.ConvertTime(new DateTimeOffset(mid, TimeSpan.Zero), zone).Date <= start.Date)
                     lo = mid;
                 else
                     hi = mid;
             }
-            return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), _segmentZone);
+            return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
         }
 
-        private void FinalizeOpenRecords(DateTimeOffset endTime)
+        private void FinalizeOpenRecords(ClockReading endTime)
         {
             if (_currentRecord != null)
             {
@@ -445,27 +451,26 @@ namespace ScreenTimeTracker.Services
             _pendingForegroundAfterIdle = false;
         }
 
-        private void UpdateLiveRecord(DateTimeOffset now)
+        private void UpdateLiveRecord(ClockReading now)
         {
             var record = _idleRecord ?? _currentRecord;
             if (record == null) return;
 
-            var start = FinalizeCompletedDays(record, now);
-            if (!start.EqualsExact(_segmentStart))
+            var start = FinalizeCompletedDays(record, now, out _);
+            if (start != _segmentStart)
             {
                 _segmentStart = start;
-                _segmentZone = TimeZoneInfo.Local;
-                record.StartTime = start.DateTime;
-                record.Date = start.Date;
+                record.StartTime = start.WallTime.DateTime;
+                record.Date = start.WallTime.Date;
                 record._accumulatedDuration = TimeSpan.Zero;
-                if (record.IsFocused) record.SetIdleAnchor(start.DateTime);
+                if (record.IsFocused) record.SetIdleAnchor(start.WallTime.DateTime);
             }
 
-            _lastRecordObservation = now;
+            _lastRecordObservation = now.MonotonicTime;
             PublishUsageRecord(record);
         }
 
-        private bool ApplyIdleObservation(bool? currentlyIdle, DateTimeOffset now, int generation, long observation)
+        private bool ApplyIdleObservation(bool? currentlyIdle, ClockReading now, int generation, long observation)
         {
             if (!IsTracking || generation != _trackingGeneration || observation <= _lastAppliedIdleObservation)
                 return false;
@@ -475,7 +480,7 @@ namespace ScreenTimeTracker.Services
             return currentlyIdle is false && _pendingForegroundAfterIdle;
         }
 
-        private void ApplyIdleState(bool? currentlyIdle, DateTimeOffset now)
+        private void ApplyIdleState(bool? currentlyIdle, ClockReading now)
         {
             if (currentlyIdle is not bool isIdle || isIdle == _isIdle)
             {
@@ -497,14 +502,14 @@ namespace ScreenTimeTracker.Services
 
                 if (_idleRecord == null)
                 {
-                    _segmentStart = _lastRecordObservation = now;
-                    _segmentZone = TimeZoneInfo.Local;
+                    _segmentStart = now;
+                    _lastRecordObservation = now.MonotonicTime;
                     _idleRecord = new AppUsageRecord
                     {
                         ProcessName = "Idle / Away",
                         ApplicationName = "Idle / Away",
-                        StartTime = now.DateTime,
-                        Date = now.Date
+                        StartTime = now.WallTime.DateTime,
+                        Date = now.WallTime.Date
                     };
                     PublishUsageRecord(_idleRecord);
                 }
@@ -520,25 +525,11 @@ namespace ScreenTimeTracker.Services
         }
 
 #if UNIT_TEST
-        internal void SetOpenRecordsForTest(AppUsageRecord? currentRecord, AppUsageRecord? idleRecord, bool isTracking = true)
+        internal void UpdateFocusedRecordForTest()
         {
             lock (_lockObject)
             {
-                _currentRecord = currentRecord;
-                _idleRecord = idleRecord;
-                _isIdle = idleRecord != null;
-                _pendingForegroundAfterIdle = false;
-                _segmentStart = _lastRecordObservation = (idleRecord ?? currentRecord)?.StartTime ?? default;
-                _segmentZone = TimeZoneInfo.Local;
-                IsTracking = isTracking;
-            }
-        }
-
-        internal void UpdateFocusedRecordForTest(DateTime now)
-        {
-            lock (_lockObject)
-            {
-                UpdateLiveRecord(now);
+                UpdateLiveRecord(Now);
             }
         }
 
@@ -548,11 +539,11 @@ namespace ScreenTimeTracker.Services
                 ProcessWindowChange(foregroundWindow, processId, processName, windowTitle, generation, NextObservation());
         }
 
-        internal bool ApplyIdleStateForTest(bool currentlyIdle, DateTime now)
+        internal bool ApplyIdleStateForTest(bool currentlyIdle)
         {
             lock (_lockObject)
             {
-                return ApplyIdleObservation(currentlyIdle, now, _trackingGeneration, NextObservation());
+                return ApplyIdleObservation(currentlyIdle, Now, _trackingGeneration, NextObservation());
             }
         }
 
@@ -623,21 +614,13 @@ namespace ScreenTimeTracker.Services
                 _lastAppliedForegroundObservation = observation;
                 var now = Now;
 
-                // If the same window remains focused, nothing to do
                 if (_currentRecord != null &&
                     _currentRecord.WindowHandle == foregroundWindow &&
                     _currentRecord.ProcessId   == processId        &&
                     _currentRecord.WindowTitle == windowTitle)
                 {
-                    if (!_currentRecord.IsFocused || _currentRecord.StartTime.Date < now.Date)
-                    {
-                        _currentRecord.SetFocus(true);
-                        UpdateLiveRecord(now);
-                    }
-                    else
-                    {
-                        _lastRecordObservation = now;
-                    }
+                    if (!_currentRecord.IsFocused) _currentRecord.SetFocus(true);
+                    UpdateLiveRecord(now);
                     return;
                 }
 
@@ -652,15 +635,15 @@ namespace ScreenTimeTracker.Services
                 {
                     ProcessName    = processName,
                     WindowTitle    = windowTitle,
-                    StartTime      = now.DateTime,
+                    StartTime      = now.WallTime.DateTime,
                     ProcessId      = processId,
                     WindowHandle   = foregroundWindow,
-                    Date           = now.Date,
+                    Date           = now.WallTime.Date,
                     ApplicationName= processName
                 };
                 _pendingForegroundAfterIdle = false;
-                _segmentStart = _lastRecordObservation = now;
-                _segmentZone = TimeZoneInfo.Local;
+                _segmentStart = now;
+                _lastRecordObservation = now.MonotonicTime;
                 ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);
                 _currentRecord.SetFocus(true);
                 PublishUsageRecord(_currentRecord);

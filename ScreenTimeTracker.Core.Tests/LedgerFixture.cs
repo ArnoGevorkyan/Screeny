@@ -38,7 +38,7 @@ public abstract class LedgerFixture
     protected static UsageSlice CreateSlice(string processName, DateTime start, int seconds)
     {
         Assert.IsTrue(UsageSlice.TryCreate(
-            processName, "Fixture app", "Fixture document", start, start.AddSeconds(seconds), out var slice));
+            processName, "Fixture app", "Fixture document", start, start.AddSeconds(seconds), TimeSpan.FromSeconds(seconds), out var slice));
         Assert.IsNotNull(slice);
         return slice;
     }

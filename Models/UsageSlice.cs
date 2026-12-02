@@ -31,6 +31,7 @@ namespace ScreenTimeTracker.Models
             string windowTitle,
             DateTimeOffset startTime,
             DateTimeOffset endTime,
+            TimeSpan duration,
             out UsageSlice? slice)
         {
             slice = null;
@@ -40,12 +41,11 @@ namespace ScreenTimeTracker.Models
                 return false;
             }
 
-            if (endTime <= startTime)
+            if (endTime <= startTime || duration <= TimeSpan.Zero)
             {
                 return false;
             }
 
-            var duration = endTime - startTime;
             if (duration > MaximumDuration)
             {
                 duration = MaximumDuration;

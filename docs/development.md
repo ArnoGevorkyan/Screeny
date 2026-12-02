@@ -24,7 +24,7 @@ dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
 
 The core suite checks slice finalization, save retries, midnight rollover, and calendar-date report totals. The ledger suite checks save recovery and how reports combine saved, queued, and open visits without counting a visit twice. Its Windows-only case uses real file sharing.
 
-Both projects use synthetic records and temporary SQLite databases, not the user's ledger. The tracking tests drive the service with synthetic foreground and idle observations. They don't launch WinUI or check native message delivery, UI or tray behavior, elapsed time across a clock change, packaged startup, or sustained SQLite contention.
+Both projects use synthetic records and temporary SQLite databases, not the user's ledger. The tracking tests drive the service with synthetic foreground and idle observations and simulated clock changes. They don't launch WinUI or check native message delivery, UI or tray behavior, actual Windows clock changes, packaged startup, or sustained SQLite contention.
 
 If you have the optional local project in the [ignored](../.gitignore) `ScreenTimeTracker.Tests/` directory, also run `dotnet test ScreenTimeTracker.Tests/ScreenTimeTracker.Tests.csproj`. CI does not run it.
 

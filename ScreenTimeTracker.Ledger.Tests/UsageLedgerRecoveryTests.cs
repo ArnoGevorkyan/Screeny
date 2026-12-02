@@ -254,7 +254,8 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
         using var db = OpenDatabase();
         foreach (var (start, seconds) in new[] { (Start, 60), (Start.AddMinutes(5), 30) })
         {
-            Assert.IsTrue(UsageSlice.TryCreate("msedge", "Microsoft Edge", "Fixture page", start, start.AddSeconds(seconds), out var slice));
+            Assert.IsTrue(UsageSlice.TryCreate("msedge", "Microsoft Edge", "Fixture page", start, start.AddSeconds(seconds),
+                TimeSpan.FromSeconds(seconds), out var slice));
             Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
         }
         using (var connection = new SqliteConnection($"Data Source={DatabasePath}"))
@@ -290,7 +291,8 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
     public void GetDetailRecordsWithLive_LegacyGenericWindowsName_ShowsProcessName()
     {
         using var db = OpenDatabase();
-        Assert.IsTrue(UsageSlice.TryCreate("cmd", "Microsoft® Windows® Operating System", "Fixture shell", Start, Start.AddSeconds(30), out var slice));
+        Assert.IsTrue(UsageSlice.TryCreate("cmd", "Microsoft® Windows® Operating System", "Fixture shell", Start, Start.AddSeconds(30),
+            TimeSpan.FromSeconds(30), out var slice));
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
 
         var visits = new List<AppUsageRecord>();
