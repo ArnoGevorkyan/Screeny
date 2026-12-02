@@ -157,7 +157,12 @@ namespace ScreenTimeTracker.Services
                 : this(wallTime, monotonicTime, TimeZoneInfo.Local) { }
         }
 
-        private static ClockReading ReadClock() => new(DateTimeOffset.Now, Stopwatch.GetElapsedTime(0));
+        private static ClockReading ReadClock()
+        {
+            TimeZoneInfo.ClearCachedData();
+            var zone = TimeZoneInfo.Local;
+            return new(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone), Stopwatch.GetElapsedTime(0), zone);
+        }
 
 #if UNIT_TEST
         internal Func<ClockReading> ClockForTest { get; set; } = ReadClock;
@@ -500,8 +505,6 @@ namespace ScreenTimeTracker.Services
                 _segmentStart = start;
                 record.StartTime = start.WallTime.DateTime;
                 record.Date = start.WallTime.Date;
-                record._accumulatedDuration = TimeSpan.Zero;
-                if (record.IsFocused) record.SetIdleAnchor(start.WallTime.DateTime);
             }
 
             _lastRecordObservation = now.MonotonicTime;
@@ -669,7 +672,6 @@ namespace ScreenTimeTracker.Services
                     _currentRecord.ProcessId   == processId        &&
                     _currentRecord.WindowTitle == windowTitle)
                 {
-                    if (!_currentRecord.IsFocused) _currentRecord.SetFocus(true);
                     UpdateLiveRecord(now);
                     return;
                 }
@@ -690,11 +692,11 @@ namespace ScreenTimeTracker.Services
                     ProcessId      = processId,
                     WindowHandle   = foregroundWindow,
                     Date           = started.Date,
-                    ApplicationName= processName
+                    ApplicationName= processName,
+                    IsFocused      = true
                 };
                 _pendingForegroundAfterIdle = false;
                 ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);
-                _currentRecord.SetFocus(true);
                 PublishUsageRecord(_currentRecord);
             }
         }
