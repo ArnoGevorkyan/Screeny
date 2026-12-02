@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Windows.Automation;
 using Windows.Media;
 using Windows.Media.Control;
@@ -53,7 +54,7 @@ internal static class Probe
         var result = 1;
         try
         {
-            Need(args.Length is 6 or 9, "arguments");
+            Need(args.Length is 6 or 7 or 9, "arguments");
             Need(DateTime.Now.TimeOfDay < TimeSpan.FromHours(24) - TimeSpan.FromMinutes(9), "localDayBoundary");
             SetProcessDpiAwarenessContext(new nint(-4));
             Need(SetThreadExecutionState(0x80000003) != 0, "keepDesktopAwake");
@@ -129,6 +130,11 @@ internal static class Probe
 
         Hold(screeny, app, 2500);
         Need(ReadInput().Age < 10000, "recentInputBeforeMeasurement");
+        if (args.Length == 7)
+        {
+            ObserveTimeZoneChange(args, a, aw, b, bw, app, screeny, neutral);
+            return;
+        }
         if (args.Length == 9)
         {
             ObserveClockStep(args, a, aw, b, bw, app, screeny, neutral);
@@ -296,6 +302,9 @@ internal static class Probe
         var first = Switch(aw, a);
         var elapsed = Stopwatch.StartNew();
         Hold(aw, a, 6200);
+        var beforeRow = WaitForLiveRow(screeny, a);
+        Need(Math.Abs(beforeRow - elapsed.Elapsed.TotalSeconds) < 2.5,
+            $"beforeStepRow expected=about-{elapsed.Elapsed.TotalSeconds:F1}s found={beforeRow}s");
 
         var before = DateTimeOffset.UtcNow;
         var adjusting = Stopwatch.StartNew();
@@ -313,7 +322,11 @@ internal static class Probe
         var deltaSeconds = (DateTimeOffset.UtcNow - before - adjusting.Elapsed).TotalSeconds;
         var wantedSeconds = args[6] == "-2" ? -120 : 120;
         Need(Math.Abs(deltaSeconds - wantedSeconds) < 3, $"clockStep expected={wantedSeconds}s found={deltaSeconds:F3}s");
-        Hold(aw, a, 450);
+        Hold(aw, a, 2700);
+        var afterRow = WaitForLiveRow(screeny, a);
+        Need(afterRow > beforeRow && Math.Abs(afterRow - elapsed.Elapsed.TotalSeconds) < 2.5,
+            $"afterStepRow expected=advancing-and-about-{elapsed.Elapsed.TotalSeconds:F1}s found={afterRow}s before={beforeRow}s");
+        Console.WriteLine($"PASS LiveRow stepSeconds={wantedSeconds} before={beforeRow}s after={afterRow}s elapsed={elapsed.Elapsed.TotalSeconds:F1}s");
         Console.WriteLine($"CLOCK stepSeconds={deltaSeconds:F3} sameForeground=true");
 
         var second = Switch(bw, b);
@@ -332,6 +345,67 @@ internal static class Probe
             Console.WriteLine(line);
             return true;
         }, "clockLedgerTimeout", 12000);
+    }
+
+    private static int WaitForLiveRow(nint screeny, Process owner)
+    {
+        var processName = owner.ProcessName;
+        var productName = FileVersionInfo.GetVersionInfo(owner.MainModule!.FileName).ProductName;
+        int seconds = 0;
+        Wait(() =>
+        {
+            if (Id(screeny, "UsageListView") is not { } list) return false;
+            foreach (AutomationElement item in list.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)))
+            {
+                var name = item.Current.Name;
+                if (!name.StartsWith(processName + ",", StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(productName) || !name.StartsWith(productName + ",", StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                var duration = Regex.Match(name, @",\s*(?:(\d+)h )?(?:(\d+)m )?(-?\d+)s\s*$");
+                if (!duration.Success) continue;
+                int Part(int index) => int.TryParse(duration.Groups[index].Value, out int part) ? part : 0;
+                seconds = Part(1) * 3600 + Part(2) * 60 + Part(3);
+                return true;
+            }
+            return false;
+        }, "liveTargetRow", 5000);
+        return seconds;
+    }
+
+    private static void ObserveTimeZoneChange(string[] args, Process a, nint aw, Process b, nint bw,
+        Process app, nint screeny, Point neutral)
+    {
+        _stage = "timeZoneChange";
+        Need(args[6] == "zone", "zoneMode");
+        var oldOffset = DateTimeOffset.Now.Offset;
+        var tokyo = TimeSpan.FromHours(9);
+        var tokyoTime = DateTimeOffset.UtcNow.ToOffset(tokyo).TimeOfDay;
+        var (zone, newOffset) = tokyoTime < TimeSpan.FromMinutes(5) || tokyoTime > TimeSpan.FromHours(24) - TimeSpan.FromMinutes(5)
+            ? ("UTC", TimeSpan.Zero)
+            : ("Tokyo Standard Time", tokyo);
+        Need(oldOffset != newOffset, "distinctTimeZones");
+        var first = Switch(aw, a);
+        Hold(aw, a, 6200);
+        var psi = new ProcessStartInfo("tzutil.exe") { UseShellExecute = false, CreateNoWindow = true, ArgumentList = { "/s", zone } };
+        using var change = Process.Start(psi)!;
+        Need(change.WaitForExit(10000) && change.ExitCode == 0, "timeZoneChangeApplied");
+        TimeZoneInfo.ClearCachedData();
+        Need(DateTimeOffset.Now.Offset == newOffset, "probeSeesNewZone");
+        var second = Switch(bw, b);
+        Hold(bw, b, 5200);
+        var last = Switch(screeny, app, neutral);
+        Wait(() =>
+        {
+            var line = ReadLedger(args, JsonSerializer.Serialize(new
+            {
+                zone = new { first, second, last, before = oldOffset.TotalMinutes, after = newOffset.TotalMinutes }
+            }));
+            if (line == "WAIT") return false;
+            if (!line.StartsWith("PASS ", StringComparison.Ordinal)) throw new Stop(line);
+            Console.WriteLine(line);
+            return true;
+        }, "zoneLedgerTimeout", 12000);
     }
 
     private static string ReadLedger(string[] args, string payload)

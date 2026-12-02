@@ -43,6 +43,7 @@ def observe(path, expected):
         return "WAIT" if primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "FAIL LedgerRead"
 
     timeline = []
+    offsets = {}
     for _, day, name, label, start, end, duration, focused, _ in rows:
         if end is None or focused != 0:
             return f"FAIL PersistedOpen expected=end-and-unfocused found=end:{end!r},focused:{focused!r}"
@@ -59,9 +60,13 @@ def observe(path, expected):
         if abs(duration - min((e - s) // TICKS_PER_MS, 86_400_000)) > 1:
             return "FAIL InvalidDuration"
         timeline.append((s, e, name.casefold(), duration))
+        if "zone" in expected:
+            offsets[s, e] = tuple(datetime.fromisoformat(value).utcoffset() // timedelta(minutes=1) for value in (start, end))
 
     if "clock" in expected:
         return observe_clock(timeline, expected["clock"])
+    if "zone" in expected:
+        return observe_zone(timeline, offsets, expected["zone"])
 
     if "shortReturn" in expected:
         count = expected["shortReturn"]
@@ -121,6 +126,23 @@ def observe_clock(timeline, spec):
     if len(saved) != 1 or abs(saved[0] - measured) > 1000:
         return f"FAIL ClockDuration stepSeconds={step} expected={measured}ms+/-1000 found={saved}"
     return f"PASS ClockDuration stepSeconds={step} measuredMs={measured} savedMs={saved[0]} bMs={b[0][3]}"
+
+
+def observe_zone(timeline, offsets, spec):
+    def at_switch(name, switch):
+        return [row for row in timeline if row[2] == name and ticks(switch["Min"]) <= row[0] <= ticks(switch["Max"])]
+
+    a = at_switch("trackersmokea", spec["first"])
+    b = at_switch("trackersmokeb", spec["second"])
+    if not b:
+        return "WAIT"
+    if len(a) != 1 or len(b) != 1 or not ticks(spec["last"]["Min"]) <= b[0][1] <= ticks(spec["last"]["Max"]):
+        return f"FAIL TimeZoneVisits expected=one-original-A-and-one-new-B found=A:{a!r}, B:{b!r}"
+    before, after = spec["before"], spec["after"]
+    observed = offsets[a[0][:2]], offsets[b[0][:2]]
+    if observed != ((before, before), (after, after)):
+        return f"FAIL TimeZoneOffsets expected={before}/{before},{after}/{after} found={observed!r}"
+    return f"PASS TimeZoneOffsets appAlreadyRunning=true A={observed[0]} B={observed[1]}"
 
 
 def control(parent):
