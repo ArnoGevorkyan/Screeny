@@ -1,0 +1,214 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Threading;
+using System.Windows.Automation;
+using Screen = System.Windows.Forms.Screen;
+
+internal sealed class Probe(Process app)
+{
+    private nint _window;
+    private string _journey = "Dashboard startup";
+
+    [MTAThread]
+    private static int Main(string[] args)
+    {
+        SetProcessDpiAwarenessContext(-4);
+        using var app = Process.Start(new ProcessStartInfo(Path.GetFullPath(args[0]))
+        {
+            UseShellExecute = false,
+            WorkingDirectory = Path.GetDirectoryName(Path.GetFullPath(args[0]))!
+        })!;
+        var probe = new Probe(app);
+        try
+        {
+            probe.Run(args[1], args[2]);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"FAIL {probe._journey}: {ex.Message}");
+            return 1;
+        }
+        finally
+        {
+            if (!app.HasExited)
+            {
+                app.Kill();
+                if (!app.WaitForExit(5000))
+                    throw new InvalidOperationException("Dashboard cleanup: expected owned process to exit, found it still running");
+            }
+        }
+    }
+
+    private void Run(string fixture, string db)
+    {
+        WaitFor("Screeny window", "an owned native window", () =>
+        {
+            app.Refresh();
+            _window = app.MainWindowHandle;
+            GetWindowThreadProcessId(_window, out var pid);
+            return pid == app.Id ? "an owned native window" : $"window owner {pid}";
+        }, 30000);
+        var area = Screen.PrimaryScreen?.WorkingArea ?? Rectangle.Empty;
+        if (area.Width < 1000 || area.Height < 650)
+            throw new InvalidOperationException($"expected at least 1000x650 desktop, found {area.Width}x{area.Height}");
+        ShowWindow(_window, 9);
+        if (!SetWindowPos(_window, 0, area.X + 8, area.Y + 8, 1000, area.Height - 16, 0x0004))
+            throw new InvalidOperationException($"expected Screeny window to be positioned, found Win32 error {Marshal.GetLastWin32Error()}");
+        WaitFor("foreground window", _window.ToString(), () =>
+        {
+            if (GetForegroundWindow() != _window) SetForegroundWindow(_window);
+            return GetForegroundWindow().ToString();
+        });
+        WaitFor("tracking status", "Active", () => Text(Id("TrackingStatusText")), 30000);
+        Invoke(Id("TrackingStatusButton"), "Pause");
+        WaitFor("tracking status", "Paused", () => Text(Id("TrackingStatusText")));
+        var reports = ReadLedger(fixture, db);
+
+        foreach (var report in reports)
+        {
+            _journey = report.Label == "Yesterday" ? "Yesterday and visits over 16h" : report.Label;
+            Invoke(Id("DatePickerButton"), "date picker");
+            AutomationElement? item = null;
+            WaitFor("preset button", report.Label, () =>
+            {
+                item = Find(new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, report.Label),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button)));
+                return Visible(item) && Visible(Calendar()) ? Text(item) : "picker not open";
+            });
+            Invoke(item, report.Label);
+            WaitFor("picker state", "closed", () => Visible(Calendar()) ? "open" : "closed");
+
+            var title = report.Ranked ? "Screen Time Summary" : "Daily Screen Time Summary";
+            var total = FormatDuration(report.Seconds);
+            var expected = $"{report.Label} | {FormatDate(report)} | {title} | chart={total} | summary={total}";
+            WaitFor("dashboard versus SQLite", expected, () =>
+                $"{Text(Id("DatePickerButton"))} | {Text(Id("DateDisplay"))} | {Text(Id("SummaryTitle"))} | " +
+                $"chart={Text(Id("ChartTimeValue"))} | summary={Text(Id("TotalScreenTime"))}", 15000);
+
+            if (report.Ranked)
+            {
+                var ordered = string.Join(" | ", report.Apps.Select(a => $"{a.Name}, {FormatDuration(a.Seconds)}"));
+                WaitFor("range list mode", "Time by app", () =>
+                    Id("RangeListMode")?.GetCurrentPattern(SelectionPattern.Pattern) is SelectionPattern selection
+                        ? Text(selection.Current.GetSelection().SingleOrDefault()) : "absent");
+                WaitFor("ranked apps versus SQLite", ordered, ReadRows);
+                var top = report.Apps[0];
+                WaitFor("Most Used versus top SQLite app", $"{top.Name}, {FormatDuration(top.Seconds)}", () =>
+                    $"{Text(Id("MostUsedApp"))}, {Text(Id("MostUsedAppTime"))}");
+                Console.WriteLine($"PASS {_journey} ranking: {ordered}");
+            }
+            Console.WriteLine($"PASS {_journey}: {expected}");
+        }
+    }
+
+    private static Report[] ReadLedger(string fixture, string db)
+    {
+        using var python = Process.Start(new ProcessStartInfo("python")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            ArgumentList = { "-I", "-B", fixture, "reports", db }
+        })!;
+        var reading = python.StandardOutput.ReadToEndAsync();
+        if (!python.WaitForExit(10000))
+        {
+            python.Kill();
+            throw new InvalidOperationException("SQLite oracle: expected report totals within 10 seconds, found a timeout");
+        }
+        if (python.ExitCode != 0)
+            throw new InvalidOperationException($"SQLite oracle: expected successful read, found exit {python.ExitCode}");
+        return JsonSerializer.Deserialize<Report[]>(reading.GetAwaiter().GetResult())!;
+    }
+
+    private string ReadRows()
+    {
+        var list = Id("UsageListView");
+        if (list?.GetCurrentPattern(ItemContainerPattern.Pattern) is not ItemContainerPattern container)
+            return "no list";
+        var names = new List<string>();
+        AutomationElement? item = null;
+        while ((item = container.FindItemByProperty(item, null, null)) is not null)
+        {
+            if (item.TryGetCurrentPattern(VirtualizedItemPattern.Pattern, out var pattern))
+                ((VirtualizedItemPattern)pattern).Realize();
+            var name = item.Current.Name;
+            if (string.IsNullOrEmpty(name))
+                name = string.Join(", ", item.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))
+                    .Cast<AutomationElement>().Select(t => t.Current.Name));
+            names.Add(name);
+        }
+        return string.Join(" | ", names);
+    }
+
+    private AutomationElement? Find(Condition condition) =>
+        AutomationElement.FromHandle(_window).FindFirst(TreeScope.Descendants, condition);
+    private AutomationElement? Id(string id) => Find(new PropertyCondition(AutomationElement.AutomationIdProperty, id));
+    private AutomationElement? Calendar() => Find(new PropertyCondition(AutomationElement.ClassNameProperty, "CalendarView"));
+    private static string Text(AutomationElement? element) => element?.Current.Name ?? "absent";
+    private bool Visible(AutomationElement? element) => element is not null && element.Current.ProcessId == app.Id &&
+        !element.Current.IsOffscreen && element.Current.BoundingRectangle is { Width: > 0, Height: > 0 };
+
+    private void Invoke(AutomationElement? element, string control)
+    {
+        if (!Visible(element) || !element!.Current.IsEnabled ||
+            !element.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
+            throw new InvalidOperationException($"expected enabled, invokable {control}, found {Text(element)} without an enabled invoke target");
+        ((InvokePattern)pattern).Invoke();
+    }
+
+    private static void WaitFor(string field, string expected, Func<string> observe, int milliseconds = 8000)
+    {
+        var timer = Stopwatch.StartNew();
+        var found = "no observation";
+        do
+        {
+            try
+            {
+                found = observe();
+                if (found == expected) return;
+            }
+            catch (ElementNotAvailableException ex) { found = ex.GetType().Name; }
+            catch (COMException ex) { found = ex.GetType().Name; }
+            Thread.Sleep(120);
+        } while (timer.ElapsedMilliseconds < milliseconds);
+        throw new InvalidOperationException($"{field}: expected [{expected}], found [{found}] after {milliseconds} ms");
+    }
+
+    private static string FormatDate(Report report)
+    {
+        var culture = CultureInfo.GetCultureInfo("en-US");
+        var start = DateOnly.ParseExact(report.Start, "yyyy-MM-dd", culture);
+        var end = DateOnly.ParseExact(report.End, "yyyy-MM-dd", culture);
+        var last = end.ToString("MMM d, yyyy", culture);
+        if (start == end) return last;
+        return start.ToString(start.Year == end.Year ? "MMM d" : "MMM d, yyyy", culture) + " – " + last;
+    }
+
+    private static string FormatDuration(int seconds)
+    {
+        var time = TimeSpan.FromSeconds(seconds);
+        if (time.Days > 0) return $"{time.Days}d {time.Hours}h {time.Minutes}m";
+        if (time.Hours > 0) return $"{time.Hours}h {time.Minutes}m {time.Seconds}s";
+        return time.Minutes > 0 ? $"{time.Minutes}m {time.Seconds}s" : $"{time.Seconds}s";
+    }
+
+    private sealed record Report(string Label, string Start, string End, bool Ranked, int Seconds, AppTotal[] Apps);
+    private sealed record AppTotal(string Name, int Seconds);
+
+    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint window);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(nint window, int command);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
+}

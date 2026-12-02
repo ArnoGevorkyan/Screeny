@@ -24,9 +24,18 @@ dotnet test ScreenTimeTracker.Ledger.Tests/ScreenTimeTracker.Ledger.Tests.csproj
 
 The core suite checks slice finalization, save retries, midnight rollover, and calendar-date report totals. The ledger suite checks save recovery and how reports combine saved, queued, and open visits without counting a visit twice. Its Windows-only case uses real file sharing.
 
-Both projects use synthetic records and temporary SQLite databases, not the user's ledger. The tracking tests drive the service with synthetic foreground and idle observations. They don't launch WinUI or check native message delivery, UI or tray behavior, elapsed time across a clock change, packaged startup, or sustained SQLite contention.
+Both projects use synthetic records and temporary SQLite databases, not the user's ledger. The tracking tests drive the service with synthetic foreground and idle observations. They don't launch WinUI.
 
 If you have the optional local project in the [ignored](../.gitignore) `ScreenTimeTracker.Tests/` directory, also run `dotnet test ScreenTimeTracker.Tests/ScreenTimeTracker.Tests.csproj`. CI does not run it.
+
+## Run Windows journeys
+
+[Journeys](../.github/workflows/journeys.yml) runs on pull requests to `master`, pushes to `master`, and nightly. To rerun it on demand, choose **Actions → Journeys → Run workflow** in GitHub. Both jobs run on every trigger.
+
+- **Desktop** launches the unsigned x64 app on a disposable Windows desktop. It checks startup, foreground visits, idle and Pause; Today, Yesterday, Last 7 days, This month, ranking, long visits, and both New York daylight-saving transitions; and save recovery, Reset under a SQLite write lock, and tray Exit.
+- **FAT32 and exFAT** checks recovery from a failed write on disposable volumes where Windows cannot return the ledger's file ID.
+
+The jobs use synthetic data. A failed check prints the journey and the expected and observed results. Desktop observations are kept for seven days.
 
 ## Check packaged behavior
 
@@ -34,7 +43,7 @@ For local packaged debugging, use Visual Studio 2026 with the WinUI application 
 
 The default signing configuration expects a certificate that isn't in the repo. Use a separate test package and follow [Microsoft's MSIX signing guide](https://learn.microsoft.com/en-us/windows/msix/package/sign-app-package-using-signtool). Leave the Store identity in [Package.appxmanifest](../Package.appxmanifest) unchanged. The CI build doesn't produce a signed package or submit anything to the Store.
 
-Use a disposable Windows profile for checks that can affect saved history. For the paths your change touches, check normal and Windows startup, tracking across app changes, date ranges, deletion, tray show and exit, and suspend and resume. Check packaged launch separately from the build.
+Journeys does not install a package or simulate suspend and resume. Use a disposable Windows profile to check packaged launch, Windows sign-in startup, and power transitions when those paths change.
 
 ## Inspect dependencies
 

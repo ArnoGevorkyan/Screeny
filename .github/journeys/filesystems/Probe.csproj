@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <DefineConstants>$(DefineConstants);UNIT_TEST;LEDGER_TEST</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../ScreenTimeTracker.Core.Tests/AppLogStub.cs" Link="AppLogStub.cs" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <PackageReference Include="SQLite" Version="3.54.1" />
+    <Compile Include="../../../Helpers/ApplicationNameNormalizer.cs;../../../Helpers/ApplicationProcessingHelper.cs;../../../Helpers/DashboardUsage.cs" LinkBase="Production" />
+    <Compile Include="../../../Models/AppUsageRecord.cs;../../../Models/PersistenceHealthStatus.cs;../../../Models/ProcessFilter.cs;../../../Models/ScreenyObservableObject.cs;../../../Models/UsageSlice.cs" LinkBase="Production" />
+    <Compile Include="../../../Services/DatabaseService.cs;../../../Services/PersistenceResult.cs;../../../Services/UsageReportSnapshot.cs;../../../Services/UsageSliceWriter.cs" LinkBase="Production" />
+  </ItemGroup>
+</Project>

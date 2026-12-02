@@ -1,0 +1,103 @@
+name: Journeys
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  desktop:
+    name: Journeys / Desktop
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.404'
+
+      - name: Build the unsigned x64 app
+        id: build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+          if (-not [Environment]::UserInteractive -or $session -eq 0 -or
+              -not (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session)) {
+              throw "Desktop journeys: expected an interactive Explorer desktop, found session $session without one"
+          }
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          dotnet build ScreenTimeTracker.csproj -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=false -p:AppxPackageSigningEnabled=false
+          $apps = @(Get-ChildItem bin/x64/Release -Filter Screeny.exe -Recurse -File)
+          if ($apps.Count -ne 1) { throw "Desktop journeys: expected one Screeny.exe, found $($apps.Count)" }
+          Write-Host "Screeny source: $(git rev-parse HEAD)"
+          "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
+
+      - name: Date presets, ranking and visits over 16 hours
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/reports/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/reports"
+
+      - name: Save, Reset and tray Exit
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/locking"
+
+      - name: Startup, foreground, idle and Pause
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/tracking"
+
+      - name: New York spring and fall chart
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/dst/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/dst"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-journey-observations
+          path: |
+            ${{ runner.temp }}/screeny-journeys/tracking/tracking.log
+            ${{ runner.temp }}/screeny-journeys/reports/reports.txt
+            ${{ runner.temp }}/screeny-journeys/locking/locking.txt
+            ${{ runner.temp }}/screeny-journeys/dst/*-chart.png
+          retention-days: 7
+          if-no-files-found: ignore
+
+  filesystems:
+    name: Journeys / FAT32 and exFAT
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.404'
+
+      - name: Save without a Windows file ID
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          .github/journeys/filesystems/run.ps1 -Output "$env:RUNNER_TEMP/screeny-journeys/filesystems"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: filesystem-journey-observations
+          path: ${{ runner.temp }}/screeny-journeys/filesystems/filesystems.txt
+          retention-days: 7
+          if-no-files-found: ignore
