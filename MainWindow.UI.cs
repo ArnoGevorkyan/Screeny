@@ -219,9 +219,8 @@ namespace ScreenTimeTracker
                 }
 
                 // Compute idle time and update IdleRow visibility
-                // Calculate idle time from any processes that start with "Idle" 
                 var idleTotal = visits
-                                    .Where(r => r.ProcessName.StartsWith("Idle", StringComparison.OrdinalIgnoreCase))
+                                    .Where(r => string.Equals(r.ProcessName, WindowTrackingService.IdleProcessName, StringComparison.OrdinalIgnoreCase))
                                     .Aggregate(TimeSpan.Zero, (sum, r) => sum + r.Duration);
 
                 if (IdleRow != null && IdleTimeValue != null)
