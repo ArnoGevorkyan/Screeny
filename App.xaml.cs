@@ -52,13 +52,13 @@ public partial class App : Application
     /// Initializes the singleton application object.  This is the first line of authored code
     /// executed, and as such is the logical equivalent of main() or WinMain().
     /// </summary>
-    internal App(bool startupTask)
+    internal App(bool startupRequested)
     {
         // Log the start of the application
         WriteToLog("Application starting...");
 
         // Check if started from Windows startup
-        StartedFromWindowsStartup = startupTask || IsStartedFromWindowsStartup();
+        StartedFromWindowsStartup = startupRequested;
         WriteToLog($"Started from Windows startup: {StartedFromWindowsStartup}");
 
         try
@@ -101,52 +101,6 @@ public partial class App : Application
         else
         {
             _showOnRelaunch = true;
-        }
-    }
-
-    /// <summary>
-    /// Detects if the application was started from Windows startup
-    /// </summary>
-    private static bool IsStartedFromWindowsStartup()
-    {
-        try
-        {
-            // Check command line arguments
-            string[] args = Environment.GetCommandLineArgs();
-            for (int i = 0; i < args.Length; i++)
-            {
-                // Check for startup-related arguments
-                if (args[i].Contains("--startup", StringComparison.OrdinalIgnoreCase) ||
-                    args[i].Contains("/startup", StringComparison.OrdinalIgnoreCase) ||
-                    args[i].Contains("-startup", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            // Check if running from the startup folder
-            string startupPath = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
-            string currentPath = Process.GetCurrentProcess().MainModule?.FileName ?? "";
-            
-            if (!string.IsNullOrEmpty(currentPath) && currentPath.StartsWith(startupPath, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            // Fallback: if system just booted (within 20 s), assume startup
-            TimeSpan systemUptime = TimeSpan.FromMilliseconds(Environment.TickCount);
-            if (systemUptime.TotalSeconds < 20)
-            {
-                WriteToLog("Recent system boot - likely startup");
-                return true;
-            }
-
-            return false;
-        }
-        catch (System.ComponentModel.Win32Exception ex)
-        {
-            LogException("Error detecting startup mode", ex);
-            return false;
         }
     }
 

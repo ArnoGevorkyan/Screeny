@@ -75,7 +75,15 @@ internal static class Probe
     {
         var screen = Forms.Screen.PrimaryScreen!.WorkingArea;
         Need(screen.Width >= 940 && screen.Height >= 650, "desktopGeometry");
-        var app = Start(args[0], owned);
+        bool trackingJourney = args.Length == 6;
+        _stage = trackingJourney ? "manualLaunchWithStartupLikeArgument" : "manualLaunch";
+        if (trackingJourney)
+        {
+            string marker = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Screeny", ".firstrun");
+            Need(File.Exists(marker), "establishedProfileAfterClockJourneys");
+        }
+        var app = Start(args[0], owned, trackingJourney ? "note=--startup-archive" : null);
         var screeny = Window(app);
         var appRect = Bounds(screeny);
         Place(screeny, screen.Left + 8, screen.Top + 8, Math.Min(appRect.Width, screen.Width - 16),

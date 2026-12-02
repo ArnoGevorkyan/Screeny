@@ -39,16 +39,17 @@ internal static class Program
             WinRT.ComWrappersSupport.InitializeComWrappers();
             bool startupTask = family.Length != 0 &&
                 Windows.ApplicationModel.AppInstance.GetActivatedEventArgs()?.Kind == ActivationKind.StartupTask;
+            bool startupRequested = startupTask || args.Any(arg =>
+                arg.Equals("--startup", StringComparison.OrdinalIgnoreCase) ||
+                arg.Equals("/startup", StringComparison.OrdinalIgnoreCase) ||
+                arg.Equals("-startup", StringComparison.OrdinalIgnoreCase));
             using var process = Process.GetCurrentProcess();
             string identity = $"{process.SessionId}|{family}|{databasePath.ToUpperInvariant()}";
             string pipeName = "Screeny.Activate." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
 
             if (_profileLease is null)
             {
-                if (startupTask || args.Any(arg =>
-                    arg.Equals("--startup", StringComparison.OrdinalIgnoreCase) ||
-                    arg.Equals("/startup", StringComparison.OrdinalIgnoreCase) ||
-                    arg.Equals("-startup", StringComparison.OrdinalIgnoreCase)))
+                if (startupRequested)
                 {
                     return 0;
                 }
@@ -81,7 +82,7 @@ internal static class Program
                 {
                     var dispatcher = DispatcherQueue.GetForCurrentThread();
                     SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
-                    var app = new App(startupTask);
+                    var app = new App(startupRequested);
                     _ = Task.Run(() => ListenAsync(server, dispatcher, app, stopping.Token));
                 });
             }
