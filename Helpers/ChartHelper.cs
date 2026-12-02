@@ -383,7 +383,17 @@ namespace ScreenTimeTracker.Helpers
                 double minStep = Math.Max(1, Math.Ceiling(labelCount / targetLabelCount));
 
                 // Rotate labels only up to 45° for readability
-                double rotation = labelCount > 12 ? 45 : 0;
+                bool rotateDateLabels = labelCount > 12;
+                double rotation = rotateDateLabels ? 45 : 0;
+
+                const double baseHourStep = 2;
+                const int standardMaxYAxisIntervals = 6;
+                double yAxisStep = timePeriod == TimePeriod.Weekly || yAxisMax > 4 ? baseHourStep : (yAxisMax < 0.1 ? 0.05 : 0.5);
+                if (yAxisMax > baseHourStep * standardMaxYAxisIntervals)
+                {
+                    int maxYAxisIntervals = rotateDateLabels ? 4 : standardMaxYAxisIntervals;
+                    yAxisStep = baseHourStep * Math.Ceiling(yAxisMax / (baseHourStep * maxYAxisIntervals));
+                }
 
                 chart.XAxes = new Axis[]
                 {
@@ -411,7 +421,7 @@ namespace ScreenTimeTracker.Helpers
                         MinLimit        = 0,
                         MaxLimit        = yAxisMax,
                         ForceStepToMin  = true,
-                        MinStep         = timePeriod == TimePeriod.Weekly ? 2 : (yAxisMax > 4 ? 2 : (yAxisMax < 0.1 ? 0.05 : 0.5)),
+                        MinStep         = yAxisStep,
                         Labeler         = TimeUtil.FormatHoursForYAxis,
                         SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100)) // Subtle grid lines
                     }
