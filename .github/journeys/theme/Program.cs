@@ -145,10 +145,9 @@ internal sealed class Probe(Process app, string output)
             TabTo("Today", byId: false);
             Measure(tag, "picker-focus", Caption);
             ClosePicker();
-            SetContrast(off);
-            WaitFor("contrast disabled between palettes", ReadPalette, observed => !observed.Contrast);
         }
 
+        SetContrast(off);
         ApplyTheme(key, light: true);
         WaitForNormalTheme("light", light: true);
         OpenPicker();

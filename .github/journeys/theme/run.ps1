@@ -36,6 +36,17 @@ try {
     dotnet "$PSScriptRoot/bin/Release/net10.0-windows/Probe.dll" $App $outputPath 2>&1 |
         Tee-Object -FilePath "$outputPath/theme.txt"
     if ($LASTEXITCODE -ne 0) { throw "Theme journey failed with exit $LASTEXITCODE." }
+} catch {
+    $log = Join-Path $profile 'app_log.txt'
+    if (Test-Path -LiteralPath $log) {
+        Get-Content -LiteralPath $log -Tail 20 |
+            ForEach-Object {
+                if ($_ -match '(App initialization failed|Application launch failed|Unhandled UI exception|Loading the main window failed): [\w.]+ \(0x[0-9A-F]+\)(; caused by [\w.]+ \(0x[0-9A-F]+\))?') {
+                    Write-Host $Matches[0]
+                }
+            }
+    }
+    throw
 } finally {
     if (Get-Process Screeny -ErrorAction SilentlyContinue) {
         Write-Warning 'Screeny is still running; leaving the owned synthetic profile in place.'
