@@ -36,7 +36,7 @@ The live row uses elapsed time through the tracker's last observation. For a sav
 
 The hourly chart uses saved offsets to split visits at local hour and offset changes. The two occurrences of a repeated hour have separate bars when the second has usage. Rows without offsets keep their wall-clock placement, and the headline still uses stored durations.
 
-WinUI resolves the date picker brushes on its visual tree. The window updates the chart's existing Skia label paints separately when the theme changes; it does not reload usage to repaint labels.
+WinUI resolves the date picker brushes in light and dark. In contrast mode the popup applies the system Window and WindowText colors together, because its separate visual tree can retain the normal background. The window also updates the chart's existing Skia label paints on theme changes without reloading usage.
 
 The app list skips stored rows without an end time and never rewrites them. A row with an end time counts its stored duration, even when an older version saved it with `is_focused = 1`. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. The daily list applies the five-second minimum to each app's combined total; an open visit contributes once it reaches five seconds on its own. Today's scheduled refresh updates the daily list and chart from one read.
 

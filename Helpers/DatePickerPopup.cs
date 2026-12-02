@@ -1,9 +1,12 @@
+using Microsoft.UI.System;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Media;
 using System;
 using System.Collections.Generic;
+using Windows.UI.ViewManagement;
 
 namespace ScreenTimeTracker.Helpers
 {
@@ -171,6 +174,15 @@ namespace ScreenTimeTracker.Helpers
             Grid.SetColumnSpan(captionBorder, 2);
             root.Children.Add(captionBorder);
 
+            var theme = ThemeSettings.CreateForWindowId(_owner.AppWindow.Id);
+            var colors = new UISettings();
+            popup.Opened += (_, _) =>
+            {
+                theme.Changed += ContrastChanged;
+                ApplyContrast();
+            };
+            popup.Closed += (_, _) => theme.Changed -= ContrastChanged;
+
             var actions = new Grid { ColumnSpacing = 8 };
             Grid.SetRow(actions, 2);
             Grid.SetColumnSpan(actions, 2);
@@ -193,6 +205,29 @@ namespace ScreenTimeTracker.Helpers
             root.Children.Add(actions);
 
             return (popup, calendar, caption);
+
+            void ContrastChanged(ThemeSettings sender, object args) =>
+                root.DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (popup.IsOpen) ApplyContrast();
+                });
+
+            void ApplyContrast()
+            {
+                if (theme.HighContrast)
+                {
+                    var surface = new SolidColorBrush(colors.UIElementColor(UIElementType.Window));
+                    var ink = new SolidColorBrush(colors.UIElementColor(UIElementType.WindowText));
+                    root.Background = captionBorder.Background = surface;
+                    root.BorderBrush = caption.Foreground = ink;
+                    return;
+                }
+
+                root.ClearValue(Grid.BackgroundProperty);
+                root.ClearValue(Grid.BorderBrushProperty);
+                captionBorder.ClearValue(Border.BackgroundProperty);
+                caption.ClearValue(TextBlock.ForegroundProperty);
+            }
 
             void AddPreset(string label, Func<DateTime, Selection> getSelection)
             {
