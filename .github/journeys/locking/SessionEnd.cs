@@ -4,7 +4,7 @@ using Forms = System.Windows.Forms;
 
 internal sealed partial class Probe
 {
-    private void RunSessionEnd()
+    private void RunSessionEnd(bool expires)
     {
         _journey = "Desktop end-session notifications";
         _window = Window(app);
@@ -28,13 +28,13 @@ internal sealed partial class Probe
         try
         {
             var targetWindow = Window(target);
-            var targetX = area.Left + 910;
+            var targetX = Math.Min(area.Left + 910, area.Right - 80);
             var targetY = area.Top + 465;
             Expect("fixture window position", true,
                 SetWindowPos(targetWindow, 0, targetX - 30, targetY - 30, 180, 140, 0x0014));
-            for (var previous = 0; previous < 2; previous++)
+            for (var previous = 0; previous < (expires ? 1 : 2); previous++)
             {
-                var ending = previous != 0;
+                var ending = expires || previous != 0;
                 using var hold = HoldLedger();
                 try
                 {
@@ -52,10 +52,17 @@ internal sealed partial class Probe
 
                     if (ending)
                     {
-                        Stop(target);
+                        if (expires) Stop(target);
                         Key(0x73, 0x12);
                         WaitFor("Screeny hidden, main HWND retained", "hidden", () =>
                             Owner(_window) == app.Id && !IsWindowVisible(_window) ? "hidden" : "not hidden");
+                        if (!expires)
+                        {
+                            Foreground(targetWindow, targetX, targetY);
+                            Thread.Sleep(6200);
+                            Expect("fixture has an open foreground visit at session end", targetWindow, GetForegroundWindow());
+                            Expect("unfinished visit is not committed", locked, ReadLedger());
+                        }
                     }
 
                     Expect("WM_QUERYENDSESSION vote", (nint)1, SessionMessage(0x0011, 0, 1000));
@@ -79,33 +86,43 @@ internal sealed partial class Probe
                     var confirmed = Task.Run(() =>
                     {
                         started.Set();
-                        return SessionMessage(0x0016, 1, 4500);
+                        var entered = Stopwatch.GetTimestamp();
+                        var result = SessionMessage(0x0016, 1, 4500);
+                        return (Result: result, Entered: entered, Returned: Stopwatch.GetTimestamp());
                     });
                     Expect("confirmed native message sender started", true, started.Wait(5000));
-                    var earlyReturn = confirmed.Wait(250);
-                    Snapshot atReturn;
-                    if (earlyReturn)
-                    {
-                        atReturn = ReadLedger();
-                        Release(hold);
-                    }
-                    else
-                    {
-                        Release(hold);
-                        confirmed.GetAwaiter().GetResult();
-                        atReturn = ReadLedger();
-                    }
-                    Expect("WM_ENDSESSION(TRUE) result", (nint)0, confirmed.GetAwaiter().GetResult());
-                    WaitFor("released lock permits the completed visit to save", "2:2", () =>
+                    var readWhileLocked = expires || confirmed.Wait(250);
+                    var readAfterReturn = readWhileLocked ? ReadReturnedState() : null;
+                    var unlockRequested = Stopwatch.GetTimestamp();
+                    Release(hold);
+                    readAfterReturn ??= ReadReturnedState();
+                    var (result, entered, returned) = confirmed.GetAwaiter().GetResult();
+                    var elapsed = Stopwatch.GetElapsedTime(entered, returned);
+                    var returnedBeforeUnlockRequest = returned < unlockRequested;
+                    var totalVisits = expires ? 1 : 3;
+
+                    Expect("WM_ENDSESSION(TRUE) result", (nint)0, result);
+                    WaitFor("SQLite recovers all fixture visits", $"{totalVisits}:{totalVisits}", () =>
                     {
                         var rows = ReadLedger();
                         return $"{rows.Visits}:{rows.Finished}";
                     }, 15000);
-                    Console.WriteLine($"ENDSESSION(TRUE): returned before release={earlyReturn}; " +
-                        $"finalized at return={atReturn.Finished}; ledger after unlock={ReadLedger().Finished}");
-                    Expect("seed remains intact at callback return", 1, atReturn.Seeds);
-                    Expect("database integrity at callback return", "ok", atReturn.Integrity);
-                    Expect("completed visits persisted before confirmed callback returned", 2, atReturn.Finished);
+                    Console.WriteLine($"ENDSESSION(TRUE): callback {elapsed.TotalMilliseconds:F0} ms; " +
+                        $"returned before unlock request={returnedBeforeUnlockRequest}; " +
+                        $"finalized at first read after return={readAfterReturn.Finished}; ledger after unlock={ReadLedger().Finished}");
+                    Expect("seed remains intact at callback return", 1, readAfterReturn.Seeds);
+                    Expect("database integrity at callback return", "ok", readAfterReturn.Integrity);
+                    Expect("callback returns before unlock only when the wait expires", expires, returnedBeforeUnlockRequest);
+                    Expect("completed and open visits saved within the available budget", expires ? 0 : totalVisits, readAfterReturn.Finished);
+
+                    if (expires && elapsed < TimeSpan.FromSeconds(2.5))
+                        throw new InvalidOperationException("The callback returned before the writer's three-second wait expired");
+
+                    Snapshot ReadReturnedState()
+                    {
+                        confirmed.GetAwaiter().GetResult();
+                        return ReadLedger();
+                    }
                 }
                 finally { Stop(hold); }
             }

@@ -42,8 +42,8 @@ internal sealed partial class Probe(Process app, string fixture, string db)
         var probe = new Probe(app, args[1], args[2]);
         try
         {
-            if (args is [_, _, _, "--session-end"])
-                probe.RunSessionEnd();
+            if (args is [_, _, _, "--session-end" or "--session-end-timeout"])
+                probe.RunSessionEnd(expires: args[3] == "--session-end-timeout");
             else
                 probe.Run();
             return 0;
