@@ -93,6 +93,12 @@ internal sealed class Probe(Process app)
             WaitFor("dashboard versus SQLite", expected, () =>
                 $"{Text(Id("DatePickerButton"))} | {Text(Id("DateDisplay"))} | {Text(Id("SummaryTitle"))} | " +
                 $"chart={Text(Id("ChartTimeValue"))} | summary={Text(Id("TotalScreenTime"))}", 15000);
+            var idle = report.IdleSeconds >= 5 ? FormatDuration(report.IdleSeconds) : "hidden";
+            WaitFor("Idle subtotal versus SQLite", idle, () =>
+            {
+                var value = Id("IdleTimeValue");
+                return Visible(value) ? Text(value) : "hidden";
+            });
 
             if (report.Ranked)
             {
@@ -106,7 +112,7 @@ internal sealed class Probe(Process app)
                     $"{Text(Id("MostUsedApp"))}, {Text(Id("MostUsedAppTime"))}");
                 Console.WriteLine($"PASS {_journey} ranking: {ordered}");
             }
-            Console.WriteLine($"PASS {_journey}: {expected}");
+            Console.WriteLine($"PASS {_journey}: {expected} | idle={idle}");
         }
     }
 
@@ -202,7 +208,7 @@ internal sealed class Probe(Process app)
         return time.Minutes > 0 ? $"{time.Minutes}m {time.Seconds}s" : $"{time.Seconds}s";
     }
 
-    private sealed record Report(string Label, string Start, string End, bool Ranked, int Seconds, AppTotal[] Apps);
+    private sealed record Report(string Label, string Start, string End, bool Ranked, int Seconds, int IdleSeconds, AppTotal[] Apps);
     private sealed record AppTotal(string Name, int Seconds);
 
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
