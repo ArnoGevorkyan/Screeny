@@ -130,8 +130,8 @@ internal sealed class Probe(Process app, string fixture, string db)
             Expect("foreign SQLite writer", "HOLD reserved",
                 output.Wait(10000) ? output.Result ?? "empty output" : "timed out");
             TrayCommand(1003, "Delete all data…");
-            WaitFor("Reset confirmation", "Erase all screen-time data?",
-                () => Named(ControlType.Text, "Erase all screen-time data?")?.Current.Name);
+            WaitFor("Reset confirmation", "Delete current usage history?",
+                () => Named(ControlType.Text, "Delete current usage history?")?.Current.Name);
             using var stop = new CancellationTokenSource();
             var heartbeat = Task.Run(() => MeasureHeartbeat(stop.Token));
             var timer = Stopwatch.StartNew();
@@ -139,7 +139,7 @@ internal sealed class Probe(Process app, string fixture, string db)
             {
                 Invoke(Named(ControlType.Button, "Delete"), "Delete");
                 WaitFor("Reset result title", "Deletion failed", () =>
-                    new[] { "Deletion failed", "Data deleted", "Error" }
+                    new[] { "Deletion failed", "Current usage history deleted", "Error" }
                         .FirstOrDefault(label => Named(ControlType.Text, label) is not null), 55000);
                 WaitFor("Reset result message", "Could not clear the database.",
                     () => Named(ControlType.Text, "Could not clear the database.")?.Current.Name);
@@ -165,6 +165,38 @@ internal sealed class Probe(Process app, string fixture, string db)
         Expect("Screeny process exit code", 0, app.ExitCode);
         Expect("ledger after tray Exit", saved, ReadLedger());
         Console.WriteLine($"PASS tray Exit: rows unchanged, integrity {saved.Integrity}");
+
+        _journey = "Reset current usage history";
+        using var resetApp = Process.Start(app.StartInfo)!;
+        try { new Probe(resetApp, fixture, db).ResetSuccessfully(); }
+        finally { Stop(resetApp); }
+    }
+
+    private void ResetSuccessfully()
+    {
+        _window = Window(app);
+        WaitFor("tracking status", "Active", Status, 30000);
+        Invoke(Id("TrackingStatusButton"), "Pause");
+        WaitFor("tracking status", "Paused", Status);
+
+        var backup = db + ".corrupt.20000101000000";
+        var sentinel = "Synthetic backup sentinel"u8.ToArray();
+        const string retainedFiles = "Screeny keeps backups and diagnostic logs.";
+        File.WriteAllBytes(backup, sentinel);
+        TrayCommand(1003, "Delete all data…");
+        WaitFor("Reset confirmation title", "Delete current usage history?",
+            () => Named(ControlType.Text, "Delete current usage history?")?.Current.Name);
+        WaitFor("Reset confirmation copy", retainedFiles, () => Named(ControlType.Text, retainedFiles)?.Current.Name);
+        Invoke(Named(ControlType.Button, "Delete"), "Delete");
+        WaitFor("Reset success title", "Current usage history deleted",
+            () => Named(ControlType.Text, "Current usage history deleted")?.Current.Name, 15000);
+        WaitFor("Reset success copy", retainedFiles, () => Named(ControlType.Text, retainedFiles)?.Current.Name);
+        var remaining = ReadLedger();
+        Expect("current ledger rows", 0, remaining.Rows);
+        Expect("current ledger integrity", "ok", remaining.Integrity);
+        Expect("retained backup bytes unchanged", true, File.ReadAllBytes(backup).SequenceEqual(sentinel));
+        Invoke(Named(ControlType.Button, "OK"), "OK");
+        Console.WriteLine("PASS Reset: both dialogs describe current usage history; ledger empty and backup unchanged");
     }
 
     private Process StartPython(string mode, bool hold = false) =>

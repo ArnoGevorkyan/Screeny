@@ -569,8 +569,8 @@ namespace ScreenTimeTracker
 
                 var res = await new ContentDialog
                 {
-                    Title = "Erase all screen-time data?",
-                    Content = "This permanently deletes every recorded session.",
+                    Title = "Delete current usage history?",
+                    Content = "Screeny keeps backups and diagnostic logs.",
                     PrimaryButtonText = "Delete",
                     CloseButtonText = "Cancel",
                     DefaultButton = ContentDialogButton.Close,
@@ -605,8 +605,8 @@ namespace ScreenTimeTracker
                         SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
                     }
 
-                    result.Title = ok ? "Data deleted" : "Deletion failed";
-                    result.Content = ok ? "All records were removed." : "Could not clear the database.";
+                    result.Title = ok ? "Current usage history deleted" : "Deletion failed";
+                    result.Content = ok ? "Screeny keeps backups and diagnostic logs." : "Could not clear the database.";
                 }
                 catch (Exception ex)
                 {
