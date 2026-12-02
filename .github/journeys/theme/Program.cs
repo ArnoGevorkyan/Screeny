@@ -109,13 +109,7 @@ internal sealed class Probe(Process app, string output)
         if (area.Width < 1008 || area.Height < 712 || GetDpiForWindow(_window) != 96 ||
             !SetWindowPos(_window, 0, area.X + 8, area.Y + 8, 1000, 704, 0x0004))
             throw new InvalidOperationException($"SCRE-136 pixel regions require 96 DPI and a 1000×704 window; working area is {area}.");
-        WaitFor("foreground Screeny window", () =>
-        {
-            if (app.HasExited)
-                throw new InvalidOperationException($"Screeny exited before foreground activation (exit code {app.ExitCode}).");
-            if (GetForegroundWindow() != _window) SetForegroundWindow(_window);
-            return GetForegroundWindow();
-        }, hwnd => hwnd == _window);
+        RestoreForeground();
         WaitFor("tracking starts", () => Text(Id("TrackingStatusText")), name => name == "Active", 30000);
         var tracking = Id("TrackingStatusButton")!;
         ((InvokePattern)tracking.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
@@ -180,6 +174,7 @@ internal sealed class Probe(Process app, string output)
 
     private void WaitForDashboard(string tag, Func<int, bool> ready)
     {
+        RestoreForeground();
         var pixel = WaitFor(tag + " rendered dashboard palette", () =>
         {
             using var bitmap = Capture();
@@ -291,6 +286,30 @@ internal sealed class Probe(Process app, string output)
             throw new InvalidOperationException($"Original Screeny window 0x{_window:x} is not in the foreground.");
     }
 
+    private void RestoreForeground()
+    {
+        WaitFor("foreground on the original Screeny window", () =>
+        {
+            if (app.HasExited)
+                throw new InvalidOperationException($"Screeny exited before foreground activation (exit code {app.ExitCode}).");
+            GetWindowThreadProcessId(_window, out var pid);
+            if (pid != app.Id)
+                throw new InvalidOperationException("Screeny's original window was replaced.");
+            if (GetForegroundWindow() == _window) return _window;
+            SetForegroundWindow(_window);
+            if (GetForegroundWindow() == _window || PickerOpen() || !GetWindowRect(_window, out var frame))
+                return GetForegroundWindow();
+            var point = new Point(frame.Left + 40, frame.Top + 45);
+            if (WindowFromPoint(point) == _window && SetCursorPos(point.X, point.Y) &&
+                WindowFromPoint(point) == _window)
+            {
+                mouse_event(2, 0, 0, 0, 0);
+                mouse_event(4, 0, 0, 0, 0);
+            }
+            return GetForegroundWindow();
+        }, hwnd => hwnd == _window);
+    }
+
     private static void ApplyTheme(RegistryKey key, bool light)
     {
         foreach (var name in LightSettings) key.SetValue(name, light ? 1 : 0, RegistryValueKind.DWord);
@@ -381,6 +400,9 @@ internal sealed class Probe(Process app, string output)
     [DllImport("user32.dll")] private static extern bool ShowWindow(nint window, int command);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out Rect rect);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, nuint extra);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, nuint extra);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint window, int attribute, out Rect rect, int size);
