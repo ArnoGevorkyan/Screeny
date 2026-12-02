@@ -1,0 +1,139 @@
+import hashlib
+import json
+import re
+import sqlite3
+import sys
+import tempfile
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+NAMES = {"trackersmokea", "trackersmokeb", "idle / away"}
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MICROSECOND = timedelta(microseconds=1)
+TICKS_PER_MS = 10_000
+TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.(\d{1,7}))?[+-]\d\d:\d\d")
+
+
+def ticks(text):
+    match = TIME.fullmatch(text)
+    if match is None:
+        raise ValueError()
+    fraction = (match[1] or "").ljust(7, "0")
+    return ((datetime.fromisoformat(text) - EPOCH) // MICROSECOND) * 10 + int(fraction[-1])
+
+
+def observe(path, expected):
+    if not path.is_file():
+        return "WAIT"
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", timeout=0.25, uri=True)) as db:
+            version, = db.execute("PRAGMA user_version").fetchone()
+            if version in (0, 1):
+                return "WAIT"
+            if version != 2:
+                return "FAIL Schema"
+            rows = db.execute("""SELECT id, date, process_name, app_name, start_time, end_time,
+                                 duration, is_focused, last_updated FROM app_usage ORDER BY id""").fetchall()
+    except sqlite3.Error as error:
+        primary = (getattr(error, "sqlite_errorcode", 0) or 0) & 255
+        return "WAIT" if primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "FAIL LedgerRead"
+
+    timeline = []
+    for _, day, name, _, start, end, duration, focused, _ in rows:
+        if end is None or focused != 0:
+            return f"FAIL PersistedOpen expected=end-and-unfocused found=end:{end!r},focused:{focused!r}"
+        if not isinstance(name, str) or not name.strip():
+            return "FAIL ProcessIdentity"
+        try:
+            s, e = ticks(start), ticks(end)
+        except (TypeError, ValueError, OverflowError):
+            return "FAIL MalformedTime"
+        if day != start[:10] or e <= s or type(duration) is not int or not 0 <= duration <= 86_400_000:
+            return "FAIL InvalidSlice"
+        if abs(duration - min((e - s) // TICKS_PER_MS, 86_400_000)) > 1:
+            return "FAIL InvalidDuration"
+        timeline.append((s, e, name.casefold()))
+
+    timeline.sort()
+    if any(cur[0] < prev[1] for prev, cur in zip(timeline, timeline[1:])):
+        return "FAIL Overlap"
+    screeny_from = ticks(expected["screenyFrom"]) if expected["screenyFrom"] is not None else None
+    observation_from = ticks(expected["observationFrom"])
+    visits = [item for item in timeline if (item[2] in NAMES and item[1] > observation_from) or
+              (item[2] == "screeny" and screeny_from is not None and item[0] >= screeny_from)]
+    for start, end, name in visits:
+        if start < observation_from:
+            return f"FAIL CrossedMeasurementStart expected=start>={observation_from} found={name}:{start}..{end}"
+    wanted = expected["visits"]
+    if len(visits) > len(wanted):
+        return f"FAIL ExtraOwnedSlice expected=count:{len(wanted)} found=count:{len(visits)}"
+    for row, visit in zip(visits, wanted):
+        start, end, name = row
+        if name != visit["Name"].casefold():
+            return f"FAIL WrongOwnedSequence expected={visit['Name']!r} found={name!r}"
+        if not (ticks(visit["Start"]["Min"]) <= start <= ticks(visit["Start"]["Max"]) and
+                ticks(visit["End"]["Min"]) <= end <= ticks(visit["End"]["Max"])):
+            return f"FAIL WrongOwnedTiming expected={visit!r} found=start:{start},end:{end}"
+    if len(visits) < len(wanted):
+        return "WAIT"
+    if any(cur[0] - prev[1] > 3000 * TICKS_PER_MS for prev, cur in zip(visits, visits[1:])):
+        return "FAIL OwnedGap"
+    return "OK " + hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def control(parent):
+    with tempfile.TemporaryDirectory(dir=parent) as directory:
+        path = Path(directory) / "probe-control.db"
+        a = "2026-11-30T09:00:00.0000001+00:00"
+        b = "2026-11-30T09:00:06.0000001+00:00"
+        c = "2026-11-30T09:00:12.0000001+00:00"
+        expected = {"observationFrom": a, "screenyFrom": None, "visits": [{"Name": "TrackerSmokeA",
+                    "Start": {"Min": a, "Max": a}, "End": {"Min": b, "Max": b}}]}
+        assert observe(path, expected) == "WAIT"
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""CREATE TABLE app_usage (id INTEGER PRIMARY KEY, date TEXT, process_name TEXT,
+                            app_name TEXT, start_time TEXT, end_time TEXT, duration INTEGER,
+                            is_focused INTEGER, last_updated TEXT); PRAGMA user_version=2;""")
+            assert observe(path, expected) == "WAIT"
+            db.execute("INSERT INTO app_usage VALUES (1,'2026-11-30','TrackerSmokeA','Synthetic',?,?,6000,0,NULL)", (a, b))
+            db.commit()
+            initial = observe(path, expected)
+            assert initial.startswith("OK ")
+            assert observe(path, expected) == initial
+            for end, name, start, duration, outcome in (
+                (None, "TrackerSmokeB", b, 6000, "FAIL PersistedOpen"),
+                (c, "TrackerSmokeB", "2026-11-30T09:00:06.0000000+00:00", 6000, "FAIL Overlap"),
+                (c, "TrackerSmokeB", b, 6000, "FAIL ExtraOwnedSlice"),
+                (c, "TrackerSmokeA", b, 0, "FAIL InvalidDuration"),
+                (c, "OtherSynthetic", b, 6000, "OK "),
+            ):
+                db.execute("INSERT INTO app_usage VALUES (2,'2026-11-30',?,'Synthetic',?,?,?,0,NULL)",
+                           (name, start, end, duration))
+                db.commit()
+                verdict = observe(path, expected)
+                assert verdict != initial and verdict.startswith(outcome), (outcome, verdict)
+                db.execute("DELETE FROM app_usage WHERE id=2")
+                db.commit()
+            expected["observationFrom"] = b
+            expected["visits"] = []
+            assert observe(path, expected) == initial
+            expected["observationFrom"] = "2026-11-30T09:00:05.0000001+00:00"
+            assert observe(path, expected).startswith("FAIL CrossedMeasurementStart ")
+            expected["observationFrom"] = a
+            expected["visits"] = [{"Name": "TrackerSmokeA", "Start": {"Min": a, "Max": a},
+                                  "End": {"Min": b, "Max": b}}]
+            bad_start = "2026-11-30T09:00:00.0000000+00:00"
+            expected["visits"][0]["Start"] = {"Min": bad_start, "Max": bad_start}
+            assert observe(path, expected).startswith("FAIL WrongOwnedTiming ")
+    print("CONTROL ledgerOracle=pass")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "control":
+        control(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == "observe":
+        print(observe(Path(sys.argv[2]), json.load(sys.stdin)))
+    else:
+        raise SystemExit(2)
