@@ -8,5 +8,6 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <Product>Screeny Tracking Fixture</Product>
   </PropertyGroup>
 </Project>

@@ -8,7 +8,7 @@ Screeny keeps your usage history and diagnostic logs on your device. It doesn't 
 
 While tracking is on, Screeny checks which app is in the foreground. For each period of use, it saves a record ID, the app's process name and display name, the date, start and end times, duration, whether the app had focus, and when the record was saved.
 
-Screeny reads window titles and executable paths while it runs. It uses titles to split sessions and paths to find app names and icons. It doesn't save titles, paths, process IDs, or window handles. A title change can start a new session, so the timing of that change can appear in your history.
+Screeny reads window titles and executable paths while it runs. It uses titles to split sessions and paths to find app names and icons. It looks up a display name in an executable only when its path starts with a drive letter that Windows identifies as local. It doesn't save titles, paths, process IDs, or window handles. A title change can start a new session, so the timing of that change can appear in your history.
 
 Screeny saves history in an SQLite database named `screentime.db`. Screeny doesn't encrypt it. SQLite can create journal files beside it. If Screeny finds the database corrupt, it renames it and keeps that copy. These files are in `%LOCALAPPDATA%\ScreenTimeTracker`. For the Microsoft Store version, Windows can store them in a private app data folder instead.
 
