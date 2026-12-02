@@ -44,6 +44,7 @@ namespace ScreenTimeTracker.Services
         private LedgerFileId? _ledgerFileId;
         private volatile bool _initializedSuccessfully = false;
         private bool _disposed = false;
+        internal bool HasDamagedHistory { get; }
 
         /// <summary>
         /// Initializes a new instance of the DatabaseService class.
@@ -69,20 +70,17 @@ namespace ScreenTimeTracker.Services
                 Debug.WriteLine($"Database path: {_dbPath}");
 
                 var databaseExists = DatabaseFileExists(_dbPath);
-                var hadSidecars = HasDatabaseSidecars();
-                var createDatabase = !databaseExists || IsDatabaseCorrupt();
-                if (createDatabase)
+                if (databaseExists && IsDatabaseCorrupt())
                 {
-                    if (hadSidecars || HasDatabaseSidecars())
-                        throw new IOException("Cannot replace or create a database while its journal files are present.");
-
-                    if (databaseExists)
-                    {
-                        var backupPath = _dbPath + ".corrupt." + DateTime.Now.ToString("yyyyMMddHHmmss");
-                        File.Move(_dbPath, backupPath);
-                        Debug.WriteLine($"Moved corrupted database to: {backupPath}");
-                    }
+                    HasDamagedHistory = true;
+                    _connection = new SqliteConnection();
+                    App.WriteToLog("Usage history database is damaged. The file was kept in place; usage cannot be saved.");
+                    return;
                 }
+
+                var createDatabase = !databaseExists;
+                if (createDatabase && HasDatabaseSidecars())
+                    throw new IOException("Cannot create a database while its journal files are present.");
 
                 var mode = createDatabase ? SqliteOpenMode.ReadWriteCreate : SqliteOpenMode.ReadWrite;
                 var connectionString = CreateConnectionString(_dbPath, mode, pooling: !createDatabase);

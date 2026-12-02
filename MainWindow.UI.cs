@@ -135,6 +135,8 @@ namespace ScreenTimeTracker
             HistoryStatus.Text = state switch
             {
                 HistoryState.Loading => "Loading history…",
+                HistoryState.Failed when _viewModel.PersistenceHealth == PersistenceHealthStatus.DamagedHistory
+                    => "Screeny kept your damaged history file. Quit Screeny before moving the file or restoring a backup.",
                 HistoryState.Failed => "Couldn’t load history. Choose the date again to retry.",
                 _ => string.Empty
             };
@@ -581,7 +583,8 @@ namespace ScreenTimeTracker
 
                 try
                 {
-                    if (_viewModel.PersistenceHealth != health)
+                    if (_viewModel.PersistenceHealth != health &&
+                        _viewModel.PersistenceHealth != PersistenceHealthStatus.DamagedHistory)
                     {
                         if (health == PersistenceHealthStatus.HistoryIncomplete)
                             App.WriteToLog("One or more finalized usage slices could not be saved.");

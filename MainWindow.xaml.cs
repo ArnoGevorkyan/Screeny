@@ -160,7 +160,8 @@ namespace ScreenTimeTracker
             _sliceWriter = new UsageSliceWriter(_databaseService, ReportPersistenceHealth);
             if (!_databaseService.IsDatabaseInitialized())
             {
-                _viewModel.PersistenceHealth = PersistenceHealthStatus.FatalIssue;
+                _viewModel.PersistenceHealth = _databaseService.HasDamagedHistory
+                    ? PersistenceHealthStatus.DamagedHistory : PersistenceHealthStatus.FatalIssue;
             }
             _trackingService = new WindowTrackingService();
 

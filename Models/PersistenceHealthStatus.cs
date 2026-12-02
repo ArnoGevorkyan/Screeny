@@ -5,6 +5,7 @@ namespace ScreenTimeTracker.Models
         Healthy,
         RetryableIssue,
         FatalIssue,
-        HistoryIncomplete
+        HistoryIncomplete,
+        DamagedHistory
     }
 }

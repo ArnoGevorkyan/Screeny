@@ -106,6 +106,7 @@ namespace ScreenTimeTracker
                     PersistenceHealthStatus.FatalIssue => $"{status} · Data issue",
                     PersistenceHealthStatus.RetryableIssue => $"{status} · Saving delayed",
                     PersistenceHealthStatus.HistoryIncomplete => $"{status} · Some usage not saved",
+                    PersistenceHealthStatus.DamagedHistory => $"{status} · History damaged; not saving",
                     _ => status
                 };
             }

@@ -179,6 +179,49 @@ public sealed class UsageLedgerTests : LedgerFixture
     }
 
     [TestMethod]
+    public void DatabaseService_DamagedPage_PreservesLedgerAndLogsFailure()
+    {
+        using (var db = OpenDatabase())
+        {
+            for (int i = 0; i < 2000; i++)
+                Assert.AreEqual(PersistenceResult.Saved,
+                    db.SaveSliceWithResult(CreateSlice($"App{i % 7}", Start.AddSeconds(i * 20), 10)));
+            Assert.HasCount(2000, db.GetRawRecordsForDateRange(Start, Start));
+        }
+        SqliteConnection.ClearAllPools();
+        using (var connection = new SqliteConnection($"Data Source={DatabasePath};Pooling=False"))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA journal_mode=DELETE;";
+            Assert.AreEqual("delete", command.ExecuteScalar());
+        }
+        byte[] damaged = File.ReadAllBytes(DatabasePath);
+        for (int i = 0; i < 64; i++)
+            damaged[damaged.Length - 2048 + i] ^= 0x5A;
+        File.WriteAllBytes(DatabasePath, damaged);
+
+        const string message = "Usage history database is damaged. The file was kept in place; usage cannot be saved.";
+        int before = Logged(message);
+        using (var reopened = new DatabaseService(DatabasePath))
+        {
+            Assert.IsFalse(reopened.IsDatabaseInitialized(), "A damaged ledger must not be replaced by an empty one.");
+            Assert.AreEqual(PersistenceResult.FatalFailure,
+                reopened.SaveSliceWithResult(CreateSlice("fixture-editor", Start, 8)));
+            Assert.IsFalse(reopened.WipeDatabase());
+        }
+        Assert.AreEqual(before + 1, Logged(message));
+        CollectionAssert.AreEqual(damaged, File.ReadAllBytes(DatabasePath));
+        Assert.IsEmpty(Directory.GetFiles(Path.GetDirectoryName(DatabasePath)!, "*.corrupt.*"));
+
+        using var readable = new SqliteConnection($"Data Source={DatabasePath};Mode=ReadOnly;Pooling=False");
+        readable.Open();
+        using var count = readable.CreateCommand();
+        count.CommandText = "SELECT count(*) FROM app_usage NOT INDEXED WHERE id < 1500;";
+        Assert.AreEqual(1499L, count.ExecuteScalar());
+    }
+
+    [TestMethod]
     public void SaveSliceWithResult_CorruptLedger_LogsFatalCause()
     {
         using var db = OpenDatabase();
