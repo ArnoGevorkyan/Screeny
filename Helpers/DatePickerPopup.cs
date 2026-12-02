@@ -2,7 +2,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Xaml.Media;
 using System;
 using System.Collections.Generic;
 
@@ -104,8 +103,7 @@ namespace ScreenTimeTracker.Helpers
             var resources = Application.Current.Resources;
             var root = new Grid
             {
-                Background = resources["ApplicationPageBackgroundThemeBrush"] as Brush,
-                BorderBrush = resources["CardStrokeColorDefaultBrush"] as Brush,
+                Style = (Style)resources["DatePickerSurfaceStyle"],
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(13.6, 16, 13.6, 16),
@@ -164,7 +162,7 @@ namespace ScreenTimeTracker.Helpers
             AutomationProperties.SetAutomationId(caption, "DatePickerCaption");
             var captionBorder = new Border
             {
-                Background = resources["CardBackgroundFillColorSecondaryBrush"] as Brush,
+                Style = (Style)resources["DatePickerCaptionSurfaceStyle"],
                 CornerRadius = new CornerRadius(4),
                 Padding = new Thickness(8),
                 Child = caption
