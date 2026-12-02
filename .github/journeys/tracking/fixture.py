@@ -54,9 +54,9 @@ def observe(path, expected):
             s, e = ticks(start), ticks(end)
         except (TypeError, ValueError, OverflowError):
             return "FAIL MalformedTime"
-        if day != start[:10] or e <= s or type(duration) is not int or not 0 <= duration <= 86_400_000:
+        if day != start[:10] or e <= s or type(duration) not in (int, float) or not 0 <= duration <= 86_400_000:
             return "FAIL InvalidSlice"
-        if abs(duration - min((e - s) // TICKS_PER_MS, 86_400_000)) > 1:
+        if round(duration * TICKS_PER_MS) != min(e - s, 86_400_000 * TICKS_PER_MS):
             return "FAIL InvalidDuration"
         timeline.append((s, e, name.casefold(), duration))
 
@@ -148,9 +148,20 @@ def control(parent):
             assert observe(path, expected).startswith("FAIL AppLabel ")
             db.execute("UPDATE app_usage SET app_name = ? WHERE id=1", (FIXTURE_LABEL,))
             db.commit()
+            fractional = "2026-11-30T09:00:06.0006004+00:00"
+            db.execute("UPDATE app_usage SET end_time=?, duration=6000.6003", (fractional,))
+            db.commit()
+            expected["visits"][0]["End"] = {"Min": fractional, "Max": fractional}
+            assert observe(path, expected).startswith("OK ")
+            db.execute("UPDATE app_usage SET duration=6000")
+            db.commit()
+            assert observe(path, expected) == "FAIL InvalidDuration"
+            db.execute("UPDATE app_usage SET end_time=?", (b,))
+            db.commit()
+            expected["visits"][0]["End"] = {"Min": b, "Max": b}
             for end, name, start, duration, outcome in (
                 (None, "TrackerSmokeB", b, 6000, "FAIL PersistedOpen"),
-                (c, "TrackerSmokeB", "2026-11-30T09:00:06.0000000+00:00", 6000, "FAIL Overlap"),
+                (c, "TrackerSmokeB", "2026-11-30T09:00:06.0000000+00:00", 6000.0001, "FAIL Overlap"),
                 (c, "TrackerSmokeB", b, 6000, "FAIL ExtraOwnedSlice"),
                 (c, "TrackerSmokeA", b, 0, "FAIL InvalidDuration"),
                 (c, "OtherSynthetic", b, 6000, "OK "),

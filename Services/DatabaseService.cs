@@ -451,7 +451,7 @@ namespace ScreenTimeTracker.Services
                 command.Parameters.AddWithValue("@ApplicationName", slice.ApplicationName);
                 command.Parameters.AddWithValue("@StartTime", key.Start);
                 command.Parameters.AddWithValue("@EndTime", key.End);
-                command.Parameters.AddWithValue("@Duration", (long)slice.Duration.TotalMilliseconds);
+                command.Parameters.AddWithValue("@Duration", slice.Duration.TotalMilliseconds);
                 command.Parameters.AddWithValue("@IsFocused", 0);
                 command.Parameters.AddWithValue("@LastUpdated", DateTime.UtcNow.ToString("o"));
 
@@ -720,14 +720,13 @@ namespace ScreenTimeTracker.Services
         private static TimeSpan ReadVisitDuration(SqliteDataReader reader, TimeSpan? span)
         {
             int ordinal = reader.GetOrdinal("duration");
-            long milliseconds = reader.IsDBNull(ordinal) ? 0 : reader.GetInt64(ordinal);
-            if (milliseconds <= AppUsageRecord.LegacyVisitLimit.TotalMilliseconds)
-                return TimeSpan.FromMilliseconds(milliseconds);
+            double milliseconds = reader.IsDBNull(ordinal) ? 0 : reader.GetDouble(ordinal);
+            if (milliseconds > AppUsageRecord.LegacyVisitLimit.TotalMilliseconds &&
+                !(milliseconds <= span?.TotalMilliseconds))
+                return AppUsageRecord.LegacyVisitLimit;
 
-            if (milliseconds <= span?.TotalMilliseconds)
-                return TimeSpan.FromMilliseconds(Math.Min(milliseconds, (long)UsageSlice.MaximumDuration.TotalMilliseconds));
-
-            return AppUsageRecord.LegacyVisitLimit;
+            return TimeSpan.FromTicks(checked((long)Math.Round(
+                Math.Min(milliseconds, UsageSlice.MaximumDuration.TotalMilliseconds) * TimeSpan.TicksPerMillisecond)));
         }
 
         private static (DateTimeOffset Start, DateTimeOffset End)? ReadCapturedInterval(
@@ -758,7 +757,7 @@ namespace ScreenTimeTracker.Services
 
             var rows = pending.DistinctBy(s => s.StorageKey)
                 .Select(s => new { date = s.StorageKey.Date, process = s.StorageKey.Process, app = s.ApplicationName,
-                    start = s.StorageKey.Start, end = s.StorageKey.End, duration = (long)s.Duration.TotalMilliseconds });
+                    start = s.StorageKey.Start, end = s.StorageKey.End, duration = s.Duration.TotalMilliseconds });
 
             command.Parameters.AddWithValue("$pendingRows", JsonSerializer.Serialize(rows));
             command.CommandText = """
