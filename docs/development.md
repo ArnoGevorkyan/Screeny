@@ -32,7 +32,7 @@ If you have the optional local project in the [ignored](../.gitignore) `ScreenTi
 
 [Journeys](../.github/workflows/journeys.yml) runs on pull requests to `master`, pushes to `master`, and nightly. To rerun it on demand, choose **Actions → Journeys → Run workflow** in GitHub. Both jobs run on every trigger.
 
-- **Desktop** launches the unsigned x64 app on a disposable Windows desktop. It checks startup, foreground visits, idle and Pause; Today, Yesterday, Last 7 days, This month, ranking, long visits, and both New York daylight-saving transitions; and save recovery, Reset under a SQLite write lock, and tray Exit.
+- **Desktop** launches the unsigned x64 app on a disposable Windows desktop. It checks startup, foreground visits, manual clock changes in both directions, idle, and Pause. It also checks date presets, ranking, long visits, both New York daylight saving transitions, save recovery, Reset under a SQLite write lock, and tray Exit.
 - **FAT32 and exFAT** checks recovery from a failed write on disposable volumes where Windows cannot return the ledger's file ID.
 
 The jobs use synthetic data. A failed check prints the journey and the expected and observed results. Desktop observations are kept for seven days.

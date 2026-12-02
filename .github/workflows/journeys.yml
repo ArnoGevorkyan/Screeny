@@ -54,7 +54,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/locking"
 
-      - name: Startup, foreground, idle and Pause
+      - name: Startup, foreground, clock changes, idle and Pause
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/tracking"
 
