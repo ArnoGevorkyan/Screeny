@@ -1,0 +1,357 @@
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows.Automation;
+using Forms = System.Windows.Forms;
+
+internal static class Probe
+{
+    private const string A = "TrackerSmokeA", B = "TrackerSmokeB", Idle = "Idle / Away";
+    private static string _stage = "preflight";
+
+    private sealed record Moment(DateTimeOffset Min, DateTimeOffset Max);
+    private sealed record Visit(string Name, Moment Start, Moment End);
+    private sealed record InputStamp(uint Tick, uint Age, DateTimeOffset At);
+    private sealed class Stop(string predicate) : Exception(predicate);
+    private sealed class TargetForm : Forms.Form
+    {
+        protected override bool ShowWithoutActivation => true;
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        if (args is ["--target"])
+        {
+            using var target = new TargetForm { Text = "Screeny synthetic foreground", TopMost = true };
+            Forms.Application.Run(target);
+            return 0;
+        }
+
+        var owned = new List<Process>();
+        var result = 1;
+        try
+        {
+            Need(args.Length == 6, "arguments");
+            Need(DateTime.Now.TimeOfDay < TimeSpan.FromHours(24) - TimeSpan.FromMinutes(9), "localDayBoundary");
+            SetProcessDpiAwarenessContext(new nint(-4));
+            Need(SetThreadExecutionState(0x80000003) != 0, "keepDesktopAwake");
+            Observe(args, owned);
+            result = 0;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"STOP phase={_stage} expected=success found={(ex is Stop ? ex.Message : ex.ToString())}");
+        }
+        finally
+        {
+            foreach (var p in owned.AsEnumerable().Reverse())
+            {
+                try
+                {
+                    if (!p.HasExited)
+                    {
+                        p.Kill();
+                        Need(p.WaitForExit(5000), "ownedExit");
+                    }
+                }
+                catch
+                {
+                    Console.WriteLine("STOP phase=cleanup expected=owned-process-exited found=cleanup-failure");
+                    result = 1;
+                }
+                finally { p.Dispose(); }
+            }
+            SetThreadExecutionState(0x80000000);
+        }
+        if (result == 0) Console.WriteLine("RESULT nativeTrackerSmoke=pass");
+        return result;
+    }
+
+    private static void Observe(string[] args, List<Process> owned)
+    {
+        var screen = Forms.Screen.PrimaryScreen!.WorkingArea;
+        Need(screen.Width >= 940 && screen.Height >= 650, "desktopGeometry");
+        var app = Start(args[0], owned);
+        var screeny = Window(app);
+        var appRect = Bounds(screeny);
+        Place(screeny, screen.Left + 8, screen.Top + 8, Math.Min(appRect.Width, screen.Width - 16),
+            Math.Min(appRect.Height, screen.Height - 16));
+        var neutral = new Point(Bounds(screeny).Left + 350, Bounds(screeny).Top + 45);
+        Click(screeny, app, neutral);
+        Wait(() => Status(screeny) == "Active", "activeScreeny", 20000);
+
+        var a = Start(args[1], owned, "--target");
+        var b = Start(args[2], owned, "--target");
+        Need(a.ProcessName == A && b.ProcessName == B, "fixtureProcessNames");
+        var aw = Window(a);
+        var bw = Window(b);
+        Place(aw, screen.Left + 40, screen.Top + 240, 290, 180);
+        Place(bw, screen.Left + 380, screen.Top + 240, 290, 180);
+        Click(screeny, app, neutral);
+        Need(SetWindowPos(aw, 0, 0, 0, 0, 0, 0x0013) && SetWindowPos(bw, 0, 0, 0, 0, 0, 0x0013),
+            "raiseOwnedTargetsWithoutActivation");
+        Need(Foreground(screeny, app), "fixtureOrderKeptScreenyForeground");
+
+        Hold(screeny, app, 2500);
+        Need(ReadInput().Age < 10000, "recentInputBeforeMeasurement");
+        var observationFrom = DateTimeOffset.UtcNow;
+        var visits = new List<Visit>();
+        DateTimeOffset? screenyFrom = null;
+        string Ledger(string phase)
+        {
+            _stage = phase;
+            var payload = JsonSerializer.Serialize(new { visits, screenyFrom, observationFrom });
+            string? digest = null;
+            Wait(() =>
+            {
+                var psi = new ProcessStartInfo(args[3])
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                foreach (var argument in new[] { "-I", "-B", args[4], "observe", args[5] })
+                    psi.ArgumentList.Add(argument);
+                using var reader = Process.Start(psi)!;
+                var stdout = reader.StandardOutput.ReadToEndAsync();
+                var stderr = reader.StandardError.ReadToEndAsync();
+                reader.StandardInput.Write(payload);
+                reader.StandardInput.Close();
+                if (!reader.WaitForExit(3000))
+                {
+                    reader.Kill();
+                    throw new Stop("ledgerReaderTimeout");
+                }
+                var line = stdout.GetAwaiter().GetResult().Trim();
+                _ = stderr.GetAwaiter().GetResult();
+                Need(reader.ExitCode == 0, "ledgerReaderFailed");
+                if (line == "WAIT") return false;
+                if (line.StartsWith("FAIL ", StringComparison.Ordinal))
+                    throw new Stop($"ledger expected=valid-finalized-rows found={line[5..]}");
+                Need(line.Length == 67 && line.StartsWith("OK ", StringComparison.Ordinal) &&
+                    line[3..].All(Uri.IsHexDigit), "ledgerProtocol");
+                digest = line[3..];
+                return true;
+            }, "durableRowsNotObserved", 9000);
+            Console.WriteLine($"LEDGER phase={phase} expectedVisits={visits.Count}");
+            return digest!;
+        }
+
+        Ledger("measurementStart");
+        _stage = "activeSwitches";
+        var firstA = Switch(aw, a);
+        Hold(aw, a, 6000);
+        Ledger("firstAOpen");
+        var firstB = Switch(bw, b);
+        visits.Add(new(A, firstA, firstB));
+        Ledger("firstAFinalized");
+        Hold(bw, b, 6000);
+        var longA = Switch(aw, a);
+        var lastInput = ReadInput();
+        Need(lastInput.Age < 1500, "idleAnchor");
+        visits.Add(new(B, firstB, longA));
+        Ledger("firstBFinalized");
+
+        _stage = "realIdle";
+        var nearCutoff = WaitIdle(aw, a, lastInput, 290000, 300000);
+        Ledger("activeBeforeCutoff");
+        _stage = "realIdle";
+        var afterCutoff = WaitIdle(aw, a, lastInput, 312000, 325000);
+        Console.WriteLine($"IDLE beforeMs={nearCutoff.Age} afterMs={afterCutoff.Age} sameInputTick=true ownedForeground=true");
+        var inputAt = afterCutoff.At.AddMilliseconds(-afterCutoff.Age);
+        var idleStart = new Moment(inputAt.AddMilliseconds(300750), inputAt.AddSeconds(309));
+        visits.Add(new(A, longA, idleStart));
+        Ledger("idleOpen");
+        Need(Foreground(aw, a) && ReadInput().Tick == lastInput.Tick, "inputBeforeReturn");
+
+        _stage = "inputReturn";
+        var returned = Click(aw, a, Center(Bounds(aw)));
+        var newInput = ReadInput();
+        Need(Foreground(aw, a) && newInput.Tick != lastInput.Tick && newInput.Age < 1500,
+            "inputReturnSameForeground");
+        Console.WriteLine($"INPUT returned=true sameForeground=true idleMs={newInput.Age}");
+        visits.Add(new(Idle, idleStart, returned));
+        Ledger("idleFinalized");
+        Hold(aw, a, 7000);
+        Ledger("returnedAOpen");
+
+        _stage = "postIdleSwitches";
+        var secondB = Switch(bw, b);
+        visits.Add(new(A, returned, secondB));
+        Ledger("returnedAFinalized");
+        Hold(bw, b, 6000);
+        Ledger("secondBOpen");
+
+        _stage = "pause";
+        var screenyActive = Switch(screeny, app, neutral);
+        screenyFrom = screenyActive.Min;
+        visits.Add(new(B, secondB, screenyActive));
+        Ledger("secondBFinalized");
+        Hold(screeny, app, 3500);
+        Ledger("screenyOpen");
+        _stage = "pause";
+        var button = Id(screeny, "TrackingStatusButton");
+        Need(button is not null && button.Current.ProcessId == app.Id && !button.Current.IsOffscreen &&
+            button.Current.IsEnabled && button.Current.Name == "Pause tracking", "pauseControl");
+        var bounds = button.Current.BoundingRectangle;
+        Need(!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0, "pauseBounds");
+        var paused = Click(screeny, app, new Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2)));
+        Wait(() => Foreground(screeny, app) && Status(screeny) == "Paused" &&
+            Id(screeny, "TrackingStatusButton")?.Current.Name == "Resume tracking", "pauseAcknowledged", 8000);
+        visits.Add(new("Screeny", screenyActive, paused));
+        var pauseSnapshot = Ledger("pauseFinalized");
+
+        _stage = "pausedSwitches";
+        Switch(aw, a);
+        Hold(aw, a, 7500);
+        Need(Ledger("pausedA") == pauseSnapshot, "pausedLedgerChanged");
+        Switch(bw, b);
+        Hold(bw, b, 7500);
+        Need(Ledger("pausedB") == pauseSnapshot, "pausedLedgerChanged");
+        Switch(screeny, app, neutral);
+        Hold(screeny, app, 2000);
+        Need(Ledger("pausedScreeny") == pauseSnapshot && Status(screeny) == "Paused", "pauseNotAuthoritative");
+    }
+
+    private static InputStamp WaitIdle(nint window, Process owner, InputStamp anchor, uint min, uint max)
+    {
+        InputStamp? stamp = null;
+        Wait(() =>
+        {
+            Need(Foreground(window, owner), "idleForegroundLost");
+            stamp = ReadInput();
+            Need(stamp.Tick == anchor.Tick && stamp.Age <= max, "idleInterruptedOrLate");
+            return stamp.Age >= min;
+        }, "idleTimeout", (int)max + 1000);
+        return stamp!;
+    }
+
+    private static InputStamp ReadInput()
+    {
+        var info = new LastInput { Size = (uint)Marshal.SizeOf<LastInput>() };
+        Need(GetLastInputInfo(ref info), "lastInputInfo");
+        return new(info.Time, unchecked((uint)Environment.TickCount - info.Time), DateTimeOffset.UtcNow);
+    }
+
+    private static Moment Switch(nint window, Process owner, Point? point = null)
+    {
+        Need(!Foreground(window, owner), "mustProduceForegroundEdge");
+        return Click(window, owner, point ?? Center(Bounds(window)));
+    }
+
+    private static Moment Click(nint window, Process owner, Point point)
+    {
+        Need(GetAncestor(WindowFromPoint(point), 2) == window && Owner(window) == owner.Id, "ownedHitTarget");
+        Need(SetCursorPos(point.X, point.Y) && GetAncestor(WindowFromPoint(point), 2) == window, "positionOwnedPointer");
+        var start = DateTimeOffset.UtcNow;
+        Input[] events = [new() { Mouse = new() { Flags = 0x0002 } }, new() { Mouse = new() { Flags = 0x0004 } }];
+        Need(SendInput(2, events, Marshal.SizeOf<Input>()) == 2, "sendPhysicalInput");
+        Wait(() => Foreground(window, owner), "foregroundHitNotDelivered", 3500);
+        return new(start, DateTimeOffset.UtcNow.AddSeconds(3));
+    }
+
+    private static void Hold(nint window, Process owner, int ms)
+    {
+        var elapsed = Stopwatch.StartNew();
+        while (elapsed.ElapsedMilliseconds < ms)
+        {
+            Need(Foreground(window, owner), "holdForegroundLost");
+            Thread.Sleep(100);
+        }
+        Need(Foreground(window, owner), "holdForegroundLost");
+    }
+
+    private static bool Foreground(nint window, Process owner) =>
+        GetForegroundWindow() == window && Owner(window) == owner.Id;
+
+    private static Process Start(string path, List<Process> owned, string? argument = null)
+    {
+        var fullPath = Path.GetFullPath(path);
+        var psi = new ProcessStartInfo(fullPath)
+        {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(fullPath)!
+        };
+        if (argument is not null) psi.ArgumentList.Add(argument);
+        var process = Process.Start(psi) ?? throw new Stop("launch");
+        owned.Add(process);
+        return process;
+    }
+
+    private static nint Window(Process process)
+    {
+        nint window = 0;
+        Wait(() =>
+        {
+            process.Refresh();
+            Need(!process.HasExited, "ownedProcessExited");
+            window = process.MainWindowHandle;
+            return window != 0 && Owner(window) == process.Id;
+        }, "ownedWindow", 30000);
+        return window;
+    }
+
+    private static AutomationElement? Id(nint window, string id) =>
+        AutomationElement.FromHandle(window).FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.AutomationIdProperty, id));
+
+    private static string? Status(nint window) => Id(window, "TrackingStatusText")?.Current.Name;
+
+    private static void Place(nint w, int x, int y, int width, int height) =>
+        Need(SetWindowPos(w, 0, x, y, width, height, 0x0014), "placeOwnedWindow");
+
+    private static Rectangle Bounds(nint w)
+    {
+        Need(GetWindowRect(w, out var r), "ownedBounds");
+        return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+    }
+
+    private static Point Center(Rectangle r) => new(r.Left + r.Width / 2, r.Top + r.Height / 2);
+
+    private static void Wait(Func<bool> test, string predicate, int ms)
+    {
+        var elapsed = Stopwatch.StartNew();
+        do
+        {
+            try { if (test()) return; }
+            catch (ElementNotAvailableException) { }
+            catch (COMException) { }
+            Thread.Sleep(100);
+        } while (elapsed.ElapsedMilliseconds < ms);
+        throw new Stop($"{predicate} expected=true found=false-or-timeout");
+    }
+
+    private static void Need([DoesNotReturnIf(false)] bool pass, string predicate)
+    {
+        if (!pass) throw new Stop($"{predicate} expected=true found=false");
+    }
+
+    private static uint Owner(nint w)
+    {
+        GetWindowThreadProcessId(w, out uint pid);
+        return pid;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct LastInput { public uint Size, Time; }
+    [StructLayout(LayoutKind.Sequential)] private struct MouseInput { public int X, Y; public uint Data, Flags, Time; public nint Extra; }
+    [StructLayout(LayoutKind.Explicit)] private struct Input
+    {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public MouseInput Mouse;
+    }
+
+    [DllImport("kernel32.dll")] private static extern uint SetThreadExecutionState(uint flags);
+    [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
+    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint w, out uint pid);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint w, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint w, nint after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
+    [DllImport("user32.dll")] private static extern nint GetAncestor(nint w, uint flags);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern bool GetLastInputInfo(ref LastInput info);
+    [DllImport("user32.dll")] private static extern uint SendInput(uint count, Input[] inputs, int size);
+}

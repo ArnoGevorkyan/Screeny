@@ -1,0 +1,74 @@
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+VISITS = [
+    (0, "JourneyEdit", "Journey Editor", "01:00", 1260),
+    (0, "JourneyWeb", "Journey Browser", "02:00", 420),
+    (0, "JourneyEdit", "Journey Editor", "03:00", 600),
+    (0, "JourneyWeb", "Journey Browser", "04:00", 3),
+    (0, "JourneyOpen", "Journey Open", "05:00", None),
+    (1, "JourneyRead", "Journey Reader", "00:10", 18 * 3600 + 23 * 60 + 17),
+    (1, "JourneyEdit", "Journey Editor", "19:00", 2100),
+    (3, "JourneyEdit", "Journey Editor", "10:00", 2700),
+    (6, "JourneyWeb", "Journey Browser", "09:00", 1500),
+    (7, "JourneyMail", "Journey Mail", "09:00", 3300),
+    (32, "JourneyOld", "Journey Old", "09:00", 9000),
+    (-1, "JourneyFuture", "Journey Future", "09:00", 7200),
+]
+
+
+def seed(db):
+    db.parent.mkdir(exist_ok=False)
+    today = date.today()
+    rows = []
+    for days_ago, process, name, time, seconds in VISITS:
+        day = today - timedelta(days=days_ago)
+        start = datetime.fromisoformat(f"{day}T{time}")
+        end = None if seconds is None else start + timedelta(seconds=seconds)
+        rows.append((str(day), process, name, start.isoformat(), end and end.isoformat(),
+                     60000 if seconds is None else seconds * 1000, int(end is None), (end or start).isoformat()))
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.execute("""CREATE TABLE app_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, process_name TEXT NOT NULL,
+            app_name TEXT, start_time TEXT NOT NULL, end_time TEXT, duration INTEGER,
+            is_focused INTEGER DEFAULT 0, last_updated TEXT)""")
+        connection.executemany("""INSERT INTO app_usage
+            (date, process_name, app_name, start_time, end_time, duration, is_focused, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+        connection.execute("PRAGMA user_version = 2")
+    print(f"Seeded {len(rows)} synthetic visits for local date {today}")
+
+
+def reports(db):
+    today = date.today()
+    yesterday = today - timedelta(days=1)
+    selections = [
+        ("Today", today, today, False),
+        ("Yesterday", yesterday, yesterday, False),
+        ("Last 7 days", today - timedelta(days=6), today, True),
+        ("This month", today.replace(day=1), today, True),
+    ]
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        for label, start, end, ranked in selections:
+            where = "WHERE end_time IS NOT NULL AND date BETWEEN ? AND ? AND process_name COLLATE NOCASE != 'Screeny'"
+            bounds = (str(start), str(end))
+            total, = connection.execute(f"SELECT sum(duration) FROM app_usage {where}", bounds).fetchone()
+            apps = connection.execute(f"""SELECT coalesce(app_name, process_name), sum(duration) AS ms
+                FROM app_usage {where} GROUP BY process_name COLLATE NOCASE
+                HAVING ms >= 5000 ORDER BY ms DESC, process_name COLLATE NOCASE""", bounds).fetchall()
+            yield dict(Label=label, Start=str(start), End=str(end), Ranked=ranked,
+                       Seconds=total // 1000, Apps=[dict(Name=name, Seconds=ms // 1000) for name, ms in apps])
+
+
+mode, path = sys.argv[1:]
+db = Path(path)
+if mode == "seed":
+    seed(db)
+elif mode == "reports":
+    print(json.dumps(list(reports(db))))
+else:
+    raise ValueError(f"Expected seed or reports, found {mode}")
