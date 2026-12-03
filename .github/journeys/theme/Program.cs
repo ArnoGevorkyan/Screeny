@@ -114,6 +114,7 @@ internal sealed class Probe(Process app, string output)
         var tracking = Id("TrackingStatusButton")!;
         ((InvokePattern)tracking.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
         WaitFor("tracking paused on synthetic history", () => Text(Id("TrackingStatusText")), name => name == "Paused");
+        WaitForNormalTheme("light-startup", light: true);
         OpenPicker();
         TabTo(Preset, byId: false);
         Key(Enter);
@@ -182,30 +183,46 @@ internal sealed class Probe(Process app, string output)
         }, ready);
         Console.WriteLine($"DASHBOARD {tag}: {Hex(pixel)} hwnd=0x{_window:x}");
         Thread.Sleep(1100);
+        MeasureCaptionButtons(tag);
+    }
+
+    private void MeasureCaptionButtons(string tag)
+    {
+        if (!GetWindowRect(_window, out var frame) || !SetCursorPos(frame.Left + 40, frame.Top + 45))
+            throw new InvalidOperationException("Could not move the pointer away from the caption buttons.");
+        using var bitmap = Capture();
+        bitmap.Save(Path.Combine(output, $"contrast-caption-buttons-{tag}.png"), ImageFormat.Png);
+        foreach (var (name, inset) in new[] { ("Minimize", 116), ("Maximize", 70), ("Close", 24) })
+            CheckContrast(bitmap, tag, name, new Rectangle(bitmap.Width - inset - 8, 2, 16, 14));
     }
 
     private void Measure(string tag, string frame, Rectangle crop)
     {
         using var bitmap = Capture();
         bitmap.Save(Path.Combine(output, $"contrast-{frame}-{tag}.png"), ImageFormat.Png);
+        var subject = frame == "dashboard" ? "chart axis" : "picker draft caption";
+        CheckContrast(bitmap, tag, $"{frame} {subject}", crop);
+    }
+
+    private void CheckContrast(Bitmap bitmap, string tag, string subject, Rectangle crop)
+    {
         var colors = Enumerable.Range(crop.Top, crop.Height).SelectMany(y =>
             Enumerable.Range(crop.Left, crop.Width).Select(x => bitmap.GetPixel(x, y).ToArgb()))
             .GroupBy(color => color).OrderByDescending(group => group.Count()).ToArray();
         var background = colors[0].Key;
         var foreground = colors.Skip(1).Where(group => group.Count() >= 4)
             .OrderByDescending(group => Math.Abs(Luminance(group.Key) - Luminance(background))).FirstOrDefault();
-        var subject = frame == "dashboard" ? "chart axis" : "picker draft caption";
         if (foreground is null)
         {
             _failures++;
-            Console.WriteLine($"FAIL {tag} {frame} {subject}: no repeated glyph color in {crop} on {Hex(background)}");
+            Console.WriteLine($"FAIL {tag} {subject}: no repeated glyph color in {crop} on {Hex(background)}");
             return;
         }
         var ratio = Contrast(foreground.Key, background);
         var passed = ratio >= MinimumContrast;
         if (!passed) _failures++;
         Console.WriteLine(FormattableString.Invariant(
-            $"{(passed ? "PASS" : "FAIL")} {tag} {frame} {subject}: {Hex(foreground.Key)} on {Hex(background)}, {ratio:F2}:1 (WCAG ≥{MinimumContrast}:1)"));
+            $"{(passed ? "PASS" : "FAIL")} {tag} {subject}: {Hex(foreground.Key)} on {Hex(background)}, {ratio:F2}:1 (WCAG ≥{MinimumContrast}:1)"));
     }
 
     private Bitmap Capture()
