@@ -91,6 +91,8 @@
                         Padding="12,4"
                         MinHeight="32"
                         Command="{Binding ToggleTrackingCommand}"
+                        AutomationProperties.Name="{Binding TrackingStatusText}"
+                        AutomationProperties.LiveSetting="Polite"
                         VerticalAlignment="Center">
                     <Button.Resources>
                         <!-- Slow pulse storyboard for dot (scale only) -->
