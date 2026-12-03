@@ -283,35 +283,34 @@
                         <Grid Grid.Row="4">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="100"/>
+                                <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="Most Used:" 
                                       Style="{ThemeResource BodyTextBlockStyle}"
                                       VerticalAlignment="Center"
                                       Grid.Column="0"/>
-                            <StackPanel Orientation="Horizontal" Grid.Column="1">
-                                <!-- App Icon -->
-                                <Grid Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,8,0">
-                                    <FontIcon x:Name="MostUsedPlaceholderIcon"
-                                              Glyph="&#xE700;"
-                                              FontSize="16"
-                                              HorizontalAlignment="Center"
-                                              VerticalAlignment="Center"/>
-                                    <Image x:Name="MostUsedAppIcon" Source="{Binding AppIcon}"
-                                           Width="20" Height="20" Stretch="Uniform"/>
-                                </Grid>
-                                <TextBlock x:Name="MostUsedApp" 
-                                          Text="None" 
-                                          Style="{ThemeResource BodyStrongTextBlockStyle}"
+                            <Grid Grid.Column="1" Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <FontIcon x:Name="MostUsedPlaceholderIcon"
+                                          Glyph="&#xE700;"
+                                          FontSize="16"
+                                          HorizontalAlignment="Center"
                                           VerticalAlignment="Center"/>
-                                <TextBlock Text=" " 
-                                          VerticalAlignment="Center"
-                                          Margin="4,0,0,0"/>
-                                <TextBlock x:Name="MostUsedAppTime" 
-                                          Text="0h 0m" 
-                                          Style="{ThemeResource BodyTextBlockStyle}"
-                                          VerticalAlignment="Center"/>
-                            </StackPanel>
+                                <Image x:Name="MostUsedAppIcon" Source="{Binding AppIcon}"
+                                       Width="20" Height="20" Stretch="Uniform"/>
+                            </Grid>
+                            <TextBlock x:Name="MostUsedApp" Grid.Column="2"
+                                       Text="None"
+                                       TextTrimming="CharacterEllipsis"
+                                       ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                                       Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                       VerticalAlignment="Center"/>
+                            <TextBlock x:Name="MostUsedAppTime" Grid.Column="3"
+                                       Text="0h 0m"
+                                       Margin="8,0,0,0"
+                                       Style="{ThemeResource BodyTextBlockStyle}"
+                                       VerticalAlignment="Center"/>
                         </Grid>
                         
                         <!-- Idle/Away Time -->
