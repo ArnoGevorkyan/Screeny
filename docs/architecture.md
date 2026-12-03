@@ -2,7 +2,7 @@
 
 ## Startup and tracking
 
-[App.xaml.cs](../App.xaml.cs) initializes SQLite and creates the window. A Windows startup launch can leave the window hidden, but [MainWindow.xaml.cs](../MainWindow.xaml.cs) still starts tracking and the notification area icon. [MainWindow.Logic.cs](../MainWindow.Logic.cs) combines the user's tracking choice with temporary pause reasons such as sleep and display off.
+[Program.cs](../Program.cs) recognizes startup from the packaged Windows startup task or an exact, case-insensitive `--startup`, `/startup`, or `-startup` argument. It uses the same decision whether or not another instance is running. [App.xaml.cs](../App.xaml.cs) initializes SQLite and shows the window on manual launches and on first run. A later startup launch can leave the window hidden, but [MainWindow.xaml.cs](../MainWindow.xaml.cs) still starts tracking and the notification area icon. [MainWindow.Logic.cs](../MainWindow.Logic.cs) combines the user's tracking choice with temporary pause reasons such as sleep and display off.
 
 [WindowTrackingService](../Services/WindowTrackingService.cs) observes the foreground window and owns the open usage record. It publishes snapshots for live display. When an interval ends, the tracker raises `UsageSliceFinalized` with a [UsageSlice](../Models/UsageSlice.cs).
 
