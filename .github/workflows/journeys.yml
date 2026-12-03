@@ -84,6 +84,7 @@ jobs:
             ${{ runner.temp }}/screeny-journeys/tracking/tracking.log
             ${{ runner.temp }}/screeny-journeys/reports/reports.txt
             ${{ runner.temp }}/screeny-journeys/reports/most-used.png
+            ${{ runner.temp }}/screeny-journeys/reports/last-7-days-picker.png
             ${{ runner.temp }}/screeny-journeys/locking/locking.txt
             ${{ runner.temp }}/screeny-journeys/session-end/locking.txt
             ${{ runner.temp }}/screeny-journeys/session-end-timeout/locking.txt

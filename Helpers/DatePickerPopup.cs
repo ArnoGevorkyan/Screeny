@@ -81,8 +81,10 @@ namespace ScreenTimeTracker.Helpers
                 if (calendar.MaxDate != today)
                     calendar.MaxDate = today;
                 calendar.SelectedDates.Clear();
-                if (_draft.End is null)
-                    calendar.SelectedDates.Add(date);
+                calendar.SelectionMode = _draft.End.HasValue
+                    ? CalendarViewSelectionMode.Multiple : CalendarViewSelectionMode.Single;
+                for (var day = _draft.Start; day <= (_draft.End ?? _draft.Start); day = day.AddDays(1))
+                    calendar.SelectedDates.Add(new DateTimeOffset(day));
                 calendar.SetDisplayDate(date);
             }
             finally
@@ -141,7 +143,6 @@ namespace ScreenTimeTracker.Helpers
 
             var calendar = new CalendarView
             {
-                SelectionMode = CalendarViewSelectionMode.Single,
                 FirstDayOfWeek = Windows.Globalization.DayOfWeek.Monday,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
@@ -245,11 +246,34 @@ namespace ScreenTimeTracker.Helpers
 
         private void CalendarSelectedDatesChanged(CalendarView sender, CalendarViewSelectedDatesChangedEventArgs args)
         {
-            if (args.AddedDates.Count == 0 || _view is not { } view)
+            if (_view is not { } view)
                 return;
 
-            _draft = new Selection(args.AddedDates[0].Date);
+            var wasRange = _draft.End.HasValue;
+            DateTimeOffset date;
+            if (args.AddedDates.Count > 0)
+                date = args.AddedDates[0];
+            else if (wasRange && args.RemovedDates.Count == 1)
+                date = args.RemovedDates[0];
+            else
+                return;
+
+            _draft = new Selection(date.Date);
             _draftPreset = null;
+            if (wasRange)
+            {
+                sender.SelectedDatesChanged -= CalendarSelectedDatesChanged;
+                try
+                {
+                    sender.SelectedDates.Clear();
+                    sender.SelectionMode = CalendarViewSelectionMode.Single;
+                    sender.SelectedDates.Add(date);
+                }
+                finally
+                {
+                    sender.SelectedDatesChanged += CalendarSelectedDatesChanged;
+                }
+            }
             RenderSelection(view.Caption);
         }
 
