@@ -5,11 +5,14 @@ from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+BROWSER = ("Journey Browser — International Research and Translation Workspace — "
+           "Regional Publications, Reference Collections and Accessibility Review")
+
 VISITS = [
     (0, "JourneyEdit", "Journey Editor", "01:00", 1260.0006),
-    (0, "JourneyWeb", "Journey Browser", "02:00", 420),
+    (0, "JourneyWeb", BROWSER, "02:00", 420),
     (0, "JourneyEdit", "Journey Editor", "03:00", 599.9994),
-    (0, "JourneyWeb", "Journey Browser", "04:00", 3),
+    (0, "JourneyWeb", BROWSER, "04:00", 3),
     (0, "JourneyOpen", "Journey Open", "05:00", None),
     (0, "IdleWorkshop", "Idle Workshop", "05:10", 7),
     (1, "JourneyRead", "Journey Reader", "00:10", 18 * 3600 + 23 * 60 + 17),
@@ -18,7 +21,7 @@ VISITS = [
     (1, "Idle / Away", "Idle / Away", "20:10", 7),
     (1, "iDlE / aWaY", "Idle / Away", "20:20", 6),
     (3, "JourneyEdit", "Journey Editor", "10:00", 2700),
-    (6, "JourneyWeb", "Journey Browser", "09:00", 1500),
+    (6, "JourneyWeb", BROWSER, "09:00", 1500),
     (7, "JourneyMail", "Journey Mail", "09:00", 3300),
     (29, "JourneyThirty", "Journey Thirtieth", "09:00", 780),
     (32, "JourneyOld", "Journey Old", "09:00", 9000),

@@ -29,7 +29,7 @@ internal sealed class Probe(Process app)
         var probe = new Probe(app);
         try
         {
-            probe.Run(args[1], args[2]);
+            probe.Run(args[1], args[2], args[3]);
             return 0;
         }
         catch (Exception ex)
@@ -48,7 +48,7 @@ internal sealed class Probe(Process app)
         }
     }
 
-    private void Run(string fixture, string db)
+    private void Run(string fixture, string db, string output)
     {
         WaitFor("Screeny window", "an owned native window", () =>
         {
@@ -104,6 +104,8 @@ internal sealed class Probe(Process app)
                 Console.WriteLine($"PASS {_journey} ranking: {ordered}");
             }
             Console.WriteLine($"PASS {_journey}: {expected} | idle={idle}");
+            if (report.Label == "Today")
+                CheckAppListLayout(report, area, output);
         }
 
         foreach (var range in reports.Where(report => report.Label is "Last 7 days" or "Last 30 days"))
@@ -133,6 +135,76 @@ internal sealed class Probe(Process app)
                 ? duration + "m" : "not exposed";
             return $"midnight={Bucket(@"\b(?:12\s*AM|00:00|midnight)\b", "50")} | 7 PM={Bucket(@"\b(?:7\s*PM|19:00)\b", "35")}";
         }
+    }
+
+    private void CheckAppListLayout(Report today, Rectangle area, string output)
+    {
+        var shortApp = today.Apps[0];
+        var longApp = today.Apps[1];
+        foreach (var width in new[] { 1000, 600 })
+        {
+            _journey = $"ARN-243 app list at {width}px";
+            if (!SetWindowPos(_window, 0, area.X + 8, area.Y + 8, width, area.Height - 16, 0x0004))
+                throw new InvalidOperationException($"could not resize Screeny: Win32 error {Marshal.GetLastWin32Error()}");
+
+            var dashboard = Id("HistoryDashboard")!;
+            if (dashboard.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern) &&
+                ((ScrollPattern)pattern).Current.VerticallyScrollable)
+                ((ScrollPattern)pattern).SetScrollPercent(ScrollPattern.NoScroll, 100);
+
+            var viewport = dashboard.Current.BoundingRectangle;
+            var list = Id("UsageListView")!;
+            var measured = "";
+            try
+            {
+                WaitFor("visible app list with space and aligned durations", "pass", () =>
+                {
+                    var column = Bounds("Duration");
+                    var name = Bounds(longApp.Name);
+                    var longTime = Bounds(FormatDuration(longApp.Seconds));
+                    var shortTime = Bounds(FormatDuration(shortApp.Seconds));
+                    if (column.IsEmpty || name.IsEmpty || longTime.IsEmpty || shortTime.IsEmpty)
+                        return $"missing header or row: header={column}, name={name}, long duration={longTime}, short duration={shortTime}";
+
+                    var listBounds = list.Current.BoundingRectangle;
+                    var trailing = listBounds.Right - longTime.Left;
+                    var gap = longTime.Left - name.Right;
+                    var alignment = Math.Max(Math.Abs(column.Left - longTime.Left), Math.Abs(shortTime.Left - longTime.Left));
+                    measured = FormattableString.Invariant($"list={listBounds.Width:F0}px, duration inset={trailing:F0}px, name gap={gap:F0}px, alignment error={alignment:F0}px");
+                    return trailing <= listBounds.Width / 4 && gap >= 8 && alignment <= 1 ? "pass" : measured;
+                });
+                Console.WriteLine($"PASS {_journey}: {measured}");
+            }
+            finally
+            {
+                var visible = System.Windows.Rect.Intersect(list.Current.BoundingRectangle, viewport);
+                if (GetForegroundWindow() != _window || visible.IsEmpty)
+                    throw new InvalidOperationException("could not capture the visible Screeny app list");
+                var crop = new Rectangle((int)Math.Ceiling(visible.X), (int)Math.Ceiling(visible.Y),
+                    (int)Math.Floor(visible.Width) - 1, (int)Math.Floor(visible.Height) - 1);
+                if (!area.Contains(crop))
+                    throw new InvalidOperationException("could not capture the visible Screeny app list");
+                using var image = new Bitmap(crop.Width, crop.Height);
+                using var graphics = Graphics.FromImage(image);
+                graphics.CopyFromScreen(crop.Location, Point.Empty, crop.Size);
+                image.Save(Path.Combine(output, $"app-list-{width}.png"), System.Drawing.Imaging.ImageFormat.Png);
+            }
+
+            System.Windows.Rect Bounds(string text)
+            {
+                var element = list.FindFirst(TreeScope.Descendants, new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, text),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)));
+                var rect = element?.Current.BoundingRectangle ?? System.Windows.Rect.Empty;
+                return Visible(element) && viewport.Contains(rect) ? rect : System.Windows.Rect.Empty;
+            }
+        }
+
+        if (!SetWindowPos(_window, 0, area.X + 8, area.Y + 8, 1000, area.Height - 16, 0x0004))
+            throw new InvalidOperationException($"could not restore Screeny width: Win32 error {Marshal.GetLastWin32Error()}");
+        if (Id("HistoryDashboard")?.TryGetCurrentPattern(ScrollPattern.Pattern, out var reset) == true &&
+            ((ScrollPattern)reset).Current.VerticallyScrollable)
+            ((ScrollPattern)reset).SetScrollPercent(ScrollPattern.NoScroll, 0);
     }
 
     private void SelectPreset(string label)

@@ -27,8 +27,8 @@ try {
     python -I -B $fixture seed $db
     if ($LASTEXITCODE -ne 0) { throw "Dashboard reports: expected synthetic ledger creation, found exit $LASTEXITCODE" }
     New-Item -ItemType Directory -Path $Output -Force | Out-Null
-    dotnet "$PSScriptRoot/bin/Release/net10.0-windows/Probe.dll" $App $fixture $db 2>&1 | Tee-Object -FilePath "$Output/reports.txt"
-    if ($LASTEXITCODE -ne 0) { throw "Dashboard reports: expected presets, the long visit, and first-day Cancel/Done to match SQLite, found probe exit $LASTEXITCODE" }
+    dotnet "$PSScriptRoot/bin/Release/net10.0-windows/Probe.dll" $App $fixture $db $Output 2>&1 | Tee-Object -FilePath "$Output/reports.txt"
+    if ($LASTEXITCODE -ne 0) { throw "Dashboard reports: found probe exit $LASTEXITCODE. See reports.txt for the failed check." }
     if ((Get-Date).Date -ne $day) { throw "Dashboard reports: expected local date $day, found $((Get-Date).Date)" }
 } finally {
     if ($started -and (Test-Path -LiteralPath $profileDir) -and -not (Get-Process Screeny -ErrorAction SilentlyContinue)) {

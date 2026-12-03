@@ -91,6 +91,7 @@ jobs:
             ${{ runner.temp }}/screeny-journeys/corruption/corruption.png
             ${{ runner.temp }}/screeny-journeys/theme/theme.txt
             ${{ runner.temp }}/screeny-journeys/theme/*.png
+            ${{ runner.temp }}/screeny-journeys/reports/app-list-*.png
           retention-days: 7
           if-no-files-found: ignore
 
