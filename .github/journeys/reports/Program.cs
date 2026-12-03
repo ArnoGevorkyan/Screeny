@@ -330,12 +330,12 @@ internal sealed class Probe(Process app)
             var firstPosition = Position(cell!);
             var days = cells.OrderBy(Position)
                 .Select(day => (Cell: day, Date: date.AddDays(Position(day) - firstPosition))).ToArray();
-            var expected = days.Where(day => day.Date >= date && day.Date <= end).Select(day => day.Date);
+            var expectedDates = days.Where(day => day.Date >= date && day.Date <= end).Select(day => day.Date);
             var selected = days.Where(day => IsSelected(day.Cell)).Select(day => day.Date);
             string Dates(IEnumerable<DateOnly> dates) => string.Join(", ", dates.Select(day => day.ToString("yyyy-MM-dd", culture)));
             if (range.Label == "Last 7 days") CapturePicker(output);
-            if (Dates(selected) != Dates(expected))
-                throw new InvalidOperationException($"native calendar selection: expected [{Dates(expected)}], found [{Dates(selected)}]");
+            if (Dates(selected) != Dates(expectedDates))
+                throw new InvalidOperationException($"native calendar selection: expected [{Dates(expectedDates)}], found [{Dates(selected)}]");
             Console.WriteLine($"PASS {range.Label} visible native selection: {Dates(selected)}");
         }
 
