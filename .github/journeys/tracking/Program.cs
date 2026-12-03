@@ -113,6 +113,8 @@ internal static class Probe
         var trackingToggle = (InvokePattern)Id(screeny, "TrackingStatusButton")!.GetCurrentPattern(InvokePattern.Pattern);
         trackingToggle.Invoke();
         Wait(() => Status(screeny) == "Paused", "pauseBeforeFixtureSetup", 8000);
+        if (args.Length == 9)
+            SelectIndividualVisits(screeny);
 
         var a = Start(args[1], owned, "--target");
         var b = Start(args[2], owned, args.Length == 6 ? "--playing-target" : "--target");
@@ -345,6 +347,35 @@ internal static class Probe
             Console.WriteLine(line);
             return true;
         }, "clockLedgerTimeout", 12000);
+    }
+
+    private static void SelectIndividualVisits(nint screeny)
+    {
+        _stage = "selectIndividualVisits";
+        var window = AutomationElement.FromHandle(screeny);
+        AutomationElement? Find(string name, ControlType type) => window.FindFirst(TreeScope.Descendants,
+            new AndCondition(new PropertyCondition(AutomationElement.NameProperty, name),
+                new PropertyCondition(AutomationElement.ControlTypeProperty, type)));
+        ((InvokePattern)Id(screeny, "DatePickerButton")!.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        Wait(() =>
+        {
+            if (Find("Last 7 days", ControlType.Button) is not { Current.IsOffscreen: false } preset) return false;
+            ((InvokePattern)preset.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+            return true;
+        }, "lastSevenDaysPreset", 5000);
+        Wait(() => Id(screeny, "RangeListMode") is { Current.IsOffscreen: false }, "rangeListMode", 5000);
+        var mode = Id(screeny, "RangeListMode")!;
+        var dropdown = (ExpandCollapsePattern)mode.GetCurrentPattern(ExpandCollapsePattern.Pattern);
+        dropdown.Expand();
+        Wait(() =>
+        {
+            if (Find("Individual visits", ControlType.ListItem) is not { Current.IsOffscreen: false } option) return false;
+            ((SelectionItemPattern)option.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
+            return true;
+        }, "individualVisitsOption", 5000);
+        Wait(() => ((SelectionPattern)mode.GetCurrentPattern(SelectionPattern.Pattern)).Current.GetSelection()
+            .SingleOrDefault()?.Current.Name == "Individual visits", "individualVisitsSelected", 5000);
+        if (dropdown.Current.ExpandCollapseState == ExpandCollapseState.Expanded) dropdown.Collapse();
     }
 
     private static int WaitForLiveRow(nint screeny, Process owner)
