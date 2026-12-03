@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 using Screen = System.Windows.Forms.Screen;
@@ -112,6 +113,22 @@ internal sealed class Probe(Process app)
             CheckPresetFirstDay(range, first, "Done", keyboard: true);
             CheckPresetFirstDay(range, first, "Cancel", keyboard: false);
         }
+
+        _journey = "ARN-237 hourly chart accessibility";
+        SelectPreset("Yesterday");
+        CheckDashboard(reports.Single(report => report.Label == "Yesterday"), "Yesterday");
+        WaitFor("hourly usage exposed to assistive technology", "midnight=50m | 7 PM=35m", () =>
+        {
+            var dashboard = AutomationElement.FromHandle(_window);
+            var descriptions = dashboard.FindAll(TreeScope.Descendants, Condition.TrueCondition)
+                .Cast<AutomationElement>().Where(Visible)
+                .Select(element => $"{Text(element)} {element.Current.HelpText} {element.Current.ItemStatus}").ToArray();
+            string Bucket(string hour, string duration) => descriptions.Any(description =>
+                Regex.IsMatch(description, $@"{hour}[^\d\r\n]{{0,16}}{duration}\s*(?:m\b|min)", RegexOptions.IgnoreCase))
+                ? duration + "m" : "not exposed";
+            return $"midnight={Bucket(@"\b(?:12\s*AM|00:00|midnight)\b", "50")} | 7 PM={Bucket(@"\b(?:7\s*PM|19:00)\b", "35")}";
+        });
+        Console.WriteLine($"PASS {_journey}: midnight=50m | 7 PM=35m");
     }
 
     private void SelectPreset(string label)
