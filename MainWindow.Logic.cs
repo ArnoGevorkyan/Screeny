@@ -210,7 +210,6 @@ namespace ScreenTimeTracker
                 else
                 {
                     _updateTimer.Stop();
-                    foreach (var record in _usageRecords) record.SetFocus(false);
                 }
 
                 _viewModel.IsTracking = isTracking;
@@ -296,10 +295,7 @@ namespace ScreenTimeTracker
                 foreach (var record in records.Where(r => !isRange || (DashboardUsage.IsListed(r) && (r.Id == 0 || r.EndTime.HasValue))).OrderByDescending(r => r.Duration))
                 {
                     if (isRange && record.Id == 0 && record.IsFocused)
-                    {
                         record.EndTime = null;
-                        record.SetFocus(true);
-                    }
                     record.LoadAppIconIfNeeded();
                     _usageRecords.Add(record);
                 }

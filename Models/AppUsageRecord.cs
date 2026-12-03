@@ -84,8 +84,6 @@ namespace ScreenTimeTracker.Models
         }
 
         internal TimeSpan _accumulatedDuration = TimeSpan.Zero;
-        private DateTime _lastFocusTime;
-        private bool _durationIsSnapshot;
         internal bool IsAggregate { get; init; }
         internal List<StoredUsageSliceKey>? PendingReportKeys { get; set; }
         internal static readonly TimeSpan LegacyVisitLimit = TimeSpan.FromHours(16);
@@ -94,23 +92,8 @@ namespace ScreenTimeTracker.Models
         {
             get
             {
-                var baseDuration = _accumulatedDuration;
-                if (IsFocused && !_durationIsSnapshot)
-                {
-                    var currentTime = DateTime.Now;
-                    var focusedDuration = currentTime - _lastFocusTime;
-                    
-                    // Cap single session duration at 8 hours (reasonable maximum for continuous use)
-                    if (focusedDuration.TotalHours > 8)
-                    {
-                        focusedDuration = TimeSpan.FromHours(8);
-                    }
-                    
-                    baseDuration += focusedDuration;
-                }
-                
                 var limit = Id > 0 && EndTime == null ? LegacyVisitLimit : UsageSlice.MaximumDuration;
-                return IsAggregate || baseDuration <= limit ? baseDuration : limit;
+                return IsAggregate || _accumulatedDuration <= limit ? _accumulatedDuration : limit;
             }
         }
 
@@ -148,48 +131,6 @@ namespace ScreenTimeTracker.Models
         }
 
 
-        public void SetFocus(bool isFocused)
-        {
-            _durationIsSnapshot = false;
-
-            if (IsFocused != isFocused)
-            {
-             if (isFocused)
-                {
-                    _lastFocusTime = DateTime.Now;
-                }
-                else
-                {
-                    // Accumulate the time spent focused
-                    var currentTime = DateTime.Now;
-                    var focusedDuration = currentTime - _lastFocusTime;
-                    
-                    // Only accumulate if duration is reasonable (less than 1 day)
-                    if (focusedDuration.TotalDays < 1 && focusedDuration.TotalSeconds > 0)
-                    {
-                        _accumulatedDuration += focusedDuration;
-                    }
-                }
-                
-                IsFocused = isFocused;
-                NotifyPropertyChanged(nameof(IsFocused));
-                NotifyPropertyChanged(nameof(Duration));
-                NotifyPropertyChanged(nameof(FormattedDuration));
-            }
-        }
-
-        /// <summary>
-        /// Freezes live accumulation when the user is idle by anchoring <see cref="_lastFocusTime"/> to <paramref name="timestamp"/>.
-        /// This prevents the Duration getter from adding idle seconds.
-        /// </summary>
-        /// <param name="timestamp">Current time when idle was detected.</param>
-        internal void SetIdleAnchor(DateTime timestamp)
-        {
-            _lastFocusTime = timestamp;
-            NotifyPropertyChanged(nameof(Duration));
-            NotifyPropertyChanged(nameof(FormattedDuration));
-        }
-
         internal AppUsageRecord CreateSnapshot(TimeSpan? elapsed = null)
         {
             return new AppUsageRecord
@@ -207,9 +148,7 @@ namespace ScreenTimeTracker.Models
                 EndTime = EndTime,
                 CapturedInterval = CapturedInterval,
                 _accumulatedDuration = elapsed ?? Duration,
-                IsAggregate = IsAggregate,
-                _lastFocusTime = DateTime.Now,
-                _durationIsSnapshot = true
+                IsAggregate = IsAggregate
             };
         }
 

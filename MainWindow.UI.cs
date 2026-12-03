@@ -284,8 +284,6 @@ namespace ScreenTimeTracker
                 _tickCount++;
                 if (CanRefreshHistory)
                 {
-                    if (_trackingService.IsTracking) DoLiveUpdates();
-
                     int chartRefreshInterval = _viewModel.IsDateRangeSelected && _trackingService.IsTracking ? 10 : 5;
                     if (_tickCount % chartRefreshInterval == 0 && _isChartDirty) DoChartRefresh();
 
@@ -298,16 +296,6 @@ namespace ScreenTimeTracker
             {
                 App.LogException("Updating the dashboard timer failed", ex);
             }
-        }
-
-        private void DoLiveUpdates()
-        {
-            var (start, end) = GetCurrentViewDateRange();
-            var today = DateTime.Today;
-            if (today < start || today > end) return;
-
-            _usageRecords.FirstOrDefault(r => r.IsFocused)?.RaiseDurationChanged();
-            if (_tickCount % 15 == 0) _isChartDirty = true;
         }
 
         private bool CanRefreshAfterDrain => !_exitCommitted &&
@@ -521,35 +509,26 @@ namespace ScreenTimeTracker
             {
                 foreach (var row in _usageRecords)
                     if (row.IsFocused && !ReferenceEquals(row, existing))
-                        row.SetFocus(false);
+                        row.IsFocused = false;
             }
 
             if (existing == null && DashboardUsage.IsListed(record))
             {
                 record.IsFocused = isFocused;
-                if (isFocused) record.SetFocus(true);
                 record.LoadAppIconIfNeeded();
                 _usageRecords.Add(record);
             }
             else if (existing != null)
             {
-                if (!isFocused && existing.IsFocused) existing.SetFocus(false);
+                var oldDuration = existing.Duration;
+                contributes |= record.EndTime.HasValue &&
+                    (oldDuration != record.Duration || existing.EndTime != record.EndTime);
+                existing._accumulatedDuration = record.Duration;
+                existing.EndTime = record.EndTime;
 
-                if (existing.StartTime == record.StartTime && record.EndTime.HasValue)
-                {
-                    contributes |= existing.Duration != record.Duration || existing.EndTime != record.EndTime;
-                    existing._accumulatedDuration = record.Duration;
-                    existing.EndTime = record.EndTime;
-                }
-                else if (!existing.IsFocused && record.Duration > existing.Duration)
-                {
-                    contributes = true;
-                    existing._accumulatedDuration = record.Duration;
-                }
-
-                if (isFocused && !existing.IsFocused) existing.SetFocus(true);
+                existing.IsFocused = isFocused;
                 if (isFocused) existing.LoadAppIconIfNeeded(record);
-                existing.RaiseDurationChanged();
+                if (existing.Duration != oldDuration) existing.RaiseDurationChanged();
             }
 
             if (!record.EndTime.HasValue && contributes)

@@ -82,7 +82,7 @@ try {
             $stoppedClockServices.Add($name)
         }
     }
-    foreach ($step in @('-2', '2', 'tracking')) {
+    foreach ($step in @('-2', '2', 'tracking', 'zone')) {
         $stage = $step
         if ((Test-Path -LiteralPath $profile) -or
             (Get-Process Screeny, TrackerSmokeA, TrackerSmokeB -ErrorAction SilentlyContinue)) {
@@ -92,6 +92,8 @@ try {
         $createdProfile = $true
         if ($step -eq 'tracking') {
             & $probe @probeArgs
+        } elseif ($step -eq 'zone') {
+            & $probe @probeArgs zone
         } else {
             $utc = [datetime]::UtcNow
             $elapsed = [Diagnostics.Stopwatch]::StartNew()
