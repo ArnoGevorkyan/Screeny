@@ -10,7 +10,7 @@ While tracking is on, Screeny checks which app is in the foreground. For each pe
 
 Screeny reads window titles and executable paths while it runs. It uses titles to split sessions and paths to find app names and icons. It looks up a display name in an executable only when its path starts with a drive letter that Windows identifies as local. It doesn't save titles, paths, process IDs, or window handles. A title change can start a new session, so the timing of that change can appear in your history.
 
-Screeny saves history in an SQLite database named `screentime.db`. Screeny doesn't encrypt it. SQLite can create journal files beside it. If Screeny finds the database corrupt, it renames it and keeps that copy. These files are in `%LOCALAPPDATA%\ScreenTimeTracker`. For the Microsoft Store version, Windows can store them in a private app data folder instead.
+Screeny saves history in an SQLite database named `screentime.db`. Screeny doesn't encrypt it. SQLite can create journal files beside it. If Screeny detects damage at startup, it leaves the database in place. These files are in `%LOCALAPPDATA%\ScreenTimeTracker`. For the Microsoft Store version, Windows can store them in a private app data folder instead.
 
 ## Diagnostic logs
 
@@ -22,7 +22,7 @@ Treat the database, its journal and backup files, and the logs as private. Don't
 
 ## Delete your data
 
-To delete your usage history, right-click the Screeny icon in the notification area and select **Delete all data…**. This deletes the records in the database, but it doesn't delete the database file, the logs, backups, or the file that marks the first launch. It isn't a secure erase. If tracking is on, Screeny records new usage after the deletion.
+To delete your usage history, right-click the Screeny icon in the notification area and select **Delete all data…**. This deletes the records if Screeny can open the database. It doesn't delete the database file, the logs, backups, or the file that marks the first launch. It isn't a secure erase. If tracking is on, Screeny records new usage after the deletion.
 
 When you uninstall Screeny, Windows removes the files it kept in the private app data folder. If `%LOCALAPPDATA%\ScreenTimeTracker` existed before Screeny first ran, the history database stays in that folder after uninstall. Logs and backups outside the private folder can also stay. To remove them, delete the folder. Read [how Windows handles app data for packaged desktop apps](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes#appdata-operations-on-windows-10-version-1903-and-later).
 

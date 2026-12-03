@@ -19,6 +19,7 @@ While Screeny runs, it records time for the app you are using.
 - To pause or resume tracking, select the status button that shows **Active** or **Paused**.
 - When you close the window, Screeny keeps running in the notification area. To open the window again, select the Screeny icon. To quit, right-click the icon and select **Exit**.
 - If the status shows **Saving delayed**, keep Screeny open so it can try again to save your usage. If it shows **Some usage not saved**, some of your usage is missing from your history.
+- If the status shows **History damaged; not saving**, quit Screeny before moving the database and any journal files to a safe place. Restore a working backup or restart without one to start a new history. The [privacy policy](PRIVACY.md#usage-history) lists the file locations.
 - To delete your history, right-click the Screeny icon, select **Delete all data…**, and then select **Delete**.
 
 ## Privacy

@@ -62,6 +62,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/dst/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/dst"
 
+      - name: Startup with damaged history
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/corruption/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/corruption"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
@@ -71,6 +75,8 @@ jobs:
             ${{ runner.temp }}/screeny-journeys/reports/reports.txt
             ${{ runner.temp }}/screeny-journeys/locking/locking.txt
             ${{ runner.temp }}/screeny-journeys/dst/*-chart.png
+            ${{ runner.temp }}/screeny-journeys/corruption/corruption.txt
+            ${{ runner.temp }}/screeny-journeys/corruption/corruption.png
           retention-days: 7
           if-no-files-found: ignore
 

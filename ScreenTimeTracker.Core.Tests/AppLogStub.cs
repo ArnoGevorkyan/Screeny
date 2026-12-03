@@ -6,9 +6,12 @@ internal static class App
 {
     internal static readonly ConcurrentQueue<string> Log = new();
 
-    internal static bool LogException(string eventName, Exception ex)
+    internal static bool LogException(string eventName, Exception ex) =>
+        WriteToLog($"{eventName}: {ex.GetType().Name}");
+
+    internal static bool WriteToLog(string message)
     {
-        Log.Enqueue($"{eventName}: {ex.GetType().Name}");
+        Log.Enqueue(message);
         return true;
     }
 }
