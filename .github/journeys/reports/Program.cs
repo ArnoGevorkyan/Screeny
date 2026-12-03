@@ -111,7 +111,7 @@ internal sealed class Probe(Process app)
         foreach (var range in reports.Where(report => report.Label is "Last 7 days" or "Last 30 days"))
         {
             var first = reports.Single(report => report.Label == range.Label + " first day");
-            CheckPresetFirstDay(range, first, "Done", keyboard: false);
+            CheckPresetFirstDay(range, first, "Done", keyboard: false, output);
             CheckPresetFirstDay(range, first, "Done", keyboard: true);
             CheckPresetFirstDay(range, first, "Cancel", keyboard: false);
         }
@@ -287,7 +287,7 @@ internal sealed class Probe(Process app)
         WaitFor("picker state", "closed", () => Visible(Calendar()) ? "open" : "closed");
     }
 
-    private void CheckPresetFirstDay(Report range, Report first, string action, bool keyboard)
+    private void CheckPresetFirstDay(Report range, Report first, string action, bool keyboard, string? output = null)
     {
         _journey = $"ARN-125 {range.Label} {(keyboard ? "Space" : "pointer")} then {action}";
         SelectPreset(range.Label);
@@ -300,14 +300,16 @@ internal sealed class Probe(Process app)
             Text(Id("HeaderButton")).Replace("\u200e", "").Replace("\u200f", ""));
 
         AutomationElement? cell = null;
+        AutomationElement[] cells = [];
+        double[] columns = [];
         WaitFor("first day cell", first.Start, () =>
         {
             var calendar = Calendar();
             if (!Visible(calendar)) return "picker not open";
-            var cells = calendar!.FindAll(TreeScope.Descendants,
+            cells = calendar!.FindAll(TreeScope.Descendants,
                     new PropertyCondition(AutomationElement.ClassNameProperty, "CalendarViewDayItem"))
                 .Cast<AutomationElement>().Where(Visible).ToArray();
-            var columns = cells.Select(c => c.Current.BoundingRectangle.X).Distinct().Order().ToArray();
+            columns = cells.Select(c => c.Current.BoundingRectangle.X).Distinct().Order().ToArray();
             if (columns.Length != 7) return $"{columns.Length} weekday columns";
             var x = columns[((int)date.DayOfWeek + 6) % 7];
             var matches = cells.Where(c => Text(c) == date.Day.ToString(culture) && c.Current.BoundingRectangle.X == x)
@@ -315,6 +317,27 @@ internal sealed class Probe(Process app)
             cell = date.Day <= 15 ? matches.FirstOrDefault() : matches.LastOrDefault();
             return Visible(cell) && cell!.Current.IsEnabled ? first.Start : "no enabled day in its weekday column";
         });
+
+        if (output is not null)
+        {
+            var end = DateOnly.ParseExact(range.End, "yyyy-MM-dd", culture);
+            var rows = cells.Select(c => c.Current.BoundingRectangle.Y).Distinct().Order().ToArray();
+            int Position(AutomationElement day)
+            {
+                var bounds = day.Current.BoundingRectangle;
+                return Array.IndexOf(rows, bounds.Y) * 7 + Array.IndexOf(columns, bounds.X);
+            }
+            var firstPosition = Position(cell!);
+            var days = cells.OrderBy(Position)
+                .Select(day => (Cell: day, Date: date.AddDays(Position(day) - firstPosition))).ToArray();
+            var expected = days.Where(day => day.Date >= date && day.Date <= end).Select(day => day.Date);
+            var selected = days.Where(day => IsSelected(day.Cell)).Select(day => day.Date);
+            string Dates(IEnumerable<DateOnly> dates) => string.Join(", ", dates.Select(day => day.ToString("yyyy-MM-dd", culture)));
+            if (range.Label == "Last 7 days") CapturePicker(output);
+            if (Dates(selected) != Dates(expected))
+                throw new InvalidOperationException($"native calendar selection: expected [{Dates(expected)}], found [{Dates(selected)}]");
+            Console.WriteLine($"PASS {range.Label} visible native selection: {Dates(selected)}");
+        }
 
         if (keyboard)
         {
@@ -331,9 +354,7 @@ internal sealed class Probe(Process app)
             Click(cell);
             if (action == "Cancel")
             {
-                WaitFor("first day selected before Cancel", "True", () =>
-                    cell!.GetCurrentPattern(SelectionItemPattern.Pattern) is SelectionItemPattern selection
-                        ? selection.Current.IsSelected.ToString() : "selection unavailable");
+                WaitFor("first day selected before Cancel", "True", () => IsSelected(cell!).ToString());
             }
             Click(NamedButton(action));
         }
@@ -353,6 +374,24 @@ internal sealed class Probe(Process app)
 
         bool ActionFocused() => NamedButton(action) is { } button && AutomationElement.FocusedElement is { } focus
             && Automation.Compare(button, focus);
+    }
+
+    private static bool IsSelected(AutomationElement day) =>
+        day.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var pattern) &&
+        ((SelectionItemPattern)pattern).Current.IsSelected;
+
+    private void CapturePicker(string output)
+    {
+        var result = DwmGetWindowAttribute(_window, 9, out var frame, Marshal.SizeOf<WindowFrame>());
+        var bounds = Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
+        if (result != 0 || bounds.IsEmpty || !Screen.PrimaryScreen!.WorkingArea.Contains(bounds) ||
+            GetForegroundWindow() != _window)
+            throw new InvalidOperationException("Expected the entire foreground Screeny window to be visible for capture.");
+
+        using var bitmap = new Bitmap(bounds.Width, bounds.Height);
+        using var graphics = Graphics.FromImage(bitmap);
+        graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+        bitmap.Save(Path.Combine(output, "last-7-days-picker.png"), System.Drawing.Imaging.ImageFormat.Png);
     }
 
     private string CheckDashboard(Report report, string label)
