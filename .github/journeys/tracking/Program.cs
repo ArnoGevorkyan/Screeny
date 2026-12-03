@@ -104,6 +104,8 @@ internal static class Probe
         }
         var app = Start(args[0], owned, trackingJourney ? "note=--startup-archive" : null);
         var screeny = Window(app);
+        if (trackingJourney)
+            Need(AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(screeny), new nint(-4)), "screenyPerMonitorV2");
         var appRect = Bounds(screeny);
         Place(screeny, screen.Left + 8, screen.Top + 8, Math.Min(appRect.Width, screen.Width - 16),
             Math.Min(appRect.Height, screen.Height - 16));
@@ -606,6 +608,8 @@ internal static class Probe
 
     [DllImport("kernel32.dll")] private static extern uint SetThreadExecutionState(uint flags);
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
+    [DllImport("user32.dll")] private static extern nint GetWindowDpiAwarenessContext(nint window);
+    [DllImport("user32.dll")] private static extern bool AreDpiAwarenessContextsEqual(nint first, nint second);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint w, out uint pid);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint w, out Rect rect);

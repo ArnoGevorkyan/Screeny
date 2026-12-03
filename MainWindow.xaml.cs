@@ -322,12 +322,6 @@ namespace ScreenTimeTracker
             }
         }
 
-        // Add this method to allow App.xaml.cs to access the service
-        public WindowTrackingService? GetTrackingService()
-        {
-            return _trackingService;
-        }
-
         private void ThrowIfDisposed()
         {
             if (_disposed)
