@@ -253,7 +253,7 @@ namespace ScreenTimeTracker.Helpers
             DateTimeOffset date;
             if (args.AddedDates.Count > 0)
                 date = args.AddedDates[0];
-            else if (wasRange && args.RemovedDates.Count > 0)
+            else if (wasRange && args.RemovedDates.Count == 1)
                 date = args.RemovedDates[0];
             else
                 return;
