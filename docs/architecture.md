@@ -18,6 +18,8 @@ A visit that reaches midnight on its projected timeline is split at the first in
 
 [DatabaseService](../Services/DatabaseService.cs) owns the SQLite schema, migrations, and history queries. After initialization, it opens the database without creating a replacement and, when Windows provides a file ID, checks that it reopened the same file. FAT32 and exFAT volumes have no file ID, so there it reopens the same path without the check. Each row holds the process name, application name, interval times, and duration. Window titles are not stored.
 
+Screeny checks existing ledgers for corruption at startup. Periodic maintenance uses SQLite's `PRAGMA optimize` to refresh query planner statistics when needed.
+
 The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. Windows can redirect that path for packaged installs.
 
 ## Dashboard
