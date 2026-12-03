@@ -64,8 +64,11 @@ def observe(path, expected):
         return observe_clock(timeline, expected["clock"])
 
     if "shortReturn" in expected:
-        durations = [row[3] for row in timeline if row[2] == "trackersmokea"]
         count = expected["shortReturn"]
+        if count == 0:
+            visits = [(name, ms) for _, _, name, ms in timeline if name in APPS]
+            return f"FAIL ShortReturnSetup expected=no-target-visits found={visits}" if visits else "SHORT 0s"
+        durations = [row[3] for row in timeline if row[2] == "trackersmokea"]
         if len(durations) < count:
             return "WAIT"
         if len(durations) != count or not 3000 <= durations[0] < 5000 or (count == 2 and durations[1] < 6000):
@@ -187,6 +190,13 @@ def control(parent):
                 inflated = (first, ticks(b) + 120_000 * TICKS_PER_MS, "trackersmokea", 126000)
                 assert observe_clock([inflated, second_row], spec).startswith("FAIL ClockDuration")
                 assert observe_clock([first_row], spec).startswith("FAIL ClockPositiveControl")
+            db.execute("DELETE FROM app_usage")
+            db.commit()
+            assert observe(path, {"shortReturn": 0}) == "SHORT 0s"
+            db.execute("INSERT INTO app_usage VALUES (1,'2026-11-30','TrackerSmokeA',?,?,?,269,0,NULL)",
+                       (FIXTURE_LABEL, a, "2026-11-30T09:00:00.2690001+00:00"))
+            db.commit()
+            assert observe(path, {"shortReturn": 0}).startswith("FAIL ShortReturnSetup ")
     print("CONTROL ledgerOracle=pass")
 
 

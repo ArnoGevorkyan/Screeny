@@ -109,6 +109,9 @@ internal static class Probe
         var neutral = new Point(Bounds(screeny).Left + 350, Bounds(screeny).Top + 45);
         Click(screeny, app, neutral);
         Wait(() => Status(screeny) == "Active", "activeScreeny", 20000);
+        var trackingToggle = (InvokePattern)Id(screeny, "TrackingStatusButton")!.GetCurrentPattern(InvokePattern.Pattern);
+        trackingToggle.Invoke();
+        Wait(() => Status(screeny) == "Paused", "pauseBeforeFixtureSetup", 8000);
 
         var a = Start(args[1], owned, "--target");
         var b = Start(args[2], owned, args.Length == 6 ? "--playing-target" : "--target");
@@ -121,6 +124,8 @@ internal static class Probe
         Need(SetWindowPos(aw, 0, 0, 0, 0, 0, 0x0013) && SetWindowPos(bw, 0, 0, 0, 0, 0, 0x0013),
             "raiseOwnedTargetsWithoutActivation");
         Need(Foreground(screeny, app), "fixtureOrderKeptScreenyForeground");
+        trackingToggle.Invoke();
+        Wait(() => Status(screeny) == "Active", "resumeAfterFixtureSetup", 8000);
 
         Hold(screeny, app, 2500);
         Need(ReadInput().Age < 10000, "recentInputBeforeMeasurement");
@@ -130,10 +135,6 @@ internal static class Probe
             return;
         }
 
-        _stage = "returnToShortVisit";
-        Switch(aw, a);
-        Hold(aw, a, 3700);
-        Switch(screeny, app, neutral);
         string? ledger = null;
         bool ReadShortVisit(int count)
         {
@@ -141,6 +142,13 @@ internal static class Probe
             if (ledger.StartsWith("FAIL ", StringComparison.Ordinal)) throw new Stop(ledger);
             return ledger.StartsWith("SHORT ", StringComparison.Ordinal);
         }
+
+        _stage = "shortReturnSetup";
+        Wait(() => ReadShortVisit(0), "cleanTargetLedgerBeforeShortReturn", 8000);
+        _stage = "returnToShortVisit";
+        Switch(aw, a);
+        Hold(aw, a, 3700);
+        Switch(screeny, app, neutral);
         Wait(() => ReadShortVisit(1), "shortVisitCommitted", 8000);
 
         Switch(aw, a);
@@ -149,15 +157,13 @@ internal static class Probe
             total != "0s" && total != ledger!.Split()[1] && ReadDailyDuration(screeny) == total,
             "dailyListAndHeadlineWhileLive", 14000);
         Switch(screeny, app, neutral);
-        var trackingButton = Id(screeny, "TrackingStatusButton")!;
-        ((InvokePattern)trackingButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        trackingToggle.Invoke();
         Wait(() => Status(screeny) == "Paused" && ReadShortVisit(2), "shortReturnCommittedAfterPause", 9000);
         var expectedTotal = ledger!.Split()[1];
         Wait(() => Id(screeny, "TotalScreenTime")?.Current.Name == expectedTotal &&
             ReadDailyDuration(screeny) == expectedTotal, $"pausedDailyListAndHeadline should both show {expectedTotal}", 9000);
         Console.WriteLine($"PASS daily short visit plus return matches SQLite at {expectedTotal}");
-        trackingButton = Id(screeny, "TrackingStatusButton")!;
-        ((InvokePattern)trackingButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        trackingToggle.Invoke();
         Wait(() => Status(screeny) == "Active", "resumeAfterShortReturn", 8000);
 
         var observationFrom = DateTimeOffset.UtcNow;

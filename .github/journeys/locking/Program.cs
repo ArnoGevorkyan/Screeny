@@ -181,15 +181,7 @@ internal sealed class Probe(Process app, string fixture, string db)
         }
 
         _journey = "Saving status accessibility";
-        using (var refusal = StartPython("refuse"))
-        {
-            if (!refusal.WaitForExit(7000))
-            {
-                Stop(refusal);
-                throw new InvalidOperationException("SQLite refusal trigger did not finish");
-            }
-            Expect("SQLite refusal trigger", 0, refusal.ExitCode);
-        }
+        SetSaveRefusal("refuse");
         using (var target = StartTarget())
         {
             try
@@ -220,6 +212,7 @@ internal sealed class Probe(Process app, string fixture, string db)
         Console.WriteLine($"PASS tray Exit: rows unchanged, integrity {saved.Integrity}");
 
         _journey = "Reset current usage history";
+        SetSaveRefusal("allow");
         using var resetApp = Process.Start(app.StartInfo)!;
         try { new Probe(resetApp, fixture, db).ResetSuccessfully(); }
         finally { Stop(resetApp); }
@@ -266,6 +259,17 @@ internal sealed class Probe(Process app, string fixture, string db)
         })!;
 
     private Process HoldLedger() => StartPython("hold", hold: true);
+
+    private void SetSaveRefusal(string mode)
+    {
+        using var fixtureProcess = StartPython(mode);
+        if (!fixtureProcess.WaitForExit(7000))
+        {
+            Stop(fixtureProcess);
+            throw new InvalidOperationException($"SQLite fixture '{mode}' did not finish");
+        }
+        Expect($"SQLite fixture '{mode}'", 0, fixtureProcess.ExitCode);
+    }
 
     private static void Release(Process hold)
     {

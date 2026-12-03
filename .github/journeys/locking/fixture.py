@@ -29,6 +29,9 @@ elif mode == "refuse":
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("""CREATE TRIGGER refuse_synthetic_visit BEFORE INSERT ON app_usage
                       BEGIN SELECT RAISE(ABORT, 'synthetic save refusal'); END""")
+elif mode == "allow":
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TRIGGER refuse_synthetic_visit")
 elif mode == "snapshot":
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
         rows = db.execute("SELECT * FROM app_usage ORDER BY id").fetchall()
@@ -39,4 +42,4 @@ elif mode == "snapshot":
                               Visits=len(visits), Finished=sum(row == (1,) for row in visits),
                               Integrity=db.execute("PRAGMA integrity_check(1)").fetchone()[0])))
 else:
-    raise ValueError(f"Expected seed, hold, refuse or snapshot, found {mode}")
+    raise ValueError(f"Expected seed, hold, refuse, allow or snapshot, found {mode}")
