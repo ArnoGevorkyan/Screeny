@@ -101,7 +101,7 @@ namespace ScreenTimeTracker
                 _viewModel.SelectedEndDate);
             RefreshChartLabelPaint();
 
-            var total = TimeUtil.FormatTimeSpan(usage.Total);
+            var total = TimeFormatter.FormatTimeSpan(usage.Total);
             if (ChartTimeValue != null)
             {
                 ChartTimeValue.Text = total;
@@ -163,7 +163,7 @@ namespace ScreenTimeTracker
         {
             if (AveragePanel == null || DailyAverage == null) return;
 
-            DailyAverage.Text = TimeUtil.FormatTimeSpan(average);
+            DailyAverage.Text = TimeFormatter.FormatTimeSpan(average);
 
             // Always show average panel for multi-day views
             AveragePanel.Visibility = Visibility.Visible;
@@ -288,7 +288,7 @@ namespace ScreenTimeTracker
                     if (idleTotal.TotalSeconds >= 5)
                     {
                         IdleRow.Visibility = Visibility.Visible;
-                        IdleTimeValue.Text = TimeUtil.FormatTimeSpan(idleTotal);
+                        IdleTimeValue.Text = TimeFormatter.FormatTimeSpan(idleTotal);
                     }
                     else
                     {
@@ -302,7 +302,7 @@ namespace ScreenTimeTracker
                 if (mostUsed.Record is { } mostUsedApp)
                 {
                     if (MostUsedApp != null)       MostUsedApp.Text  = mostUsedApp.DisplayName;
-                    if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeUtil.FormatTimeSpan(mostUsed.Duration);
+                    if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeFormatter.FormatTimeSpan(mostUsed.Duration);
 
                     if (MostUsedAppIcon != null)
                     {
@@ -323,7 +323,7 @@ namespace ScreenTimeTracker
                 else
                 {
                     if (MostUsedApp != null)       MostUsedApp.Text = "None";
-                    if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeUtil.FormatTimeSpan(TimeSpan.Zero);
+                    if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeFormatter.FormatTimeSpan(TimeSpan.Zero);
                     if (MostUsedAppIcon != null) MostUsedAppIcon.DataContext = null;
                     if (MostUsedPlaceholderIcon != null) MostUsedPlaceholderIcon.Visibility = Visibility.Visible;
                 }

@@ -11,7 +11,7 @@
     <Compile Include="../../../ScreenTimeTracker.Core.Tests/AppLogStub.cs" Link="AppLogStub.cs" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
     <PackageReference Include="SQLite" Version="3.54.1" />
-    <Compile Include="../../../Helpers/ApplicationNameNormalizer.cs;../../../Helpers/ApplicationProcessingHelper.cs;../../../Helpers/DashboardUsage.cs;../../../Helpers/ExecutableFilePath.cs" LinkBase="Production" />
+    <Compile Include="../../../Helpers/ApplicationNameNormalizer.cs;../../../Helpers/ApplicationProcessingHelper.cs;../../../Helpers/DashboardUsage.cs;../../../Helpers/ExecutableFilePath.cs;../../../Helpers/TimeFormatter.cs" LinkBase="Production" />
     <Compile Include="../../../Models/AppUsageRecord.cs;../../../Models/PersistenceHealthStatus.cs;../../../Models/ProcessFilter.cs;../../../Models/ScreenyObservableObject.cs;../../../Models/UsageSlice.cs" LinkBase="Production" />
     <Compile Include="../../../Services/DatabaseService.cs;../../../Services/PersistenceResult.cs;../../../Services/UsageReportSnapshot.cs;../../../Services/UsageSliceWriter.cs" LinkBase="Production" />
   </ItemGroup>

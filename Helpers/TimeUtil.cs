@@ -13,14 +13,6 @@ namespace ScreenTimeTracker.Helpers
     public static class TimeUtil
     {
         /// <summary>
-        /// Formats a <see cref="TimeSpan"/> for general UI display.
-        /// </summary>
-        public static string FormatTimeSpan(TimeSpan time)
-        {
-            return TimeFormatter.FormatTimeSpan(time);
-        }
-
-        /// <summary>
         /// Label formatter for Y-axis values expressed in hours.
         /// </summary>
         public static string FormatHoursForYAxis(double value)

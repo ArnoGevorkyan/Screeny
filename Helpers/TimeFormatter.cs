@@ -2,21 +2,25 @@ namespace ScreenTimeTracker.Helpers
 {
     public static class TimeFormatter
     {
-        public static string FormatTimeSpan(TimeSpan time)
+        public static string FormatTimeSpan(TimeSpan time, bool useTotalHours = false)
         {
-            const int MaxReasonableDays = 365;
-            if (time.TotalDays > MaxReasonableDays)
+            if (!useTotalHours)
             {
-                time = TimeSpan.FromDays(MaxReasonableDays);
+                const int MaxReasonableDays = 365;
+                if (time.TotalDays > MaxReasonableDays)
+                {
+                    time = TimeSpan.FromDays(MaxReasonableDays);
+                }
+
+                int days = (int)time.TotalDays;
+                if (days > 0)
+                    return $"{days}d {time.Hours}h {time.Minutes}m";
             }
 
-            int days = (int)time.TotalDays;
-            int hours = time.Hours;
+            int hours = (int)time.TotalHours;
             int minutes = time.Minutes;
             int seconds = time.Seconds;
 
-            if (days > 0)
-                return $"{days}d {hours}h {minutes}m";
             if (hours > 0)
                 return $"{hours}h {minutes}m {seconds}s";
             if (minutes > 0)
