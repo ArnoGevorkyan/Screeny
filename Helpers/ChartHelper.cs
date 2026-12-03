@@ -66,13 +66,15 @@ namespace ScreenTimeTracker.Helpers
                 seriesColor = SKColors.DodgerBlue;
             }
             
+            var accessibleBars = new List<(string Hour, string Duration)>();
             if (viewMode == ChartViewMode.Hourly)
             {
                 var now = DateTime.Now;
                 var hourlyUsage = UsageIntervals.HourlyHours(usageRecords, TimeZoneInfo.Local, now);
                 var nonZeroHours = hourlyUsage.Keys.Select(bin => bin.Hour).Distinct().OrderBy(hour => hour).ToList();
 
-                if (nonZeroHours.Count == 0)
+                bool hasUsage = nonZeroHours.Count > 0;
+                if (!hasUsage)
                 {
                     hourlyUsage[(now.Hour, false)] = 0.001;
                     nonZeroHours.Add(now.Hour);
@@ -133,29 +135,32 @@ namespace ScreenTimeTracker.Helpers
 
                 foreach (int hr in displayHours)
                 {
-                    string label = "";
-                    if (useShortLabels)
-                    {
-                        label = $"{(hr % 12 == 0 ? 12 : hr % 12)}{(hr >= 12 ? "p" : "a")}";
-                    }
-                    else if (chart.ActualWidth < 700)
-                    {
-                        label = $"{(hr % 12 == 0 ? 12 : hr % 12)}{(hr >= 12 ? "PM" : "AM")}";
-                    }
-                    else
-                    {
-                        label = $"{(hr % 12 == 0 ? 12 : hr % 12)} {(hr >= 12 ? "PM" : "AM")}";
-                    }
+                    int clockHour = hr % 12 == 0 ? 12 : hr % 12;
+                    string period = hr >= 12 ? "PM" : "AM";
+                    string hour = $"{clockHour} {period}";
+                    string label = useShortLabels ? $"{clockHour}{(hr >= 12 ? "p" : "a")}"
+                        : chart.ActualWidth < 700 ? $"{clockHour}{period}" : hour;
                     bool hasRepeatedHour = hourlyUsage.TryGetValue((hr, true), out var repeated);
                     if (!showCompact || !hasRepeatedHour || hourlyUsage.ContainsKey((hr, false)))
                     {
-                        values.Add(hourlyUsage.GetValueOrDefault((hr, false)));
-                        labels.Add(hasRepeatedHour ? $"{label} (1st)" : label);
+                        AddBar(hourlyUsage.GetValueOrDefault((hr, false)),
+                            hasRepeatedHour ? $"{label} (1st)" : label,
+                            hasRepeatedHour ? $"{hour} (first occurrence)" : hour);
                     }
                     if (hasRepeatedHour)
                     {
-                        values.Add(repeated);
-                        labels.Add($"{label} (2nd)");
+                        AddBar(repeated, $"{label} (2nd)", $"{hour} (second occurrence)");
+                    }
+                }
+
+                void AddBar(double hours, string axisLabel, string hour)
+                {
+                    values.Add(hours);
+                    labels.Add(axisLabel);
+                    if (hasUsage && hours > 0)
+                    {
+                        var duration = TimeSpan.FromTicks((long)Math.Round(hours * TimeSpan.TicksPerHour));
+                        accessibleBars.Add((hour, TimeFormatter.FormatTimeSpan(duration)));
                     }
                 }
 
@@ -423,6 +428,9 @@ namespace ScreenTimeTracker.Helpers
             // Set additional chart properties for better appearance
             chart.LegendPosition = LiveChartsCore.Measure.LegendPosition.Hidden;
             
+            if (chart.Parent is HourlyChartHost host)
+                host.SetBars(accessibleBars);
+
             return totalTime;
         }
 
