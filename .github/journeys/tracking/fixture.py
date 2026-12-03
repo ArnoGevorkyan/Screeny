@@ -73,7 +73,8 @@ def observe(path, expected):
             return "WAIT"
         if len(durations) != count or not 3000 <= durations[0] < 5000 or (count == 2 and durations[1] < 6000):
             return f"FAIL ShortReturn expected=one-short-and-one-long-visit found={durations}"
-        minutes, seconds = divmod(sum(durations) // 1000, 60)
+        total_ticks = sum(round(duration * TICKS_PER_MS) for duration in durations)
+        minutes, seconds = divmod(total_ticks // (1000 * TICKS_PER_MS), 60)
         return f"SHORT {minutes}m {seconds}s" if minutes else f"SHORT {seconds}s"
 
     timeline = [row[:3] for row in timeline]
@@ -201,6 +202,13 @@ def control(parent):
                 inflated = (first, ticks(b) + 120_000 * TICKS_PER_MS, "trackersmokea", 126000)
                 assert observe_clock([inflated, second_row], spec).startswith("FAIL ClockDuration")
                 assert observe_clock([first_row], spec).startswith("FAIL ClockPositiveControl")
+            split = "2026-11-30T09:00:04.0006001+00:00"
+            finish = "2026-11-30T09:00:11.0000001+00:00"
+            db.execute("UPDATE app_usage SET end_time=?, duration=4000.6 WHERE id=1", (split,))
+            db.execute("INSERT INTO app_usage VALUES (2,'2026-11-30','TrackerSmokeA',?,?,?,6999.4,0,NULL)",
+                       (FIXTURE_LABEL, split, finish))
+            db.commit()
+            assert observe(path, {"shortReturn": 2}) == "SHORT 11s"
             db.execute("DELETE FROM app_usage")
             db.commit()
             assert observe(path, {"shortReturn": 0}) == "SHORT 0s"
