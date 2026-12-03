@@ -110,6 +110,8 @@ internal sealed class Probe(Process app, string output)
             !SetWindowPos(_window, 0, area.X + 8, area.Y + 8, 1000, 704, 0x0004))
             throw new InvalidOperationException($"SCRE-136 pixel regions require 96 DPI and a 1000×704 window; working area is {area}.");
         RestoreForeground();
+        if (!SetCursorPos(area.X + 48, area.Y + 53))
+            throw new InvalidOperationException("Could not move the pointer away from the caption buttons.");
         WaitFor("tracking starts", () => Text(Id("TrackingStatusText")), name => name == "Active", 30000);
         var tracking = Id("TrackingStatusButton")!;
         ((InvokePattern)tracking.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
@@ -188,8 +190,6 @@ internal sealed class Probe(Process app, string output)
 
     private void MeasureCaptionButtons(string tag)
     {
-        if (!GetWindowRect(_window, out var frame) || !SetCursorPos(frame.Left + 40, frame.Top + 45))
-            throw new InvalidOperationException("Could not move the pointer away from the caption buttons.");
         using var bitmap = Capture();
         bitmap.Save(Path.Combine(output, $"contrast-caption-buttons-{tag}.png"), ImageFormat.Png);
         foreach (var (name, inset) in new[] { ("Minimize", 116), ("Maximize", 70), ("Close", 24) })
