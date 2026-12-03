@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -63,10 +64,36 @@ internal sealed class Probe(Process app, string fixture, string db)
         var neutralY = area.Top + 35;
         Foreground(_window, neutralX, neutralY);
         WaitFor("tracking status", "Active", Status, 30000);
+        var statusButton = Id("TrackingStatusButton")!;
+        Expect("status button name", "Active", statusButton.Current.Name);
+        Expect("status button help", "Pause tracking", statusButton.Current.HelpText);
+        Expect("status live setting", 1, Convert.ToInt32(
+            statusButton.GetCurrentPropertyValue(AutomationElementIdentifiers.LiveSettingProperty)));
+        var statusEvents = new ConcurrentQueue<string>();
+        var liveRegionChanged = AutomationElementIdentifiers.LiveRegionChangedEvent;
+        AutomationEventHandler onStatusChanged = (sender, _) =>
+        {
+            var status = (AutomationElement)sender;
+            statusEvents.Enqueue(status.Cached.Name);
+        };
+        var cache = new CacheRequest();
+        cache.Add(AutomationElement.NameProperty);
+        using (cache.Activate())
+            Automation.AddAutomationEventHandler(liveRegionChanged, statusButton, TreeScope.Element, onStatusChanged);
+
+        void ExpectStatus(string text, string action, int timeout = 8000)
+        {
+            WaitFor("tracking status", text, Status, timeout);
+            Expect("status button name", text, statusButton.Current.Name);
+            Expect("status button help", action, statusButton.Current.HelpText);
+            WaitFor("live status event", text, () => statusEvents.TryPeek(out var name) ? name : null);
+            statusEvents.TryDequeue(out _);
+        }
+
         Invoke(Id("TrackingStatusButton"), "Pause");
-        WaitFor("tracking status", "Paused", Status);
+        ExpectStatus("Paused", "Resume tracking");
         Invoke(Id("TrackingStatusButton"), "Resume");
-        WaitFor("tracking status", "Active", Status);
+        ExpectStatus("Active", "Pause tracking");
         Thread.Sleep(1800);
         using (var hold = HoldLedger())
         {
@@ -77,10 +104,7 @@ internal sealed class Probe(Process app, string fixture, string db)
             Expect("initial synthetic seed", 1, initial.Seeds);
             Expect("initial target visits", 0, initial.Visits);
             Expect("initial ledger integrity", "ok", initial.Integrity);
-            using var target = Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Probe.exe"))
-            {
-                UseShellExecute = false, CreateNoWindow = true, ArgumentList = { "--target" }
-            })!;
+            using var target = StartTarget();
             try
             {
                 var targetWindow = Window(target);
@@ -98,7 +122,7 @@ internal sealed class Probe(Process app, string fixture, string db)
                 }, 18000);
                 Expect("ledger while visit is open", initial, ReadLedger());
                 Foreground(_window, neutralX, neutralY);
-                WaitFor("tracking status during lock", "Active · Saving delayed", Status, 12000);
+                ExpectStatus("Active · Saving delayed", "Pause tracking", 12000);
                 Expect("ledger while save is delayed", initial, ReadLedger());
                 Release(hold);
                 Console.WriteLine("PASS Save delayed: Active → Saving delayed; unfinished and queued visits are not in SQLite");
@@ -112,13 +136,13 @@ internal sealed class Probe(Process app, string fixture, string db)
 
         WaitFor("queued target visit after lock release", "1 target visit, 1 finalized",
             () => { var rows = ReadLedger(); return $"{rows.Visits} target visit, {rows.Finished} finalized"; }, 15000);
-        WaitFor("tracking status after lock release", "Active", Status, 15000);
+        ExpectStatus("Active", "Pause tracking", 15000);
         var recovered = ReadLedger();
         Expect("recovered save", "1 seed, 1 target visit, 1 finalized, integrity ok",
             $"{recovered.Seeds} seed, {recovered.Visits} target visit, {recovered.Finished} finalized, integrity {recovered.Integrity}");
         Console.WriteLine($"PASS Save recovery: {recovered}");
         Invoke(Id("TrackingStatusButton"), "Pause");
-        WaitFor("tracking status", "Paused", Status);
+        ExpectStatus("Paused", "Resume tracking");
         WaitFor("finalized Screeny visit after Pause", "saved",
             () => ReadLedger().Rows > recovered.Rows ? "saved" : "pending");
         var saved = ReadLedger();
@@ -158,6 +182,37 @@ internal sealed class Probe(Process app, string fixture, string db)
             Console.WriteLine($"PASS Reset: Deletion failed; all rows unchanged; {samples} WM_NULL samples, longest stall {longestStall} ms");
         }
 
+        _journey = "Saving status accessibility";
+        using (var refusal = StartPython("refuse"))
+        {
+            if (!refusal.WaitForExit(7000))
+            {
+                Stop(refusal);
+                throw new InvalidOperationException("SQLite refusal trigger did not finish");
+            }
+            Expect("SQLite refusal trigger", 0, refusal.ExitCode);
+        }
+        using (var target = StartTarget())
+        {
+            try
+            {
+                var targetWindow = Window(target);
+                Foreground(_window, neutralX, neutralY);
+                Invoke(statusButton, "Resume");
+                ExpectStatus("Active", "Pause tracking");
+                Thread.Sleep(1800);
+                Foreground(targetWindow, 120, 280);
+                ExpectStatus("Active · Some usage not saved", "Pause tracking");
+                Foreground(_window, neutralX, neutralY);
+                Invoke(statusButton, "Pause");
+                ExpectStatus("Paused · Some usage not saved", "Resume tracking");
+            }
+            finally { Stop(target); }
+        }
+        Expect("extra live status events", 0, statusEvents.Count);
+        Automation.RemoveAutomationEventHandler(liveRegionChanged, statusButton, onStatusChanged);
+        Console.WriteLine("PASS status accessibility: matching names, action help and one polite live event per change");
+
         _journey = "Tray Exit";
         TrayCommand(1002, "Exit");
         if (!app.WaitForExit(12000))
@@ -166,6 +221,12 @@ internal sealed class Probe(Process app, string fixture, string db)
         Expect("ledger after tray Exit", saved, ReadLedger());
         Console.WriteLine($"PASS tray Exit: rows unchanged, integrity {saved.Integrity}");
     }
+
+    private static Process StartTarget() =>
+        Process.Start(new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Probe.exe"))
+        {
+            UseShellExecute = false, CreateNoWindow = true, ArgumentList = { "--target" }
+        })!;
 
     private Process StartPython(string mode, bool hold = false) =>
         Process.Start(new ProcessStartInfo("python")
