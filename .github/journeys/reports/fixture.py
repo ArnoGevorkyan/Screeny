@@ -11,8 +11,12 @@ VISITS = [
     (0, "JourneyEdit", "Journey Editor", "03:00", 600),
     (0, "JourneyWeb", "Journey Browser", "04:00", 3),
     (0, "JourneyOpen", "Journey Open", "05:00", None),
+    (0, "IdleWorkshop", "Idle Workshop", "05:10", 7),
     (1, "JourneyRead", "Journey Reader", "00:10", 18 * 3600 + 23 * 60 + 17),
     (1, "JourneyEdit", "Journey Editor", "19:00", 2100),
+    (1, "iDLeRPG", "Idle RPG", "20:00", 7),
+    (1, "Idle / Away", "Idle / Away", "20:10", 7),
+    (1, "iDlE / aWaY", "Idle / Away", "20:20", 6),
     (3, "JourneyEdit", "Journey Editor", "10:00", 2700),
     (6, "JourneyWeb", "Journey Browser", "09:00", 1500),
     (7, "JourneyMail", "Journey Mail", "09:00", 3300),
@@ -57,11 +61,14 @@ def reports(db):
             where = "WHERE end_time IS NOT NULL AND date BETWEEN ? AND ? AND process_name COLLATE NOCASE != 'Screeny'"
             bounds = (str(start), str(end))
             total, = connection.execute(f"SELECT sum(duration) FROM app_usage {where}", bounds).fetchone()
+            idle, = connection.execute(f"""SELECT coalesce(sum(duration), 0) FROM app_usage {where}
+                AND process_name COLLATE NOCASE = 'Idle / Away'""", bounds).fetchone()
             apps = connection.execute(f"""SELECT coalesce(app_name, process_name), sum(duration) AS ms
                 FROM app_usage {where} GROUP BY process_name COLLATE NOCASE
                 HAVING ms >= 5000 ORDER BY ms DESC, process_name COLLATE NOCASE""", bounds).fetchall()
             yield dict(Label=label, Start=str(start), End=str(end), Ranked=ranked,
-                       Seconds=total // 1000, Apps=[dict(Name=name, Seconds=ms // 1000) for name, ms in apps])
+                       Seconds=total // 1000, IdleSeconds=idle // 1000,
+                       Apps=[dict(Name=name, Seconds=ms // 1000) for name, ms in apps])
 
 
 mode, path = sys.argv[1:]

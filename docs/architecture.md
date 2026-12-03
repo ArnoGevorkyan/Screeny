@@ -32,6 +32,8 @@ The hourly chart uses saved offsets to split visits at local hour and offset cha
 
 The app list skips stored rows without an end time and never rewrites them. A row with an end time counts its stored duration, even when an older version saved it with `is_focused = 1`. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. Headline totals and the active-day average include short visits that the daily list filters out.
 
+The Idle subtotal matches the tracker's full `Idle / Away` process marker, ignoring case. An app's display name does not affect this subtotal.
+
 The range list groups visits by process with the same ranking as Most Used. Switching to individual visits uses the loaded report; it doesn't reread SQLite or redraw the chart. Range rows and live overlay rows follow the daily list's rules in `DashboardUsage`: visits shorter than `ShortestListedVisit` (5 s), Screeny's own process, and filtered system processes are left out, and Idle / Away stays. A ranked app shows once its total reaches 5 s, so the top row matches Most Used.
 
 Hiding or minimizing the window pauses dashboard reads and redraws, but not tracking or history writes. Showing the window again reloads the selected dates once, unless a read error is waiting for the user to retry.
