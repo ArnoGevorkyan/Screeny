@@ -64,6 +64,7 @@ namespace ScreenTimeTracker.Helpers
                     
                     // Set up title bar
                     _appWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+                    _appWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
                     _appWindow.TitleBar.ButtonBackgroundColor = Colors.Transparent;
                     _appWindow.TitleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
 
