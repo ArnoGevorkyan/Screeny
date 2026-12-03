@@ -12,7 +12,9 @@ VISITS = [
     (0, "JourneyWeb", "Journey Browser", "04:00", 3),
     (0, "JourneyOpen", "Journey Open", "05:00", None),
     (0, "IdleWorkshop", "Idle Workshop", "05:10", 7),
-    (1, "JourneyRead", "Journey Reader", "00:10", 18 * 3600 + 23 * 60 + 17),
+    (1, "JourneyRead", "Journey Reader — International Publications, Research and Translation Studio — "
+        "多言語の新聞と雑誌のアーカイブ — Sammlung historischer Veröffentlichungen und Übersetzungen — "
+        "Bibliothèque des éditions régionales et des documents de référence", "00:10", 18 * 3600 + 23 * 60 + 17),
     (1, "JourneyEdit", "Journey Editor", "19:00", 2100),
     (1, "iDLeRPG", "Idle RPG", "20:00", 7),
     (1, "Idle / Away", "Idle / Away", "20:10", 7),

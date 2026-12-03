@@ -29,7 +29,7 @@ internal sealed class Probe(Process app)
         var probe = new Probe(app);
         try
         {
-            probe.Run(args[1], args[2]);
+            probe.Run(args[1], args[2], args[3]);
             return 0;
         }
         catch (Exception ex)
@@ -48,7 +48,7 @@ internal sealed class Probe(Process app)
         }
     }
 
-    private void Run(string fixture, string db)
+    private void Run(string fixture, string db, string output)
     {
         WaitFor("Screeny window", "an owned native window", () =>
         {
@@ -133,6 +133,66 @@ internal sealed class Probe(Process app)
                 ? duration + "m" : "not exposed";
             return $"midnight={Bucket(@"\b(?:12\s*AM|00:00|midnight)\b", "50")} | 7 PM={Bucket(@"\b(?:7\s*PM|19:00)\b", "35")}";
         }
+
+        CheckMostUsedLayout(reports, area, output);
+    }
+
+    private void CheckMostUsedLayout(Report[] reports, Rectangle area, string output)
+    {
+        _journey = "ARN-134 Most Used at minimum window width";
+        var dpi = GetDpiForWindow(_window);
+        if (dpi == 0 || !SetWindowPos(_window, 0, area.X + 8, area.Y + 8,
+            600 * (int)dpi / 96, 450 * (int)dpi / 96, 0x0004))
+            throw new InvalidOperationException("could not resize the owned Screeny window");
+
+        foreach (var label in new[] { "Today", "Yesterday" })
+        {
+            var report = reports.Single(report => report.Label == label);
+            SelectPreset(label);
+            CheckDashboard(report, label);
+            var top = report.Apps[0];
+            var expectedTime = FormatDuration(top.Seconds);
+            WaitFor("full Most Used name and duration versus SQLite", $"{top.Name} | {expectedTime}", () =>
+                $"{Text(Id("MostUsedApp"))} | {Text(Id("MostUsedAppTime"))}");
+
+            var dashboard = Id("HistoryDashboard")!;
+            if (dashboard.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern) &&
+                ((ScrollPattern)pattern).Current.VerticallyScrollable)
+                ((ScrollPattern)pattern).SetScrollPercent(ScrollPattern.NoScroll, 40);
+
+            WaitFor("Most Used name in the dashboard viewport", "visible", () =>
+                ObserveMostUsedBounds("MostUsedApp"));
+            try
+            {
+                WaitFor($"{label} Most Used duration {expectedTime} in the dashboard viewport", "visible", () =>
+                    ObserveMostUsedBounds("MostUsedAppTime"));
+                Console.WriteLine($"PASS {_journey}: {label}, {top.Name.Length} characters, {expectedTime} visible");
+            }
+            finally
+            {
+                if (label == "Yesterday")
+                {
+                    if (GetForegroundWindow() != _window ||
+                        DwmGetWindowAttribute(_window, 9, out var frame, Marshal.SizeOf<WindowFrame>()) != 0)
+                        throw new InvalidOperationException("could not capture the foreground Screeny window");
+                    var bounds = Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
+                    if (!area.Contains(bounds))
+                        throw new InvalidOperationException($"Screeny frame is outside the desktop: {bounds}");
+                    using var image = new Bitmap(bounds.Width, bounds.Height);
+                    using var graphics = Graphics.FromImage(image);
+                    graphics.CopyFromScreen(bounds.Location, Point.Empty, bounds.Size);
+                    image.Save(Path.Combine(output, "most-used.png"), System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+        }
+    }
+
+    private string ObserveMostUsedBounds(string id)
+    {
+        var element = Id(id);
+        var rect = element?.Current.BoundingRectangle ?? System.Windows.Rect.Empty;
+        var viewport = Id("HistoryDashboard")?.Current.BoundingRectangle ?? System.Windows.Rect.Empty;
+        return Visible(element) && viewport.Contains(rect) ? "visible" : $"bounds={rect}, viewport={viewport}";
     }
 
     private void SelectPreset(string label)
@@ -349,6 +409,11 @@ internal sealed class Probe(Process app)
     private sealed record Report(string Label, string Start, string End, bool Ranked, int Seconds, int IdleSeconds, AppTotal[] Apps);
     private sealed record AppTotal(string Name, int Seconds);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowFrame { public int Left, Top, Right, Bottom; }
+
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(nint window, int attribute, out WindowFrame frame, int size);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint window);
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(nint context);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint window);
