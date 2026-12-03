@@ -58,4 +58,20 @@ public sealed class DashboardRankingTests
         Assert.AreEqual(DashboardUsage.RankApps(report.Visits).First(), apps[0]);
         Assert.AreEqual(TimeSpan.FromMilliseconds(903_051), report.Total);
     }
+
+    [TestMethod]
+    [DataRow(9, true)]
+    [DataRow(10, false)]
+    public void IsShortIgnoredRow_LegacyNamePreservesTenSecondCutoff(int seconds, bool remove)
+    {
+        var record = new AppUsageRecord
+        {
+            ProcessName = "Windows (x (x64)86)",
+            _accumulatedDuration = TimeSpan.FromSeconds(seconds)
+        };
+        ApplicationProcessingHelper.ProcessApplicationRecord(record);
+
+        Assert.IsTrue(DashboardUsage.IsListed(record));
+        Assert.AreEqual(remove, DashboardUsage.IsShortIgnoredRow(record));
+    }
 }
