@@ -272,6 +272,7 @@ internal sealed class Probe(Process app)
             throw new InvalidOperationException("could not read the Screeny window DPI");
         var scale = dpi / 96.0;
         const double cardContentInset = 13;
+        const double comboBoxHighlightOutset = 4;
         foreach (var width in new[] { 1000, 600 })
         {
             _journey = $"ARN-244 range list sort at {width}px";
@@ -302,8 +303,9 @@ internal sealed class Probe(Process app)
                         return $"sort={bounds} is not within the visible app list={visibleCard}";
 
                     var contentRight = card.Right - cardContentInset * scale;
-                    measured = FormattableString.Invariant($"sort right={bounds.Right:F1}px, content right={contentRight:F1}px");
-                    return Math.Abs(bounds.Right - contentRight) <= 1 ? "pass" : measured;
+                    var sortRight = bounds.Right - comboBoxHighlightOutset * scale;
+                    measured = FormattableString.Invariant($"sort right={sortRight:F1}px, content right={contentRight:F1}px");
+                    return Math.Abs(sortRight - contentRight) <= 1 ? "pass" : measured;
                 });
                 Console.WriteLine($"PASS {_journey}: {measured}");
             }
