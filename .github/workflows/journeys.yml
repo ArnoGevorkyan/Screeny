@@ -54,6 +54,12 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/locking"
 
+      - name: Canceled and confirmed end-session notifications
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/session-end" -Mode session-end
+          .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/session-end-timeout" -Mode session-end-timeout
+
       - name: Startup, foreground, clock changes, idle and Pause
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/tracking"
@@ -74,6 +80,8 @@ jobs:
             ${{ runner.temp }}/screeny-journeys/tracking/tracking.log
             ${{ runner.temp }}/screeny-journeys/reports/reports.txt
             ${{ runner.temp }}/screeny-journeys/locking/locking.txt
+            ${{ runner.temp }}/screeny-journeys/session-end/locking.txt
+            ${{ runner.temp }}/screeny-journeys/session-end-timeout/locking.txt
             ${{ runner.temp }}/screeny-journeys/dst/*-chart.png
             ${{ runner.temp }}/screeny-journeys/corruption/corruption.txt
             ${{ runner.temp }}/screeny-journeys/corruption/corruption.png

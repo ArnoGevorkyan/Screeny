@@ -7,7 +7,7 @@ using System.Text.Json;
 using System.Windows.Automation;
 using Forms = System.Windows.Forms;
 
-internal sealed class Probe(Process app, string fixture, string db)
+internal sealed partial class Probe(Process app, string fixture, string db)
 {
     private nint _window;
     private string _journey = "Save under a foreign write lock";
@@ -42,7 +42,10 @@ internal sealed class Probe(Process app, string fixture, string db)
         var probe = new Probe(app, args[1], args[2]);
         try
         {
-            probe.Run();
+            if (args is [_, _, _, "--session-end" or "--session-end-timeout"])
+                probe.RunSessionEnd(expires: args[3] == "--session-end-timeout");
+            else
+                probe.Run();
             return 0;
         }
         catch (Exception ex)

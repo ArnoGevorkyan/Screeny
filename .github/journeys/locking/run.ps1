@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string] $App,
-    [Parameter(Mandatory)][string] $Output
+    [Parameter(Mandatory)][string] $Output,
+    [ValidateSet('session-end', 'session-end-timeout')][string] $Mode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,9 @@ try {
     python -I -B $fixture seed $db
     if ($LASTEXITCODE -ne 0) { throw "Save, Reset and tray Exit: expected synthetic ledger creation, found exit $LASTEXITCODE" }
     New-Item -ItemType Directory -Path $Output -Force | Out-Null
-    & "$PSScriptRoot/bin/Release/net10.0-windows/Probe.exe" $App $fixture $db 2>&1 | Tee-Object -FilePath "$Output/locking.txt"
+    $probeArgs = @($App, $fixture, $db)
+    if ($Mode) { $probeArgs += "--$Mode" }
+    & "$PSScriptRoot/bin/Release/net10.0-windows/Probe.exe" @probeArgs 2>&1 | Tee-Object -FilePath "$Output/locking.txt"
     if ($LASTEXITCODE -ne 0) { throw "Save, Reset and tray Exit: expected native journey success, found probe exit $LASTEXITCODE" }
 } finally {
     if (-not (Get-Process Screeny -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $profileDir -Recurse -Force }

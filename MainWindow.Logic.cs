@@ -67,7 +67,7 @@ namespace ScreenTimeTracker
                 // Stop services
                 _trackingService?.StopTracking();
                 _updateTimer?.Stop();
-                if ((_trackingPauseReasons & TrackingPauseReason.Exiting) == 0)
+                if ((_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.SessionEnding)) == 0)
                     _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
                 var (unsaved, lost) = _sliceWriter.Stop();
                 if (unsaved > 0)
@@ -138,7 +138,8 @@ namespace ScreenTimeTracker
             AwayMode = 2,
             Suspended = 4,
             Resetting = 8,
-            Exiting = 16
+            Exiting = 16,
+            SessionEnding = 32
         }
 
         private bool _trackingRequested;
