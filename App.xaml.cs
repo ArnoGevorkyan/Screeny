@@ -1,23 +1,10 @@
 using Microsoft.UI.Xaml;
 using System;
-using Microsoft.UI.Xaml.Controls;
 using System.IO;
 using SQLitePCL;
 using System.Diagnostics;
 using System.Text;
-using WinRT;
-using Microsoft.UI.Xaml.Media;
-using System.Collections.Generic;
-using System.Linq;
-using System.Runtime.InteropServices.WindowsRuntime;
-using Windows.Foundation;
-using Windows.Foundation.Collections;
-using ScreenTimeTracker.Services; // Assuming WindowTrackingService is here
 using System.Threading.Tasks;
-using System.Threading;
-using Windows.ApplicationModel;
-using Microsoft.Windows.AppLifecycle;
-using Windows.Services.Store;
 using ScreenTimeTracker.Models;
 
 namespace ScreenTimeTracker;
@@ -27,9 +14,6 @@ namespace ScreenTimeTracker;
 /// </summary>
 public partial class App : Application
 {
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool SetProcessDPIAware();
-
     [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
     private static extern int MessageBox(IntPtr hWnd, String text, String caption, uint type);
 
@@ -39,12 +23,8 @@ public partial class App : Application
     private const string LogFileName = "app_log.txt";
 
     private Window? m_window;
-    private WindowTrackingService? _trackingService; // Field to hold the service instance
     private bool _showOnRelaunch;
 
-    // Add static property to hold MainWindow instance
-    public static Window? MainWindowInstance { get; private set; }
-    
     // Add property to track if app started from Windows startup
     public static bool StartedFromWindowsStartup { get; private set; } = false;
 
@@ -63,10 +43,6 @@ public partial class App : Application
 
         try
         {
-            // Enable DPI awareness
-            SetProcessDPIAware();
-            WriteToLog("DPI awareness enabled");
-
             // Initialize SQLite
             try
             {
@@ -146,8 +122,6 @@ public partial class App : Application
     {
         try
         {
-            // --- Store update check removed for simplicity ---
-
             WriteToLog("OnLaunched method called - attempting to create the main window");
             
             // Add handler for unobserved task exceptions
@@ -160,28 +134,12 @@ public partial class App : Application
             WriteToLog($"64-bit OS: {Environment.Is64BitOperatingSystem}");
             WriteToLog($"64-bit Process: {Environment.Is64BitProcess}");
             
-            m_window = new MainWindow();
+            var mainWindow = new MainWindow();
+            m_window = mainWindow;
             WriteToLog("MainWindow created successfully");
-            
-            // Store the instance
-            MainWindowInstance = m_window;
-            
-            // Retrieve the tracking service from the MainWindow instance
-            if (m_window is MainWindow mainWindow)
-            {
-                _trackingService = mainWindow.GetTrackingService();
-                if (_trackingService == null)
-                {
-                    WriteToLog("CRITICAL WARNING: Could not retrieve WindowTrackingService...");
-                }
 
-                mainWindow.EnsureStartupInitialized();
-                WriteToLog("MainWindow startup services initialized");
-            }
-            else
-            {
-                 WriteToLog("CRITICAL WARNING: m_window is not a MainWindow instance.");
-            }
+            mainWindow.EnsureStartupInitialized();
+            WriteToLog("MainWindow startup services initialized");
 
             // Determine whether to show the window
             bool isFirstRun = IsFirstRun();
