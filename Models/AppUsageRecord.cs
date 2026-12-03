@@ -97,31 +97,7 @@ namespace ScreenTimeTracker.Models
             }
         }
 
-        public string FormattedDuration
-        {
-            get
-            {
-                var duration = Duration;
-                var hours = (int)duration.TotalHours;
-                var minutes = duration.Minutes;
-                var seconds = duration.Seconds;
-
-                if (hours > 0)
-                {
-                    return $"{hours}h {minutes}m {seconds}s";
-                }
-                else if (minutes > 0)
-                {
-                    return $"{minutes}m {seconds}s";
-                }
-                else
-                {
-                    return $"{seconds}s";
-                }
-            }
-        }
-
-        public string FormattedStartTime => StartTime.ToString("HH:mm");
+        public string FormattedDuration => TimeFormatter.FormatTimeSpan(Duration, useTotalHours: true);
 
         public override string ToString() => $"{DisplayName}, {FormattedDuration}";
 
@@ -150,27 +126,6 @@ namespace ScreenTimeTracker.Models
                 _accumulatedDuration = elapsed ?? Duration,
                 IsAggregate = IsAggregate
             };
-        }
-
-
-
-
-        public static AppUsageRecord CreateAggregated(string processName, DateTime date)
-        {
-            // Create a new record for the given process name and date
-            var record = new AppUsageRecord
-            {
-                ProcessName = processName,
-                IsAggregate = true,
-                ApplicationName = processName, // Default to process name
-                Date = date,
-                // Use noon instead of midnight to ensure it's visible on charts
-                // This only matters for aggregated views where exact time isn't shown
-                StartTime = new DateTime(date.Year, date.Month, date.Day, 12, 0, 0),
-                _accumulatedDuration = TimeSpan.Zero
-            };
-            
-            return record;
         }
 
 #if !UNIT_TEST
