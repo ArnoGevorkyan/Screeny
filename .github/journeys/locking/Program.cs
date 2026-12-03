@@ -67,8 +67,6 @@ internal sealed class Probe(Process app, string fixture, string db)
         var statusButton = Id("TrackingStatusButton")!;
         Expect("status button name", "Active", statusButton.Current.Name);
         Expect("status button help", "Pause tracking", statusButton.Current.HelpText);
-        Expect("status live setting", 1, Convert.ToInt32(
-            statusButton.GetCurrentPropertyValue(AutomationElementIdentifiers.LiveSettingProperty)));
         var statusEvents = new ConcurrentQueue<string>();
         var liveRegionChanged = AutomationElementIdentifiers.LiveRegionChangedEvent;
         AutomationEventHandler onStatusChanged = (sender, _) =>

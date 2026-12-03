@@ -182,12 +182,14 @@ internal static class Probe
         _stage = "pause";
         var button = Id(screeny, "TrackingStatusButton");
         Need(button is not null && button.Current.ProcessId == app.Id && !button.Current.IsOffscreen &&
-            button.Current.IsEnabled && button.Current.Name == "Pause tracking", "pauseControl");
+            button.Current.IsEnabled && button.Current.Name == "Active" &&
+            button.Current.HelpText == "Pause tracking", "pauseControl");
         var bounds = button.Current.BoundingRectangle;
         Need(!bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0, "pauseBounds");
         var paused = Click(screeny, app, new Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2)));
         Wait(() => Foreground(screeny, app) && Status(screeny) == "Paused" &&
-            Id(screeny, "TrackingStatusButton")?.Current.Name == "Resume tracking", "pauseAcknowledged", 8000);
+            Id(screeny, "TrackingStatusButton")?.Current is { Name: "Paused", HelpText: "Resume tracking" },
+            "pauseAcknowledged", 8000);
         visits.Add(new("Screeny", screenyActive, paused));
         var pauseSnapshot = Ledger("pauseFinalized");
 
