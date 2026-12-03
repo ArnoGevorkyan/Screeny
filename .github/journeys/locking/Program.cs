@@ -228,24 +228,25 @@ internal sealed partial class Probe(Process app, string fixture, string db)
         Invoke(Id("TrackingStatusButton"), "Pause");
         WaitFor("tracking status", "Paused", Status);
 
-        var backup = db + ".corrupt.20000101000000";
-        var sentinel = "Synthetic backup sentinel"u8.ToArray();
-        const string retainedFiles = "Screeny keeps backups and diagnostic logs.";
-        File.WriteAllBytes(backup, sentinel);
+        var logPath = Path.Combine(Path.GetDirectoryName(db)!, "app_log.txt");
+        var logBefore = File.ReadAllText(logPath);
+        Expect("diagnostic log before Reset is nonempty", true, logBefore.Length > 0);
+        const string confirmationCopy = "You can't undo this. Screeny keeps its diagnostic logs.";
+        const string successCopy = "Screeny kept its diagnostic logs.";
         TrayCommand(1003, "Delete all data…");
         WaitFor("Reset confirmation title", "Delete current usage history?",
             () => Named(ControlType.Text, "Delete current usage history?")?.Current.Name);
-        WaitFor("Reset confirmation copy", retainedFiles, () => Named(ControlType.Text, retainedFiles)?.Current.Name);
+        WaitFor("Reset confirmation copy", confirmationCopy, () => Named(ControlType.Text, confirmationCopy)?.Current.Name);
         Invoke(Named(ControlType.Button, "Delete"), "Delete");
         WaitFor("Reset success title", "Current usage history deleted",
             () => Named(ControlType.Text, "Current usage history deleted")?.Current.Name, 15000);
-        WaitFor("Reset success copy", retainedFiles, () => Named(ControlType.Text, retainedFiles)?.Current.Name);
+        WaitFor("Reset success copy", successCopy, () => Named(ControlType.Text, successCopy)?.Current.Name);
         var remaining = ReadLedger();
         Expect("current ledger rows", 0, remaining.Rows);
         Expect("current ledger integrity", "ok", remaining.Integrity);
-        Expect("retained backup bytes unchanged", true, File.ReadAllBytes(backup).SequenceEqual(sentinel));
+        Expect("prior diagnostic log entries kept", true, File.ReadAllText(logPath).StartsWith(logBefore, StringComparison.Ordinal));
         Invoke(Named(ControlType.Button, "OK"), "OK");
-        Console.WriteLine("PASS Reset: both dialogs describe current usage history; ledger empty and backup unchanged");
+        Console.WriteLine("PASS Reset: both dialogs describe current usage history; ledger empty and diagnostic log entries kept");
     }
 
     private static Process StartTarget() =>

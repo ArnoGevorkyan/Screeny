@@ -582,7 +582,7 @@ namespace ScreenTimeTracker
                 var res = await new ContentDialog
                 {
                     Title = "Delete current usage history?",
-                    Content = "Screeny keeps backups and diagnostic logs.",
+                    Content = "You can't undo this. Screeny keeps its diagnostic logs.",
                     PrimaryButtonText = "Delete",
                     CloseButtonText = "Cancel",
                     DefaultButton = ContentDialogButton.Close,
@@ -618,7 +618,7 @@ namespace ScreenTimeTracker
                     }
 
                     result.Title = ok ? "Current usage history deleted" : "Deletion failed";
-                    result.Content = ok ? "Screeny keeps backups and diagnostic logs." : "Could not clear the database.";
+                    result.Content = ok ? "Screeny kept its diagnostic logs." : "Could not clear the database.";
                 }
                 catch (Exception ex)
                 {
