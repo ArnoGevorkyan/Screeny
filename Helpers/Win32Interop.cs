@@ -47,5 +47,70 @@ namespace ScreenTimeTracker.Helpers
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         internal static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder appId);
+
+        [DllImport("shell32.dll", ExactSpelling = true)]
+        private static extern int SHGetPropertyStoreForWindow(IntPtr window, in Guid iid, out IPropertyStore store);
+
+        [DllImport("ole32.dll", ExactSpelling = true)]
+        private static extern int PropVariantClear(ref PropVariant value);
+
+        [ComImport]
+        [Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99")]
+        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            void GetCount(out uint count);
+            void GetAt(uint index, out PropertyKey key);
+            [PreserveSig]
+            int GetValue(in PropertyKey key, out PropVariant value);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private readonly record struct PropertyKey(Guid FormatId, uint PropertyId);
+
+        [StructLayout(LayoutKind.Explicit, Size = 24)]
+        private struct PropVariant
+        {
+            [FieldOffset(0)] public ushort Type;
+            [FieldOffset(8)] public IntPtr String;
+        }
+
+        internal static (string? AppId, string? ExecutablePath) ReadMediaIdentity(IntPtr window, int processId)
+        {
+            if (SHGetPropertyStoreForWindow(window, typeof(IPropertyStore).GUID, out var store) == 0)
+            {
+                var appUserModelId = new PropertyKey(new Guid("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3"), 5);
+                try
+                {
+                    int result = store.GetValue(appUserModelId, out var value);
+                    try
+                    {
+                        if (result == 0 && value.Type == 31 && Marshal.PtrToStringUni(value.String) is { Length: > 0 } id)
+                            return (id, null);
+                    }
+                    finally { PropVariantClear(ref value); }
+                }
+                finally { Marshal.ReleaseComObject(store); }
+            }
+
+            var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+            if (process == IntPtr.Zero) return default;
+            try
+            {
+                var buffer = new StringBuilder(260);
+                uint appIdLength = (uint)buffer.Capacity;
+                if (GetApplicationUserModelId(process, ref appIdLength, buffer) == 0 && buffer.Length > 0)
+                    return (buffer.ToString(), null);
+
+                buffer.Clear();
+                int pathLength = buffer.Capacity;
+                return QueryFullProcessImageName(process, 0, buffer, ref pathLength)
+                    ? (null, buffer.ToString()) : default;
+            }
+            finally { CloseHandle(process); }
+        }
     }
-} 
+}

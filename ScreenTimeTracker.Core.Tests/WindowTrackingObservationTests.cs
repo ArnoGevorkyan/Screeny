@@ -3,6 +3,7 @@ using Microsoft.VisualStudio.TestTools.UnitTesting;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using ScreenTimeTracker.Tests;
+using Windows.Media.Control;
 
 namespace ScreenTimeTracker.Core.Tests;
 
@@ -42,6 +43,45 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
         Poll(20, 0);
         Poll(22, 0);
         AssertSlice(_finalized.Single(), Idle, 10, 20);
+    }
+
+    [TestMethod]
+    [DataRow("OtherPlayer", true, "Player", null, true)]
+    [DataRow("Player", false, "Player", null, true)]
+    [DataRow("player", true, "Player", null, false)]
+    [DataRow("Player", true, null, null, true)]
+    [DataRow("/Other/Player.exe", true, null, "/Apps/Player.exe", true)]
+    [DataRow("/apps/player.exe", true, null, "/Apps/Player.exe", false)]
+    [DataRow("player.exe", true, null, "/Apps/Player.exe", false)]
+    public void Poll_AwayWithMedia_OnlyPlayingForegroundAppKeepsItsVisit(
+        string sourceAppId, bool playing, string? foregroundAppId, string? foregroundPath, bool expectIdle)
+    {
+        _tracker.StopTracking();
+        _tracker.ForegroundWindowForTest = (IntPtr)1;
+        _tracker.ReadWindowOwnerForTest = _ => (11u, ProcessId);
+        _tracker.ReadMediaIdentityForTest = (_, _) => (foregroundAppId, foregroundPath);
+        _tracker.RequestMediaManagerForTest = () => Task.FromResult(new GlobalSystemMediaTransportControlsSessionManager(
+            new MediaSession("BackgroundPlayer", GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing),
+            new MediaSession(sourceAppId, playing
+                ? GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                : GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)));
+        _tracker.StartTracking();
+
+        Poll(301, 301);
+        Poll(3600, 3600);
+        _tracker.StopTracking();
+
+        using var foreground = Process.GetCurrentProcess();
+        if (!expectIdle)
+        {
+            AssertSlice(_finalized.Single(), foreground.ProcessName, 0, 3600);
+        }
+        else
+        {
+            Assert.HasCount(2, _finalized);
+            AssertSlice(_finalized[0], foreground.ProcessName, 0, 301);
+            AssertSlice(_finalized[1], Idle, 301, 3600);
+        }
     }
 
     [TestMethod]
