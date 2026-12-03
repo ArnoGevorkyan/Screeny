@@ -6,9 +6,9 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 VISITS = [
-    (0, "JourneyEdit", "Journey Editor", "01:00", 1260),
+    (0, "JourneyEdit", "Journey Editor", "01:00", 1260.0006),
     (0, "JourneyWeb", "Journey Browser", "02:00", 420),
-    (0, "JourneyEdit", "Journey Editor", "03:00", 600),
+    (0, "JourneyEdit", "Journey Editor", "03:00", 599.9994),
     (0, "JourneyWeb", "Journey Browser", "04:00", 3),
     (0, "JourneyOpen", "Journey Open", "05:00", None),
     (0, "IdleWorkshop", "Idle Workshop", "05:10", 7),
@@ -23,6 +23,8 @@ VISITS = [
     (32, "JourneyOld", "Journey Old", "09:00", 9000),
     (-1, "JourneyFuture", "Journey Future", "09:00", 7200),
 ]
+TICKS_PER_SECOND = 10_000_000
+SUM_TICKS = "sum(cast(round(duration * 10000) as integer))"
 
 
 def seed(db):
@@ -34,7 +36,8 @@ def seed(db):
         start = datetime.fromisoformat(f"{day}T{time}")
         end = None if seconds is None else start + timedelta(seconds=seconds)
         rows.append((str(day), process, name, start.isoformat(), end and end.isoformat(),
-                     60000 if seconds is None else seconds * 1000, int(end is None), (end or start).isoformat()))
+                     60000 if seconds is None else round(seconds * TICKS_PER_SECOND) / 10000,
+                     int(end is None), (end or start).isoformat()))
     with closing(sqlite3.connect(db)) as connection, connection:
         connection.execute("""CREATE TABLE app_usage (
             id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, process_name TEXT NOT NULL,
@@ -60,15 +63,16 @@ def reports(db):
         for label, start, end, ranked in selections:
             where = "WHERE end_time IS NOT NULL AND date BETWEEN ? AND ? AND process_name COLLATE NOCASE != 'Screeny'"
             bounds = (str(start), str(end))
-            total, = connection.execute(f"SELECT sum(duration) FROM app_usage {where}", bounds).fetchone()
-            idle, = connection.execute(f"""SELECT coalesce(sum(duration), 0) FROM app_usage {where}
+            total, = connection.execute(f"SELECT {SUM_TICKS} FROM app_usage {where}", bounds).fetchone()
+            idle, = connection.execute(f"""SELECT coalesce({SUM_TICKS}, 0) FROM app_usage {where}
                 AND process_name COLLATE NOCASE = 'Idle / Away'""", bounds).fetchone()
-            apps = connection.execute(f"""SELECT coalesce(app_name, process_name), sum(duration) AS ms
+            apps = connection.execute(f"""SELECT coalesce(app_name, process_name), {SUM_TICKS} AS ticks
                 FROM app_usage {where} GROUP BY process_name COLLATE NOCASE
-                HAVING ms >= 5000 ORDER BY ms DESC, process_name COLLATE NOCASE""", bounds).fetchall()
+                HAVING ticks >= ? ORDER BY ticks DESC, process_name COLLATE NOCASE""",
+                (*bounds, 5 * TICKS_PER_SECOND)).fetchall()
             yield dict(Label=label, Start=str(start), End=str(end), Ranked=ranked,
-                       Seconds=total // 1000, IdleSeconds=idle // 1000,
-                       Apps=[dict(Name=name, Seconds=ms // 1000) for name, ms in apps])
+                       Seconds=total // TICKS_PER_SECOND, IdleSeconds=idle // TICKS_PER_SECOND,
+                       Apps=[dict(Name=name, Seconds=ticks // TICKS_PER_SECOND) for name, ticks in apps])
 
 
 mode, path = sys.argv[1:]

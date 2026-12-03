@@ -11,6 +11,60 @@ namespace ScreenTimeTracker.Ledger.Tests;
 public sealed class UsageReportAggregationTests : LedgerFixture
 {
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Reports_FractionalMilliseconds_PreserveExactTotalsBeforeAndAfterCommit(bool separated)
+    {
+        var start = new DateTimeOffset(Start, TimeSpan.Zero).AddTicks(8);
+        var firstDuration = TimeSpan.FromTicks(separated ? 69_993_003 : 70_006_003);
+        var secondDuration = TimeSpan.FromTicks(separated ? 69_993_003 : 69_993_997);
+        var secondStart = start + firstDuration + (separated ? TimeSpan.FromSeconds(2) : TimeSpan.Zero);
+        Assert.IsTrue(UsageSlice.TryCreate("fixture-first", "First", "", start, start + firstDuration, firstDuration, out var first));
+        Assert.IsTrue(UsageSlice.TryCreate("fixture-second", "Second", "", secondStart, secondStart + secondDuration, secondDuration, out var second));
+        var day = start.Date;
+        var expected = firstDuration + secondDuration;
+        using (var db = OpenDatabase())
+        {
+            CheckReports(db, new([first!, second!], null, null));
+            Assert.IsEmpty(db.GetRawRecordsForDateRange(day, day));
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(first!));
+            CheckReports(db, new([first!, second!], null, null));
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(second!));
+            Assert.AreEqual(PersistenceResult.DuplicateIgnored, db.SaveSliceWithResult(second!));
+        }
+
+        using var reopened = OpenDatabase();
+        CheckReports(reopened, new([], null, null));
+        using var connection = new SqliteConnection($"Data Source={DatabasePath};Mode=ReadOnly");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT duration FROM app_usage ORDER BY id";
+        using var rows = command.ExecuteReader();
+        Assert.IsTrue(rows.Read());
+        Assert.AreEqual(firstDuration.TotalMilliseconds, rows.GetDouble(0));
+        Assert.AreEqual((long)firstDuration.TotalMilliseconds, rows.GetInt64(0));
+        Assert.IsTrue(rows.Read());
+        Assert.AreEqual(secondDuration.TotalMilliseconds, rows.GetDouble(0));
+        Assert.IsFalse(rows.Read());
+
+        void CheckReports(DatabaseService db, UsageReportSnapshot snapshot)
+        {
+            var hourly = new List<AppUsageRecord>();
+            var apps = db.GetDetailRecordsWithLive(day, snapshot, hourly, requireHistory: true)!;
+            var range = db.GetDashboardRecordsWithLive(day, day, snapshot)!;
+            CollectionAssert.AreEquivalent(new[] { firstDuration, secondDuration }, apps.Select(r => r.Duration).ToArray());
+            foreach (var visits in new[] { hourly, range })
+            {
+                Assert.HasCount(2, visits);
+                var report = DashboardUsage.Calculate(visits, day, day, day.AddDays(1));
+                Assert.AreEqual(expected, report.Total);
+                var bins = UsageIntervals.HourlyHours(report.Visits, TimeZoneInfo.Utc, day.AddDays(1));
+                Assert.AreEqual(expected.TotalHours, bins.Values.Sum(), 1e-12);
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task Reports_ConsistentLongVisit_CountsFullDurationBeforeAndAfterCommit()
     {
         var start = Start.Date.AddHours(1);
