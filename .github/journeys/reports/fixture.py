@@ -20,6 +20,7 @@ VISITS = [
     (3, "JourneyEdit", "Journey Editor", "10:00", 2700),
     (6, "JourneyWeb", "Journey Browser", "09:00", 1500),
     (7, "JourneyMail", "Journey Mail", "09:00", 3300),
+    (29, "JourneyThirty", "Journey Thirtieth", "09:00", 780),
     (32, "JourneyOld", "Journey Old", "09:00", 9000),
     (-1, "JourneyFuture", "Journey Future", "09:00", 7200),
 ]
@@ -58,6 +59,9 @@ def reports(db):
         ("Yesterday", yesterday, yesterday, False),
         ("Last 7 days", today - timedelta(days=6), today, True),
         ("This month", today.replace(day=1), today, True),
+        ("Last 30 days", today - timedelta(days=29), today, True),
+        ("Last 7 days first day", today - timedelta(days=6), today - timedelta(days=6), False),
+        ("Last 30 days first day", today - timedelta(days=29), today - timedelta(days=29), False),
     ]
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         for label, start, end, ranked in selections:

@@ -40,6 +40,6 @@ The Idle subtotal matches the tracker's full `Idle / Away` process marker, ignor
 
 The range list groups visits by process with the same ranking as Most Used. Switching to individual visits uses the loaded report; it doesn't reread SQLite or redraw the chart. Range rows and live overlay rows follow the daily list's rules in `DashboardUsage`: visits shorter than `ShortestListedVisit` (5 s), Screeny's own process, and filtered system processes are left out, and Idle / Away stays. A ranked app shows once its total reaches 5 s, so the top row matches Most Used.
 
-Hiding or minimizing the window pauses dashboard reads and redraws, but not tracking or history writes. Showing the window again reloads the selected dates once, unless a read error is waiting for the user to retry.
+Hiding or minimizing the window pauses dashboard reads and redraws, but not tracking or history writes. Showing the window again reloads the selected dates once, unless a read error is waiting for the user to retry. While visible, the dashboard timer can update relative date labels at midnight without reading history or running periodic tracking work when paused.
 
 See the [repository guidelines](../AGENTS.md#reliability-rules) before you change tracking, storage, or aggregation.

@@ -203,14 +203,7 @@ namespace ScreenTimeTracker
             finally
             {
                 bool isTracking = _trackingService.IsTracking;
-                if (isTracking)
-                {
-                    _updateTimer.Start();
-                }
-                else
-                {
-                    _updateTimer.Stop();
-                }
+                UpdateDashboardTimer();
 
                 _viewModel.IsTracking = isTracking;
             }

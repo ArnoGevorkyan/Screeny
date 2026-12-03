@@ -16,6 +16,7 @@ Screeny shows how much time you spend in each app on Windows 11. It works offlin
 While Screeny runs, it records time for the app you are using.
 
 - To see other dates, select the date button. Select a preset such as **Last 7 days**, or select a day in the calendar and then select **Done**.
+- The selected dates stay the same at midnight. Select **Today** to see the new day.
 - To pause or resume tracking, select the status button that shows **Active** or **Paused**.
 - When you close the window, Screeny keeps running in the notification area. To open the window again, select the Screeny icon. To quit, right-click the icon and select **Exit**.
 - If the status shows **Saving delayed**, keep Screeny open so it can try again to save your usage. If it shows **Some usage not saved**, some of your usage is missing from your history.
