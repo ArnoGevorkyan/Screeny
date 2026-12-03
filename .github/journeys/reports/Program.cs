@@ -136,6 +136,7 @@ internal sealed class Probe(Process app)
             return $"midnight={Bucket(@"\b(?:12\s*AM|00:00|midnight)\b", "50")} | 7 PM={Bucket(@"\b(?:7\s*PM|19:00)\b", "35")}";
         }
 
+        CheckRangeListSortLayout(area, output);
         CheckMostUsedLayout(reports, area, output);
     }
 
@@ -244,17 +245,7 @@ internal sealed class Probe(Process app)
             }
             finally
             {
-                var visible = System.Windows.Rect.Intersect(list.Current.BoundingRectangle, viewport);
-                if (GetForegroundWindow() != _window || visible.IsEmpty)
-                    throw new InvalidOperationException("could not capture the visible Screeny app list");
-                var crop = new Rectangle((int)Math.Ceiling(visible.X), (int)Math.Ceiling(visible.Y),
-                    (int)Math.Floor(visible.Width) - 1, (int)Math.Floor(visible.Height) - 1);
-                if (!area.Contains(crop))
-                    throw new InvalidOperationException("could not capture the visible Screeny app list");
-                using var image = new Bitmap(crop.Width, crop.Height);
-                using var graphics = Graphics.FromImage(image);
-                graphics.CopyFromScreen(crop.Location, Point.Empty, crop.Size);
-                image.Save(Path.Combine(output, $"app-list-{width}.png"), System.Drawing.Imaging.ImageFormat.Png);
+                CaptureAppList(list, viewport, area, Path.Combine(output, $"app-list-{width}.png"));
             }
 
             System.Windows.Rect Bounds(string text)
@@ -272,6 +263,71 @@ internal sealed class Probe(Process app)
         if (Id("HistoryDashboard")?.TryGetCurrentPattern(ScrollPattern.Pattern, out var reset) == true &&
             ((ScrollPattern)reset).Current.VerticallyScrollable)
             ((ScrollPattern)reset).SetScrollPercent(ScrollPattern.NoScroll, 0);
+    }
+
+    private void CheckRangeListSortLayout(Rectangle area, string output)
+    {
+        var dpi = GetDpiForWindow(_window);
+        if (dpi == 0)
+            throw new InvalidOperationException("could not read the Screeny window DPI");
+        var scale = dpi / 96.0;
+        const double cardContentInset = 13;
+        foreach (var width in new[] { 1000, 600 })
+        {
+            _journey = $"ARN-244 range list sort at {width}px";
+            var screenWidth = (int)Math.Round(width * scale);
+            if (!SetWindowPos(_window, 0, area.X + 8, area.Y + 8, screenWidth, area.Height - 16, 0x0004))
+                throw new InvalidOperationException($"could not resize Screeny: Win32 error {Marshal.GetLastWin32Error()}");
+
+            var dashboard = Id("HistoryDashboard")!;
+            if (dashboard.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern) &&
+                ((ScrollPattern)pattern).Current.VerticallyScrollable)
+                ((ScrollPattern)pattern).SetScrollPercent(ScrollPattern.NoScroll, 100);
+
+            var list = Id("UsageListView")!;
+            var measured = "";
+            try
+            {
+                WaitFor("visible range list sort at the card content edge", "pass", () =>
+                {
+                    if (!GetWindowRect(_window, out var frame) || frame.Right - frame.Left != screenWidth)
+                        return $"window width={frame.Right - frame.Left}px, expected {screenWidth}px";
+                    var sort = Id("RangeListMode");
+                    if (!Visible(sort) || Text(sort) != "Application list view")
+                        return $"sort is hidden or named [{Text(sort)}]";
+                    var bounds = sort!.Current.BoundingRectangle;
+                    var card = list.Current.BoundingRectangle;
+                    var visibleCard = System.Windows.Rect.Intersect(card, dashboard.Current.BoundingRectangle);
+                    if (!visibleCard.Contains(bounds))
+                        return $"sort={bounds} is not within the visible app list={visibleCard}";
+
+                    var contentRight = card.Right - cardContentInset * scale;
+                    measured = FormattableString.Invariant($"sort right={bounds.Right:F1}px, content right={contentRight:F1}px");
+                    return Math.Abs(bounds.Right - contentRight) <= 1 ? "pass" : measured;
+                });
+                Console.WriteLine($"PASS {_journey}: {measured}");
+            }
+            finally
+            {
+                CaptureAppList(list, dashboard.Current.BoundingRectangle, area,
+                    Path.Combine(output, $"app-list-range-sort-{width}.png"));
+            }
+        }
+    }
+
+    private void CaptureAppList(AutomationElement list, System.Windows.Rect viewport, Rectangle area, string path)
+    {
+        var visible = System.Windows.Rect.Intersect(list.Current.BoundingRectangle, viewport);
+        if (GetForegroundWindow() != _window || visible.IsEmpty)
+            throw new InvalidOperationException("could not capture the visible Screeny app list");
+        var crop = new Rectangle((int)Math.Ceiling(visible.X), (int)Math.Ceiling(visible.Y),
+            (int)Math.Floor(visible.Width) - 1, (int)Math.Floor(visible.Height) - 1);
+        if (!area.Contains(crop))
+            throw new InvalidOperationException("could not capture the visible Screeny app list");
+        using var image = new Bitmap(crop.Width, crop.Height);
+        using var graphics = Graphics.FromImage(image);
+        graphics.CopyFromScreen(crop.Location, Point.Empty, crop.Size);
+        image.Save(path, System.Drawing.Imaging.ImageFormat.Png);
     }
 
     private void SelectPreset(string label)
@@ -536,6 +592,7 @@ internal sealed class Probe(Process app)
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint window);
     [DllImport("user32.dll")] private static extern bool ShowWindow(nint window, int command);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(nint window, out WindowFrame frame);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(nint window, nint after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint pid);
     [DllImport("user32.dll")] private static extern nint WindowFromPoint(Point point);
