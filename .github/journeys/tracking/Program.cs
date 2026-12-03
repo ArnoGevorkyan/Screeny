@@ -112,6 +112,36 @@ internal static class Probe
             return;
         }
 
+        _stage = "returnToShortVisit";
+        Switch(aw, a);
+        Hold(aw, a, 3700);
+        Switch(screeny, app, neutral);
+        string? ledger = null;
+        bool ReadShortVisit(int count)
+        {
+            ledger = ReadLedger(args, JsonSerializer.Serialize(new { shortReturn = count }));
+            if (ledger.StartsWith("FAIL ", StringComparison.Ordinal)) throw new Stop(ledger);
+            return ledger.StartsWith("SHORT ", StringComparison.Ordinal);
+        }
+        Wait(() => ReadShortVisit(1), "shortVisitCommitted", 8000);
+
+        Switch(aw, a);
+        Hold(aw, a, 6200);
+        Wait(() => Foreground(aw, a) && Id(screeny, "TotalScreenTime")?.Current.Name is { } total &&
+            total != "0s" && total != ledger!.Split()[1] && ReadDailyDuration(screeny) == total,
+            "dailyListAndHeadlineWhileLive", 14000);
+        Switch(screeny, app, neutral);
+        var trackingButton = Id(screeny, "TrackingStatusButton")!;
+        ((InvokePattern)trackingButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        Wait(() => Status(screeny) == "Paused" && ReadShortVisit(2), "shortReturnCommittedAfterPause", 9000);
+        var expectedTotal = ledger!.Split()[1];
+        Wait(() => Id(screeny, "TotalScreenTime")?.Current.Name == expectedTotal &&
+            ReadDailyDuration(screeny) == expectedTotal, $"pausedDailyListAndHeadline should both show {expectedTotal}", 9000);
+        Console.WriteLine($"PASS daily short visit plus return matches SQLite at {expectedTotal}");
+        trackingButton = Id(screeny, "TrackingStatusButton")!;
+        ((InvokePattern)trackingButton.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
+        Wait(() => Status(screeny) == "Active", "resumeAfterShortReturn", 8000);
+
         var observationFrom = DateTimeOffset.UtcNow;
         var visits = new List<Visit>();
         DateTimeOffset? screenyFrom = null;
@@ -364,6 +394,19 @@ internal static class Probe
             new PropertyCondition(AutomationElement.AutomationIdProperty, id));
 
     private static string? Status(nint window) => Id(window, "TrackingStatusText")?.Current.Name;
+
+    private static string? ReadDailyDuration(nint window)
+    {
+        if (Id(window, "UsageListView")?.GetCurrentPattern(ItemContainerPattern.Pattern) is not ItemContainerPattern list)
+            return null;
+        var row = list.FindItemByProperty(null, null, null);
+        if (row == null || list.FindItemByProperty(row, null, null) != null) return null;
+        if (row.TryGetCurrentPattern(VirtualizedItemPattern.Pattern, out var pattern))
+            ((VirtualizedItemPattern)pattern).Realize();
+        var fields = row.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+        return fields.Count == 2 ? fields[1].Current.Name : row.Current.Name.Split(", ").Last();
+    }
 
     private static void Place(nint w, int x, int y, int width, int height) =>
         Need(SetWindowPos(w, 0, x, y, width, height, 0x0014), "placeOwnedWindow");

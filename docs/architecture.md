@@ -32,7 +32,7 @@ Live snapshots use the elapsed time through the tracker's last observation. For 
 
 The hourly chart uses saved offsets to split visits at local hour and offset changes. The two occurrences of a repeated hour have separate bars when the second has usage. Rows without offsets keep their wall-clock placement, and the headline still uses stored durations.
 
-The app list skips stored rows without an end time and never rewrites them. A row with an end time counts its stored duration, even when an older version saved it with `is_focused = 1`. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. Headline totals and the active-day average include short visits that the daily list filters out.
+The app list skips stored rows without an end time and never rewrites them. A row with an end time counts its stored duration, even when an older version saved it with `is_focused = 1`. It groups by process name, which is also the icon key, and shows the saved application name. Rows with no saved name, or with the generic `Microsoft® Windows® Operating System` product name, show the process name. The daily list applies the five-second minimum to each app's combined total; an open visit contributes once it reaches five seconds on its own. Today's scheduled refresh updates the daily list and chart from one read.
 
 The Idle subtotal matches the tracker's full `Idle / Away` process marker, ignoring case. An app's display name does not affect this subtotal.
 

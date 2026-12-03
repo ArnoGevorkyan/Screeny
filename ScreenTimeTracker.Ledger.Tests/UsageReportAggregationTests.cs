@@ -149,6 +149,30 @@ public sealed class UsageReportAggregationTests : LedgerFixture
     }
 
     [TestMethod]
+    public void DailyReport_ShortStoredVisitAndReturningApp_GroupsBeforeFiltering()
+    {
+        var day = Start.Date;
+        var first = CreateSlice("fixture-editor", Start, 4);
+        var second = CreateSlice("fixture-editor", Start.AddMinutes(1), 6);
+        using (var db = OpenDatabase())
+        {
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(first));
+            AssertReports(db, () => new([], OpenVisit(first.ProcessName, first.ApplicationName, Start.AddMinutes(1), 3), null),
+                [], [(first.ProcessName, first.ApplicationName, 4d)]);
+            var expected = new[] { (first.ProcessName, first.ApplicationName, 10d) };
+            var visits = new[] { (first.ProcessName, first.ApplicationName, 4d), (first.ProcessName, first.ApplicationName, 6d) };
+            AssertReports(db, () => new([], OpenVisit(first.ProcessName, first.ApplicationName, Start.AddMinutes(1), 6), null), expected, visits);
+            AssertReports(db, () => new([second], OpenVisit(first.ProcessName, first.ApplicationName, Start.AddMinutes(1), 6, finalized: second), null),
+                expected, visits);
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(second));
+        }
+
+        using var reopened = OpenDatabase();
+        AssertReports(reopened, () => new([], null, null), [(first.ProcessName, first.ApplicationName, 10d)],
+            [(first.ProcessName, first.ApplicationName, 4d), (first.ProcessName, first.ApplicationName, 6d)], day);
+    }
+
+    [TestMethod]
     public void Reports_UnfinishedLegacyRowAndOpenAwayVisit_OnlyCountCurrentAwayVisit()
     {
         using var db = OpenDatabase();
