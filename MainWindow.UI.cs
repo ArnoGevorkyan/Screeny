@@ -9,6 +9,10 @@ using ScreenTimeTracker.Helpers;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using ScreenTimeTracker.Services;
+using LiveChartsCore.SkiaSharpView.Painting;
+using Microsoft.UI.System;
+using SkiaSharp;
+using Windows.UI.ViewManagement;
 
 namespace ScreenTimeTracker
 {
@@ -26,6 +30,8 @@ namespace ScreenTimeTracker
         private volatile bool _dashboardVisible;
         private DateTime _dateLabelsDay;
         private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
+        private readonly UISettings _chartColors = new();
+        private ThemeSettings? _chartTheme;
 
         private int InvalidateUsageView()
         {
@@ -93,6 +99,7 @@ namespace ScreenTimeTracker
                 _viewModel.CurrentTimePeriod,
                 _viewModel.SelectedDate,
                 _viewModel.SelectedEndDate);
+            RefreshChartLabelPaint();
 
             var total = TimeUtil.FormatTimeSpan(usage.Total);
             if (ChartTimeValue != null)
@@ -102,6 +109,45 @@ namespace ScreenTimeTracker
             UpdateSummaryTab(usage.Visits, total);
             if (_viewModel.IsDateRangeSelected)
                 UpdateAveragePanel(usage.DailyAverage);
+        }
+
+        private void Chart_Loaded(object sender, RoutedEventArgs args)
+        {
+            ((FrameworkElement)sender).ActualThemeChanged += Chart_ActualThemeChanged;
+            _chartTheme = ThemeSettings.CreateForWindowId(AppWindow.Id);
+            _chartTheme.Changed += ChartThemeChanged;
+            RefreshChartLabelPaint();
+        }
+
+        private void Chart_Unloaded(object sender, RoutedEventArgs args)
+        {
+            ((FrameworkElement)sender).ActualThemeChanged -= Chart_ActualThemeChanged;
+            if (_chartTheme is { } theme)
+                theme.Changed -= ChartThemeChanged;
+            _chartTheme = null;
+        }
+
+        private void ChartThemeChanged(ThemeSettings sender, object args) =>
+            DispatcherQueue.TryEnqueue(RefreshChartLabelPaint);
+
+        private void Chart_ActualThemeChanged(FrameworkElement sender, object args) =>
+            RefreshChartLabelPaint();
+
+        private void RefreshChartLabelPaint()
+        {
+            if (_disposed || UsageChartLive is not { IsLoaded: true, XAxes: { } xAxes, YAxes: { } yAxes }) return;
+            var ink = UsageChartLive.ActualTheme == ElementTheme.Dark ? SKColors.White : SKColors.Black;
+            if (_chartTheme?.HighContrast == true)
+            {
+                var color = _chartColors.UIElementColor(UIElementType.WindowText);
+                ink = new SKColor(color.R, color.G, color.B);
+            }
+
+            foreach (var axis in xAxes.Concat(yAxes))
+            {
+                if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
+                    axis.LabelsPaint = new SolidColorPaint(ink);
+            }
         }
 
         // ---------------- Restored helper methods ----------------

@@ -72,6 +72,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/corruption/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/corruption"
 
+      - name: Chart and keyboard date picker theme contrast
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/theme/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/theme"
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}
         with:
@@ -85,6 +89,8 @@ jobs:
             ${{ runner.temp }}/screeny-journeys/dst/*-chart.png
             ${{ runner.temp }}/screeny-journeys/corruption/corruption.txt
             ${{ runner.temp }}/screeny-journeys/corruption/corruption.png
+            ${{ runner.temp }}/screeny-journeys/theme/theme.txt
+            ${{ runner.temp }}/screeny-journeys/theme/*.png
           retention-days: 7
           if-no-files-found: ignore
 

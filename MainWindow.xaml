@@ -210,6 +210,7 @@
                         x:Name="UsageChartLive"
                         Grid.Row="1"
                         Height="160"
+                        Loaded="Chart_Loaded" Unloaded="Chart_Unloaded"
                         TooltipPosition="Top">
                     </lvc:CartesianChart>
                 </Grid>

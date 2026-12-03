@@ -34,6 +34,7 @@ If you have the optional local project in the [ignored](../.gitignore) `ScreenTi
 
 - **Desktop** launches the unsigned x64 app on a disposable Windows desktop. It checks startup (including with a damaged history file), foreground visits and their local executable names, manual clock changes in both directions, idle, and Pause. It also checks date presets and first-day selection by pointer and keyboard, ranking, long visits, both New York daylight saving transitions, save recovery, Reset under a SQLite write lock, and tray Exit.
   It also checks SQLite at the window's end-session callback boundary without signing out Windows.
+  The theme journey measures chart label and date picker caption contrast and checks keyboard access after switching themes in one session.
 - **FAT32 and exFAT** checks recovery from a failed write on disposable volumes where Windows cannot return the ledger's file ID.
 
 The jobs use synthetic data. A failed check prints the journey and the expected and observed results. Desktop observations are kept for seven days.

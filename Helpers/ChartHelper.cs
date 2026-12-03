@@ -66,13 +66,6 @@ namespace ScreenTimeTracker.Helpers
                 seriesColor = SKColors.DodgerBlue;
             }
             
-            // Create a darker color for axis text for better contrast
-            SKColor axisColor = SKColors.Black;
-            if (Application.Current.RequestedTheme == ApplicationTheme.Dark)
-            {
-                axisColor = SKColors.White;
-            }
-            
             if (viewMode == ChartViewMode.Hourly)
             {
                 var now = DateTime.Now;
@@ -212,7 +205,6 @@ namespace ScreenTimeTracker.Helpers
                         ForceStepToMin = true,
                         MinStep        = 1,
                         TextSize       = 11,
-                        LabelsPaint    = new SolidColorPaint(axisColor),
                         SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100))
                     }
                 };
@@ -225,7 +217,6 @@ namespace ScreenTimeTracker.Helpers
                         Name            = string.Empty,
                         NamePaint       = null,
                         NameTextSize    = 12,
-                        LabelsPaint     = new SolidColorPaint(axisColor),
                         TextSize        = 11,
                         MinLimit        = 0,
                         MaxLimit        = 1,
@@ -404,7 +395,6 @@ namespace ScreenTimeTracker.Helpers
                         ForceStepToMin = true,
                         MinStep        = minStep,
                         TextSize       = 11,
-                        LabelsPaint    = new SolidColorPaint(axisColor),
                         SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100))
                     }
                 };
@@ -416,7 +406,6 @@ namespace ScreenTimeTracker.Helpers
                         Name            = string.Empty,
                         NamePaint       = null,
                         NameTextSize    = 12,
-                        LabelsPaint     = new SolidColorPaint(axisColor),
                         TextSize        = 11,
                         MinLimit        = 0,
                         MaxLimit        = yAxisMax,
