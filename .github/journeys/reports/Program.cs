@@ -145,6 +145,7 @@ internal sealed class Probe(Process app)
             600 * (int)dpi / 96, 450 * (int)dpi / 96, 0x0004))
             throw new InvalidOperationException("could not resize the owned Screeny window");
 
+        double shortNameHeight = 0;
         foreach (var label in new[] { "Today", "Yesterday" })
         {
             var report = reports.Single(report => report.Label == label);
@@ -166,7 +167,12 @@ internal sealed class Probe(Process app)
             {
                 WaitFor($"{label} Most Used duration {expectedTime} in the dashboard viewport", "visible", () =>
                     ObserveMostUsedBounds("MostUsedAppTime"));
-                Console.WriteLine($"PASS {_journey}: {label}, {top.Name.Length} characters, {expectedTime} visible");
+                var nameHeight = Id("MostUsedApp")!.Current.BoundingRectangle.Height;
+                if (label == "Today")
+                    shortNameHeight = nameHeight;
+                else if (Math.Abs(nameHeight - shortNameHeight) > 1)
+                    throw new InvalidOperationException($"expected a single-line app name of height {shortNameHeight}, found height {nameHeight}");
+                Console.WriteLine($"PASS {_journey}: {label}, {top.Name.Length} characters on one line, {expectedTime} visible");
             }
             finally
             {

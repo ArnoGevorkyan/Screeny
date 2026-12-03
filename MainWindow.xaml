@@ -302,6 +302,7 @@
                             </Grid>
                             <TextBlock x:Name="MostUsedApp" Grid.Column="2"
                                        Text="None"
+                                       TextWrapping="NoWrap"
                                        TextTrimming="CharacterEllipsis"
                                        ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                                        Style="{ThemeResource BodyStrongTextBlockStyle}"
