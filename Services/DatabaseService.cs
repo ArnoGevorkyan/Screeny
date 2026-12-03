@@ -205,41 +205,6 @@ namespace ScreenTimeTracker.Services
         // Check if database was initialized correctly
         public bool IsDatabaseInitialized() => _initializedSuccessfully;
 
-        internal int SchemaVersion
-        {
-            get
-            {
-                if (!_initializedSuccessfully)
-                {
-                    return 0;
-                }
-
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                using var command = connection.CreateCommand();
-                command.CommandText = "PRAGMA user_version;";
-                var result = command.ExecuteScalar();
-                return result != null ? Convert.ToInt32(result) : 0;
-            }
-        }
-
-        internal string CurrentJournalMode
-        {
-            get
-            {
-                if (!_initializedSuccessfully)
-                {
-                    return string.Empty;
-                }
-
-                using var connection = CreateConnection();
-                OpenConnection(connection);
-                using var command = connection.CreateCommand();
-                command.CommandText = "PRAGMA journal_mode;";
-                return command.ExecuteScalar()?.ToString() ?? string.Empty;
-            }
-        }
-
         private void InitializeDatabase()
         {
             try
@@ -417,12 +382,6 @@ namespace ScreenTimeTracker.Services
             command.CommandText = $"PRAGMA journal_mode = {JournalMode};";
             if (!string.Equals(command.ExecuteScalar() as string, JournalMode, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Could not enable WAL for the Screeny database.");
-        }
-
-        public bool SaveSlice(UsageSlice slice)
-        {
-            var result = SaveSliceWithResult(slice);
-            return result == PersistenceResult.Saved || result == PersistenceResult.DuplicateIgnored;
         }
 
         public PersistenceResult SaveSliceWithResult(UsageSlice slice)

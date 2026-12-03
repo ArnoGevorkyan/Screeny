@@ -178,7 +178,9 @@ namespace ScreenTimeTracker.Services
 #endif
         
         public bool IsTracking { get; private set; }
-        public AppUsageRecord? CurrentRecord
+
+#if UNIT_TEST
+        internal AppUsageRecord? CurrentRecord
         {
             get
             {
@@ -188,6 +190,7 @@ namespace ScreenTimeTracker.Services
                 }
             }
         }
+#endif
 
         public WindowTrackingService()
         {
@@ -363,7 +366,8 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        public IEnumerable<AppUsageRecord> GetRecords()
+#if UNIT_TEST
+        internal IEnumerable<AppUsageRecord> GetRecords()
         {
             lock (_lockObject)
             {
@@ -373,6 +377,7 @@ namespace ScreenTimeTracker.Services
                 return live;
             }
         }
+#endif
 
         private (AppUsageRecord Record, DateTimeOffset Start, TaskCompletionSource<UsageSlice?> Completion)? _reportingVisit;
 

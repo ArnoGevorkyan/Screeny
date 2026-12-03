@@ -426,39 +426,5 @@ namespace ScreenTimeTracker.Helpers
             return totalTime;
         }
 
-        /// <summary>
-        /// Forces a refresh of the chart by clearing and rebuilding it
-        /// </summary>
-        /// <param name="chart">The chart to refresh</param>
-        /// <param name="usageRecords">Collection of usage records</param>
-        /// <param name="viewMode">Current chart view mode</param>
-        /// <param name="timePeriod">Current time period</param>
-        /// <param name="selectedDate">Selected date</param>
-        /// <param name="selectedEndDate">Optional end date for range</param>
-        /// <returns>The total time calculated from the records</returns>
-        public static TimeSpan ForceChartRefresh(
-            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart, 
-            ICollection<AppUsageRecord> usageRecords,
-            ChartViewMode viewMode,
-            TimePeriod timePeriod,
-            DateTime selectedDate,
-            DateTime? selectedEndDate = null)
-        {
-            // Manually clear and rebuild the chart
-            if (chart != null)
-            {
-                // First clear the chart
-                chart.Series = new ISeries[] { };
-                
-                // Then update it
-                var totalTime = UpdateUsageChart(chart, usageRecords, viewMode, timePeriod, selectedDate, selectedEndDate);
-                
-                return totalTime;
-            }
-            else
-            {
-                return TimeSpan.Zero;
-            }
-        }
     }
 }
