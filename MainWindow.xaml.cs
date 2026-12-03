@@ -1,4 +1,6 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Windowing;
@@ -376,6 +378,11 @@ namespace ScreenTimeTracker
             _trayIconHelper?.AddIcon(trayTooltip);
 
             SetTrackingRequested(true);
+            TrackingStatusButton.RegisterPropertyChangedCallback(AutomationProperties.NameProperty, (_, _) =>
+            {
+                if (_dashboardVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+                    FrameworkElementAutomationPeer.CreatePeerForElement(TrackingStatusButton)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            });
             _appWindow.Changed += AppWindow_Changed;
             UpdateDashboardVisibility();
 

@@ -184,7 +184,7 @@ namespace ScreenTimeTracker
         private void UpdateTrackingState()
         {
             bool trackingBlocked = _trackingPauseReasons != TrackingPauseReason.None;
-            AutomationProperties.SetName(TrackingStatusButton, (_trackingRequested, trackingBlocked) switch
+            AutomationProperties.SetHelpText(TrackingStatusButton, (_trackingRequested, trackingBlocked) switch
             {
                 (true, false) => "Pause tracking",
                 (false, false) => "Resume tracking",
