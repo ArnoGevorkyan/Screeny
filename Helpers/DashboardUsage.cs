@@ -10,7 +10,16 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
 
     internal static bool IsListed(AppUsageRecord record) =>
         record.Duration >= ShortestListedVisit &&
-        !ProcessFilter.ShouldIgnoreProcess(ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName));
+        GetReportableProcessName(record.ProcessName) != null;
+
+    internal static string? GetReportableProcessName(string processName)
+    {
+        var name = ApplicationNameNormalizer.NormalizeProcessName(processName);
+        return ProcessFilter.ShouldIgnoreProcess(name) ? null : name;
+    }
+
+    internal static bool IsShortIgnoredRow(AppUsageRecord record) =>
+        ProcessFilter.ShouldIgnoreProcess(record.ProcessName) && record.Duration < TimeSpan.FromSeconds(10);
 
     internal static IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> ListedApps(IEnumerable<AppUsageRecord> visits) =>
         RankApps(visits).Where(app => app.Duration >= ShortestListedVisit);
@@ -38,7 +47,7 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
             if (day < start || day > end || day > now.Date ||
                 record.EndTime is not { } endTime || !record.HasPositiveInterval ||
                 (record.Id != 0 ? record.IsFocused : endTime > now) ||
-                ProcessFilter.ShouldIgnoreProcess(ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName)))
+                GetReportableProcessName(record.ProcessName) == null)
                 continue;
 
             var duration = record.Duration;

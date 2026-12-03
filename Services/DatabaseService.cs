@@ -486,7 +486,7 @@ namespace ScreenTimeTracker.Services
                         var duration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime));
                         DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
                         bool addToChart = false;
-                        if (hourlyRecords != null && IsHourlyProcess(processName))
+                        if (hourlyRecords != null && DashboardUsage.GetReportableProcessName(processName) != null)
                         {
                             var visit = new AppUsageRecord
                             {
@@ -811,7 +811,8 @@ namespace ScreenTimeTracker.Services
             var records = ReadRawRecordsForDateRange(start, end, snapshot.Pending, snapshot.Live, snapshot.Evidence);
             if (records == null) return null;
             if (!includeAllStoredRows || (onlyListIfMissing && snapshot.Evidence?.HasMissing != true))
-                records.RemoveAll(r => r.IsFocused || !r.HasPositiveInterval || !IsHourlyProcess(r.ProcessName));
+                records.RemoveAll(r => r.IsFocused || !r.HasPositiveInterval ||
+                    DashboardUsage.GetReportableProcessName(r.ProcessName) == null);
 
             if (snapshot.Live?.UnrepresentedRecord is { } liveRecord)
                 AddHourlyLiveRecord(records, liveRecord);
@@ -822,7 +823,8 @@ namespace ScreenTimeTracker.Services
         private static void AddHourlyLiveRecord(List<AppUsageRecord> records, AppUsageRecord record)
         {
             var duration = record.Duration;
-            if ((record.EndTime == null && duration.TotalSeconds < 5) || !IsHourlyProcess(record.ProcessName)) return;
+            if ((record.EndTime == null && duration < DashboardUsage.ShortestListedVisit) ||
+                DashboardUsage.GetReportableProcessName(record.ProcessName) == null) return;
 
             record.EndTime ??= record.StartTime + duration;
             records.Add(record);
@@ -840,8 +842,8 @@ namespace ScreenTimeTracker.Services
             foreach (var record in records)
             {
                 var duration = record.Duration;
-                var processName = ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName);
-                if (duration <= TimeSpan.Zero || ProcessFilter.ShouldIgnoreProcess(processName)) continue;
+                if (duration <= TimeSpan.Zero || DashboardUsage.GetReportableProcessName(record.ProcessName) is not { } processName)
+                    continue;
 
                 if (!aggregated.TryGetValue(processName, out var app))
                 {
@@ -873,9 +875,6 @@ namespace ScreenTimeTracker.Services
 
         #endregion
 #endif
-
-        private static bool IsHourlyProcess(string processName)
-            => !ProcessFilter.ShouldIgnoreProcess(Helpers.ApplicationNameNormalizer.NormalizeProcessName(processName));
 
     }
 } 

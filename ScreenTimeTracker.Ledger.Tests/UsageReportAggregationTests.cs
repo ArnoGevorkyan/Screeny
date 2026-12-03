@@ -227,6 +227,23 @@ public sealed class UsageReportAggregationTests : LedgerFixture
     }
 
     [TestMethod]
+    public void Reports_ShortStoredVisitsAndSystemProcess_KeepEligibleTimeAndGroupDailyRows()
+    {
+        using var db = OpenDatabase();
+        var first = CreateSlice("fixture-editor (x64)", Start, 4);
+        var second = CreateSlice("fixture-editor", Start.AddMinutes(1), 4);
+        var ignored = CreateSlice("dwm (x64)", Start.AddMinutes(2), 30);
+        var idle = CreateSlice("Idle / Away", Start.AddMinutes(3), 5);
+        foreach (var slice in new[] { first, second, ignored, idle })
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
+
+        AssertReports(db, () => new([], null, null),
+            [("fixture-editor", "Fixture app", 8d), ("Idle / Away", "Fixture app", 5d)],
+            [(first.ProcessName, "Fixture app", 4d), (second.ProcessName, "Fixture app", 4d),
+                (idle.ProcessName, "Fixture app", 5d)]);
+    }
+
+    [TestMethod]
     public void Reports_UnfinishedLegacyRowAndOpenAwayVisit_OnlyCountCurrentAwayVisit()
     {
         using var db = OpenDatabase();

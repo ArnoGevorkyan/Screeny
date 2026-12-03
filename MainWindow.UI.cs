@@ -153,9 +153,8 @@ namespace ScreenTimeTracker
         // ---------------- Restored helper methods ----------------
         private void CleanupSystemProcesses()
         {
-            // Simplified cleanup: keep only non-system processes or duration >=10s
             if (_usageRecords == null) return;
-            var toRemove = _usageRecords.Where(r => Models.ProcessFilter.ShouldIgnoreProcess(r.ProcessName) && r.Duration.TotalSeconds < 10).ToList();
+            var toRemove = _usageRecords.Where(DashboardUsage.IsShortIgnoredRow).ToList();
             foreach (var rec in toRemove) _usageRecords.Remove(rec);
         }
 
@@ -539,8 +538,6 @@ namespace ScreenTimeTracker
                     var today = DateTime.Today;
                     if (today < start || today > end || record.Date.Date < start || record.Date.Date > end) return;
 
-                    var currentProcessName = System.Diagnostics.Process.GetCurrentProcess().ProcessName;
-                    if (record.ProcessName.Equals(currentProcessName, StringComparison.OrdinalIgnoreCase)) return;
                     if (ProcessFilter.ShouldIgnoreProcess(record.ProcessName)) return;
 
                     if (_viewModel.IsDateRangeSelected)
