@@ -9,7 +9,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-NAMES = {"trackersmokea", "trackersmokeb", "idle / away"}
+APPS = {"trackersmokea", "trackersmokeb"}
+NAMES = APPS | {"idle / away"}
+FIXTURE_LABEL = "Screeny Tracking Fixture"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MICROSECOND = timedelta(microseconds=1)
 TICKS_PER_MS = 10_000
@@ -41,11 +43,13 @@ def observe(path, expected):
         return "WAIT" if primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "FAIL LedgerRead"
 
     timeline = []
-    for _, day, name, _, start, end, duration, focused, _ in rows:
+    for _, day, name, label, start, end, duration, focused, _ in rows:
         if end is None or focused != 0:
             return f"FAIL PersistedOpen expected=end-and-unfocused found=end:{end!r},focused:{focused!r}"
         if not isinstance(name, str) or not name.strip():
             return "FAIL ProcessIdentity"
+        if name.casefold() in APPS and label != FIXTURE_LABEL:
+            return f"FAIL AppLabel expected={FIXTURE_LABEL!r} found={label!r}"
         try:
             s, e = ticks(start), ticks(end)
         except (TypeError, ValueError, OverflowError):
@@ -120,11 +124,17 @@ def control(parent):
                             app_name TEXT, start_time TEXT, end_time TEXT, duration INTEGER,
                             is_focused INTEGER, last_updated TEXT); PRAGMA user_version=2;""")
             assert observe(path, expected) == "WAIT"
-            db.execute("INSERT INTO app_usage VALUES (1,'2026-11-30','TrackerSmokeA','Synthetic',?,?,6000,0,NULL)", (a, b))
+            db.execute("INSERT INTO app_usage VALUES (1,'2026-11-30','TrackerSmokeA',?,?,?,6000,0,NULL)",
+                       (FIXTURE_LABEL, a, b))
             db.commit()
             initial = observe(path, expected)
             assert initial.startswith("OK ")
             assert observe(path, expected) == initial
+            db.execute("UPDATE app_usage SET app_name = process_name WHERE id=1")
+            db.commit()
+            assert observe(path, expected).startswith("FAIL AppLabel ")
+            db.execute("UPDATE app_usage SET app_name = ? WHERE id=1", (FIXTURE_LABEL,))
+            db.commit()
             for end, name, start, duration, outcome in (
                 (None, "TrackerSmokeB", b, 6000, "FAIL PersistedOpen"),
                 (c, "TrackerSmokeB", "2026-11-30T09:00:06.0000000+00:00", 6000, "FAIL Overlap"),
@@ -132,8 +142,8 @@ def control(parent):
                 (c, "TrackerSmokeA", b, 0, "FAIL InvalidDuration"),
                 (c, "OtherSynthetic", b, 6000, "OK "),
             ):
-                db.execute("INSERT INTO app_usage VALUES (2,'2026-11-30',?,'Synthetic',?,?,?,0,NULL)",
-                           (name, start, end, duration))
+                db.execute("INSERT INTO app_usage VALUES (2,'2026-11-30',?,?,?,?,?,0,NULL)",
+                           (name, FIXTURE_LABEL, start, end, duration))
                 db.commit()
                 verdict = observe(path, expected)
                 assert verdict != initial and verdict.startswith(outcome), (outcome, verdict)

@@ -169,8 +169,7 @@ namespace ScreenTimeTracker.Services
                 int length = buffer.Capacity;
                 if (!Win32Interop.QueryFullProcessImageName(process, 0, buffer, ref length)) return null;
                 var path = buffer.ToString();
-                if (path.Length < 3 || path[1] != ':' || path[2] != '\\' ||
-                    new DriveInfo(path[..3]).DriveType == DriveType.Network ||
+                if (ExecutableFilePath.GetDriveType(path) is null or DriveType.Network ||
                     !ApplicationNameNormalizer.NormalizeProcessName(Path.GetFileNameWithoutExtension(path))
                         .Equals(processName, StringComparison.OrdinalIgnoreCase))
                     return null;
