@@ -169,9 +169,10 @@ internal sealed class Probe(Process app)
                     var listBounds = list.Current.BoundingRectangle;
                     var trailing = listBounds.Right - longTime.Left;
                     var gap = longTime.Left - name.Right;
+                    var used = name.Width / (longTime.Left - name.Left);
                     var alignment = Math.Max(Math.Abs(column.Left - longTime.Left), Math.Abs(shortTime.Left - longTime.Left));
-                    measured = FormattableString.Invariant($"list={listBounds.Width:F0}px, duration inset={trailing:F0}px, name gap={gap:F0}px, alignment error={alignment:F0}px");
-                    return trailing <= listBounds.Width / 4 && gap >= 8 && alignment <= 1 ? "pass" : measured;
+                    measured = FormattableString.Invariant($"list={listBounds.Width:F0}px, duration inset={trailing:F0}px, name fills {used:P0}, name gap={gap:F0}px, alignment error={alignment:F0}px");
+                    return trailing <= listBounds.Width / 4 && used >= 0.75 && gap >= 8 && alignment <= 1 ? "pass" : measured;
                 });
                 Console.WriteLine($"PASS {_journey}: {measured}");
             }
