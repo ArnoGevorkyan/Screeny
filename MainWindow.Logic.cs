@@ -199,7 +199,7 @@ namespace ScreenTimeTracker
             try
             {
                 if (shouldTrack) _trackingService.StartTracking();
-                else _trackingService.StopTracking();
+                else _trackingService.StopTracking(displayOff: (_trackingPauseReasons & TrackingPauseReason.DisplayOff) != 0);
             }
             finally
             {

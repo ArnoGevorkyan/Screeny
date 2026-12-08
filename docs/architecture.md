@@ -12,7 +12,7 @@ Playing media holds off idle only when Windows reports it for the foreground app
 
 The tracker measures elapsed time with a monotonic clock. It refreshes the Windows time zone before reading wall time. It projects the end of each visit from its start and elapsed time, using the zone captured at the start. A manual clock adjustment does not change an open visit's stamps or duration. A time zone change ends the current visit in its original zone and starts the next one in the new zone. If a new visit would start up to one second before the previous visit ended in the same zone, the tracker uses the previous end as the boundary. After a larger rollback, the next visit uses the corrected wall time. Its timestamps can overlap earlier history even though tracking counts each elapsed interval once.
 
-A visit that reaches midnight on its projected timeline is split at the first instant of the new day in the capture zone. Endpoints keep their local UTC offsets, including across daylight saving changes, and each slice uses its local start date for the ledger day. Screeny does not recalculate older saved durations.
+A visit that reaches midnight on its projected timeline is split at the first instant of the new day in the capture zone. An open foreground visit can wait for input past midnight before saving that split, so a later idle decision does not need to rewrite saved time. Endpoints keep their local UTC offsets, including across daylight saving changes, and each slice uses its local start date for the ledger day. Screeny does not recalculate older saved durations.
 
 ## Local history
 
