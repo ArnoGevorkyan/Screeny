@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace ScreenTimeTracker.Models
 {
     public sealed record UsageSlice
@@ -13,7 +15,7 @@ namespace ScreenTimeTracker.Models
             StartTime = startTime;
             EndTime = endTime;
             Duration = duration;
-            StorageKey = new(Date.ToString("yyyy-MM-dd"), ProcessName, StartTime.ToString("o"), EndTime.ToString("o"));
+            StorageKey = new(StoredUsageSliceKey.FormatDay(Date), ProcessName, StartTime.ToString("o"), EndTime.ToString("o"));
         }
 
         public string ProcessName { get; }
@@ -68,5 +70,8 @@ namespace ScreenTimeTracker.Models
         }
     }
 
-    internal readonly record struct StoredUsageSliceKey(string Date, string Process, string Start, string End);
+    internal readonly record struct StoredUsageSliceKey(string Date, string Process, string Start, string End)
+    {
+        public static string FormatDay(DateTime day) => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+    }
 }

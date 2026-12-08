@@ -24,6 +24,8 @@ On a confirmed Windows end-session notification, Screeny stops tracking and give
 
 Screeny checks existing ledgers for corruption at startup. Periodic maintenance uses SQLite's `PRAGMA optimize` to refresh query planner statistics when needed.
 
+Storage keys and report lookups use the Gregorian recording day regardless of the Windows calendar. Screeny does not rewrite older day keys. A visit previously saved under a different calendar key may still not appear on its recording day.
+
 The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. Windows can redirect that path for packaged installs.
 
 ## Dashboard

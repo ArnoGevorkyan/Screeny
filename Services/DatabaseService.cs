@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using SQLitePCL;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Text.Json;
@@ -451,7 +452,7 @@ namespace ScreenTimeTracker.Services
                 return new List<AppUsageRecord>();
             }
 
-            var dateString = date.ToString("yyyy-MM-dd");
+            var dateString = StoredUsageSliceKey.FormatDay(date);
             Debug.WriteLine($"Getting records for date: {dateString}");
             
             using var connection = CreateConnection();
@@ -480,11 +481,11 @@ namespace ScreenTimeTracker.Services
                         var startText = reader.GetString(reader.GetOrdinal("start_time"));
                         var endText = reader.GetString(reader.GetOrdinal("end_time"));
                         var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
-                        var dbStartTime = DateTime.Parse(startText);
-                        var dbEndTime = DateTime.Parse(endText);
+                        var dbStartTime = DateTime.Parse(startText, CultureInfo.InvariantCulture);
+                        var dbEndTime = DateTime.Parse(endText, CultureInfo.InvariantCulture);
                         var captured = ReadCapturedInterval(startText, endText, dbStartTime, dbEndTime);
                         var duration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime));
-                        DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : null;
+                        DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated")), CultureInfo.InvariantCulture) : null;
                         bool addToChart = false;
                         if (hourlyRecords != null && DashboardUsage.GetReportableProcessName(processName) != null)
                         {
@@ -603,8 +604,8 @@ namespace ScreenTimeTracker.Services
             }
 
             // Convert dates to the format stored in the database (YYYY-MM-DD)
-            string startDateStr = startDate.ToString("yyyy-MM-dd");
-            string endDateStr = endDate.ToString("yyyy-MM-dd");
+            string startDateStr = StoredUsageSliceKey.FormatDay(startDate);
+            string endDateStr = StoredUsageSliceKey.FormatDay(endDate);
 
             // Create SQL to get all records for the date range
             string sql = @"
@@ -635,8 +636,8 @@ namespace ScreenTimeTracker.Services
                             var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
                             var dateText = reader.GetString(reader.GetOrdinal("date"));
                             StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
-                            var dbStartTime = DateTime.Parse(startText);
-                            var dbEndTime = endText == null ? (DateTime?)null : DateTime.Parse(endText);
+                            var dbStartTime = DateTime.Parse(startText, CultureInfo.InvariantCulture);
+                            var dbEndTime = endText == null ? (DateTime?)null : DateTime.Parse(endText, CultureInfo.InvariantCulture);
                             var captured = endText != null && dbEndTime is { } end
                                 ? ReadCapturedInterval(startText, endText, dbStartTime, end)
                                 : null;
@@ -650,8 +651,8 @@ namespace ScreenTimeTracker.Services
                                 CapturedInterval = captured,
                                 _accumulatedDuration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime)),
                                 IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
-                                LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated"))) : (DateTime?)null,
-                                Date = DateTime.Parse(dateText)
+                                LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated")), CultureInfo.InvariantCulture) : (DateTime?)null,
+                                Date = DateTime.Parse(dateText, CultureInfo.InvariantCulture)
                             };
                             if (rowKey is { } key)
                             {
@@ -690,8 +691,8 @@ namespace ScreenTimeTracker.Services
             string startText, string endText, DateTime start, DateTime end)
         {
             return start.Kind != DateTimeKind.Unspecified && end.Kind != DateTimeKind.Unspecified &&
-                DateTimeOffset.TryParse(startText, out var capturedStart) &&
-                DateTimeOffset.TryParse(endText, out var capturedEnd)
+                DateTimeOffset.TryParse(startText, CultureInfo.InvariantCulture, out var capturedStart) &&
+                DateTimeOffset.TryParse(endText, CultureInfo.InvariantCulture, out var capturedEnd)
                 ? (capturedStart, capturedEnd)
                 : null;
         }
