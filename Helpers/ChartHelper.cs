@@ -8,6 +8,7 @@ using ScreenTimeTracker.Models;
 using SkiaSharp;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 
 namespace ScreenTimeTracker.Helpers
@@ -251,46 +252,10 @@ namespace ScreenTimeTracker.Helpers
                     rangeStartDate = selectedDate.Date.AddDays(-(daysToShow - 1));
                 }
 
-                var values = new List<double>();
-                var labels = new List<string>();
-                double maxValue = 0;
-                DateTime currentDate = DateTime.Now.Date; // Use Today's date for labeling
-
-                // First, prepare a dictionary with all dates in the range initialized to zero
-                // This ensures every day has a value and is shown in the chart
-                var dayData = new Dictionary<DateTime, double>();
-                var dayLabels = new Dictionary<DateTime, string>();
-
-                // Initialize all days in the range with zero values and proper labels
-                for (int i = 0; i < daysToShow; i++)
-                {
-                    DateTime date = rangeStartDate.AddDays(i);
-                    
-                    // Set label for this date
-                    string label;
-                    if (date.Date == currentDate)
-                    {
-                        label = "Today";
-                    }
-                    else if (date.Date == currentDate.AddDays(-1))
-                    {
-                        label = "Yesterday";
-                    }
-                    else
-                    {
-                        // Use abbreviated month and day (e.g., "Apr 1")
-                        label = date.ToString("MMM d");
-                    }
-                    
-                    // Initialize with zero usage
-                    dayData[date.Date] = 0;
-                    dayLabels[date.Date] = label;
-                }
-
-                // --- Build per-day interval lists to avoid double-counting overlaps ---
-                var perDayIntervals = new Dictionary<DateTime, List<(DateTime Start, DateTime End)>>();
-                foreach (var key in dayData.Keys)
-                    perDayIntervals[key] = new List<(DateTime, DateTime)>();
+                var today = DateTime.Today;
+                var yesterday = today.AddDays(-1);
+                var culture = CultureInfo.CurrentCulture;
+                var intervalsByDay = new List<(DateTime Start, DateTime End)>?[daysToShow];
 
                 foreach (var record in usageRecords)
                 {
@@ -298,37 +263,28 @@ namespace ScreenTimeTracker.Helpers
                     var end   = record.EndTime ?? (record.IsFocused ? DateTime.Now : record.StartTime + record.Duration);
                     if (end <= start) continue;
 
-                    var day = start.Date;
-                    if (day < rangeStartDate || day > rangeStartDate.AddDays(daysToShow-1)) continue;
+                    int dayIndex = (start.Date - rangeStartDate).Days;
+                    if (dayIndex < 0 || dayIndex >= daysToShow) continue;
 
-                    perDayIntervals[day].Add((start, end));
+                    (intervalsByDay[dayIndex] ??= []).Add((start, end));
                 }
 
-                // Merge intervals per day and convert to hours
-                foreach (var kvp in perDayIntervals)
-                {
-                    var merged = UsageIntervals.Merge(kvp.Value);
-                    double hrs  = merged.Sum(iv => (iv.End - iv.Start).TotalHours);
-                    if (hrs > 24) hrs = 24; // safety clamp – a single day cannot exceed 24 h
-                    dayData[kvp.Key] = hrs;
-                }
-
-                // Now add the data and labels to the chart in chronological order
+                var values = new List<double>(daysToShow);
+                var labels = new List<string>(daysToShow);
                 for (int i = 0; i < daysToShow; i++)
                 {
-                    DateTime date = rangeStartDate.AddDays(i);
-                    
-                    // Get the data and label for this day
-                    if (dayData.TryGetValue(date.Date, out double hours) && dayLabels.TryGetValue(date.Date, out string? lbl))
-                    {
-                        values.Add(hours);
-                        labels.Add(lbl);
-                    }
+                    var date = rangeStartDate.AddDays(i);
+                    var intervals = intervalsByDay[i];
+                    double hours = intervals is null
+                        ? 0
+                        : Math.Min(24, UsageIntervals.Merge(intervals).Sum(iv => (iv.End - iv.Start).TotalHours));
+                    values.Add(hours);
+                    labels.Add(date == today ? "Today" : date == yesterday ? "Yesterday" : date.ToString("MMM d", culture));
                 }
 
                 // If all values are zero, add a tiny value to make the chart visible
                 bool allZero = values.All(v => v < 0.0001);
-                maxValue = values.Count > 0 ? values.Max() : 0;
+                double maxValue = values.Count > 0 ? values.Max() : 0;
                 
                 if (allZero || maxValue < 0.001)
                 {
