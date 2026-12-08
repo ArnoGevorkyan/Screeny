@@ -312,7 +312,10 @@ internal sealed class Probe(Process app, string output)
             GetWindowThreadProcessId(_window, out var pid);
             if (pid != app.Id)
                 throw new InvalidOperationException("Screeny's original window was replaced.");
-            if (GetForegroundWindow() == _window) return _window;
+            var foreground = GetForegroundWindow();
+            if (foreground == _window || foreground == 0 ||
+                AutomationElement.FromHandle(foreground).Current.ClassName == "CoverWindowClass")
+                return foreground;
             SetForegroundWindow(_window);
             if (GetForegroundWindow() == _window || PickerOpen() || !GetWindowRect(_window, out var frame))
                 return GetForegroundWindow();
