@@ -28,7 +28,7 @@ $timer = [Diagnostics.Stopwatch]::StartNew()
 $failures = [Collections.Generic.List[string]]::new()
 try {
     foreach ($service in $running) { Stop-Service -Name $service.Name -Force }
-    foreach ($day in @('2026-12-06', '2026-12-07')) {
+    foreach ($day in @('2026-12-06', '2026-12-07', '2024-03-06')) {
         if ((Test-Path -LiteralPath $profileDir) -or (Get-Process Screeny -ErrorAction SilentlyContinue)) {
             throw 'Dashboard reports: expected a clean Screeny profile and no running Screeny instance before the case'
         }
