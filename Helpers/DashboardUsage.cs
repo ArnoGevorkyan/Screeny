@@ -4,9 +4,11 @@ using ScreenTimeTracker.Models;
 
 namespace ScreenTimeTracker.Helpers;
 
-internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Total, TimeSpan DailyAverage)
+internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Total, TimeSpan DailyAverage, TimeSpan IdleTotal)
 {
     internal static readonly TimeSpan ShortestListedVisit = TimeSpan.FromSeconds(5);
+
+    internal IEnumerable<AppUsageRecord> ActiveVisits => Visits.Where(visit => !visit.IsIdle);
 
     internal static bool IsListed(AppUsageRecord record) =>
         record.Duration >= ShortestListedVisit &&
@@ -40,6 +42,7 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
         var visits = new List<AppUsageRecord>();
         var activeDays = new HashSet<DateTime>();
         long totalTicks = 0;
+        var idleTotal = TimeSpan.Zero;
 
         foreach (var record in records)
         {
@@ -54,11 +57,16 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
             if (duration <= TimeSpan.Zero) continue;
 
             visits.Add(record);
+            if (record.IsIdle)
+            {
+                idleTotal += duration;
+                continue;
+            }
             activeDays.Add(day);
             totalTicks = Math.Min(totalTicks + duration.Ticks, maxTotalTicks);
         }
 
         return new DashboardUsage(visits, TimeSpan.FromTicks(totalTicks),
-            TimeSpan.FromTicks(totalTicks / Math.Max(1, activeDays.Count)));
+            TimeSpan.FromTicks(totalTicks / Math.Max(1, activeDays.Count)), idleTotal);
     }
 }

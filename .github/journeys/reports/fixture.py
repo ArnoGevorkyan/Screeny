@@ -15,13 +15,15 @@ VISITS = [
     (0, "JourneyWeb", BROWSER, "04:00", 3),
     (0, "JourneyOpen", "Journey Open", "05:00", None),
     (0, "IdleWorkshop", "Idle Workshop", "05:10", 7),
+    (0, "Idle / Away", "Idle / Away", "06:00", 8 * 3600),
     (1, "JourneyRead", "Journey Reader — International Publications, Research and Translation Studio — "
         "多言語の新聞と雑誌のアーカイブ — Sammlung historischer Veröffentlichungen und Übersetzungen — "
         "Bibliothèque des éditions régionales et des documents de référence", "00:10", 18 * 3600 + 23 * 60 + 17),
     (1, "JourneyEdit", "Journey Editor", "19:00", 2100),
     (1, "iDLeRPG", "Idle RPG", "20:00", 7),
-    (1, "Idle / Away", "Idle / Away", "20:10", 7),
+    (1, "Idle / Away", "Idle / Away", "21:10", 1800),
     (1, "iDlE / aWaY", "Idle / Away", "20:20", 6),
+    (2, "Idle / Away", "Idle / Away", "09:00", 120),
     (3, "JourneyEdit", "Journey Editor", "10:00", 2700),
     (6, "JourneyWeb", BROWSER, "09:00", 1500),
     (7, "JourneyMail", "Journey Mail", "09:00", 3300),
@@ -71,16 +73,22 @@ def reports(db):
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         for label, start, end, ranked in selections:
             where = "WHERE end_time IS NOT NULL AND date BETWEEN ? AND ? AND process_name COLLATE NOCASE != 'Screeny'"
+            active = f"{where} AND process_name COLLATE NOCASE != 'Idle / Away'"
             bounds = (str(start), str(end))
-            total, = connection.execute(f"SELECT {SUM_TICKS} FROM app_usage {where}", bounds).fetchone()
+            total, days = connection.execute(f"SELECT {SUM_TICKS}, count(DISTINCT date) FROM app_usage {active}", bounds).fetchone()
             idle, = connection.execute(f"""SELECT coalesce({SUM_TICKS}, 0) FROM app_usage {where}
                 AND process_name COLLATE NOCASE = 'Idle / Away'""", bounds).fetchone()
             apps = connection.execute(f"""SELECT coalesce(app_name, process_name), {SUM_TICKS} AS ticks
                 FROM app_usage {where} GROUP BY process_name COLLATE NOCASE
                 HAVING ticks >= ? ORDER BY ticks DESC, process_name COLLATE NOCASE""",
                 (*bounds, 5 * TICKS_PER_SECOND)).fetchall()
+            top_name, top_ticks = connection.execute(f"""SELECT coalesce(app_name, process_name), {SUM_TICKS} AS ticks
+                FROM app_usage {active} GROUP BY process_name COLLATE NOCASE
+                ORDER BY ticks DESC, process_name COLLATE NOCASE LIMIT 1""", bounds).fetchone()
             yield dict(Label=label, Start=str(start), End=str(end), Ranked=ranked,
                        Seconds=total // TICKS_PER_SECOND, IdleSeconds=idle // TICKS_PER_SECOND,
+                       AverageSeconds=total // (days * TICKS_PER_SECOND),
+                       MostUsed=dict(Name=top_name, Seconds=top_ticks // TICKS_PER_SECOND),
                        Apps=[dict(Name=name, Seconds=ticks // TICKS_PER_SECOND) for name, ticks in apps])
 
 

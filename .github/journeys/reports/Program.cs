@@ -75,7 +75,12 @@ internal sealed class Probe(Process app)
 
         foreach (var report in reports.Where(report => !report.Label.EndsWith(" first day", StringComparison.Ordinal)))
         {
-            _journey = report.Label == "Yesterday" ? "Yesterday and visits over 16h" : report.Label;
+            _journey = report.Label switch
+            {
+                "Today" => "ARN-226 Today with an eight-hour away visit",
+                "Yesterday" => "Yesterday and visits over 16h",
+                _ => report.Label
+            };
             SelectPreset(report.Label);
 
             var title = report.Ranked ? "Screen Time Summary" : "Daily Screen Time Summary";
@@ -90,17 +95,19 @@ internal sealed class Probe(Process app)
                 var value = Id("IdleTimeValue");
                 return Visible(value) ? Text(value) : "hidden";
             });
+            var top = report.MostUsed;
+            WaitFor("Most Used versus top active SQLite app", $"{top.Name}, {FormatDuration(top.Seconds)}", () =>
+                $"{Text(Id("MostUsedApp"))}, {Text(Id("MostUsedAppTime"))}");
 
             if (report.Ranked)
             {
+                WaitFor("Daily Average on days with active usage", FormatDuration(report.AverageSeconds), () =>
+                    Text(Id("DailyAverage")));
                 var ordered = string.Join(" | ", report.Apps.Select(a => $"{a.Name}, {FormatDuration(a.Seconds)}"));
                 WaitFor("range list mode", "Time by app", () =>
                     Id("RangeListMode")?.GetCurrentPattern(SelectionPattern.Pattern) is SelectionPattern selection
                         ? Text(selection.Current.GetSelection().SingleOrDefault()) : "absent");
                 WaitFor("ranked apps versus SQLite", ordered, ReadRows);
-                var top = report.Apps[0];
-                WaitFor("Most Used versus top SQLite app", $"{top.Name}, {FormatDuration(top.Seconds)}", () =>
-                    $"{Text(Id("MostUsedApp"))}, {Text(Id("MostUsedAppTime"))}");
                 Console.WriteLine($"PASS {_journey} ranking: {ordered}");
             }
             Console.WriteLine($"PASS {_journey}: {expected} | idle={idle}");
@@ -119,11 +126,13 @@ internal sealed class Probe(Process app)
         _journey = "ARN-237 hourly chart accessibility";
         SelectPreset("Yesterday");
         CheckDashboard(reports.Single(report => report.Label == "Yesterday"), "Yesterday");
-        WaitFor("hourly usage exposed to assistive technology", "midnight=50m | 7 PM=35m", ReadHourlyBuckets);
+        WaitFor("hourly usage exposed to assistive technology",
+            "midnight=50m | 7 PM=35m | 9 PM=not exposed", ReadHourlyBuckets);
         SelectPreset("Last 7 days");
         CheckDashboard(reports.Single(report => report.Label == "Last 7 days"), "Last 7 days");
-        WaitFor("hourly usage cleared for a date range", "midnight=not exposed | 7 PM=not exposed", ReadHourlyBuckets);
-        Console.WriteLine($"PASS {_journey}: midnight=50m | 7 PM=35m; cleared in range view");
+        WaitFor("hourly usage cleared for a date range",
+            "midnight=not exposed | 7 PM=not exposed | 9 PM=not exposed", ReadHourlyBuckets);
+        Console.WriteLine($"PASS {_journey}: midnight=50m | 7 PM=35m | 9 PM away bar not exposed; cleared in range view");
 
         string ReadHourlyBuckets()
         {
@@ -133,7 +142,8 @@ internal sealed class Probe(Process app)
             string Bucket(string hour, string duration) => names.Any(name =>
                 Regex.IsMatch(name, $@"{hour}[^\d\r\n]{{0,16}}{duration}\s*(?:m\b|min)", RegexOptions.IgnoreCase))
                 ? duration + "m" : "not exposed";
-            return $"midnight={Bucket(@"\b(?:12\s*AM|00:00|midnight)\b", "50")} | 7 PM={Bucket(@"\b(?:7\s*PM|19:00)\b", "35")}";
+            return $"midnight={Bucket(@"\b(?:12\s*AM|00:00|midnight)\b", "50")} | " +
+                $"7 PM={Bucket(@"\b(?:7\s*PM|19:00)\b", "35")} | 9 PM={Bucket(@"\b(?:9\s*PM|21:00)\b", "30")}";
         }
 
         CheckRangeListSortLayout(area, output);
@@ -154,7 +164,7 @@ internal sealed class Probe(Process app)
             var report = reports.Single(report => report.Label == label);
             SelectPreset(label);
             CheckDashboard(report, label);
-            var top = report.Apps[0];
+            var top = report.MostUsed;
             var expectedTime = FormatDuration(top.Seconds);
             WaitFor("full Most Used name and duration versus SQLite", $"{top.Name} | {expectedTime}", () =>
                 $"{Text(Id("MostUsedApp"))} | {Text(Id("MostUsedAppTime"))}");
@@ -206,8 +216,8 @@ internal sealed class Probe(Process app)
 
     private void CheckAppListLayout(Report today, Rectangle area, string output)
     {
-        var shortApp = today.Apps[0];
-        var longApp = today.Apps[1];
+        var shortApp = today.Apps.Single(a => a.Name == "Journey Editor");
+        var longApp = today.Apps.Single(a => a.Name.StartsWith("Journey Browser ", StringComparison.Ordinal));
         foreach (var width in new[] { 1000, 600 })
         {
             _journey = $"ARN-243 app list at {width}px";
@@ -592,7 +602,8 @@ internal sealed class Probe(Process app)
         return time.Minutes > 0 ? $"{time.Minutes}m {time.Seconds}s" : $"{time.Seconds}s";
     }
 
-    private sealed record Report(string Label, string Start, string End, bool Ranked, int Seconds, int IdleSeconds, AppTotal[] Apps);
+    private sealed record Report(string Label, string Start, string End, bool Ranked, int Seconds, int IdleSeconds,
+        int AverageSeconds, AppTotal MostUsed, AppTotal[] Apps);
     private sealed record AppTotal(string Name, int Seconds);
 
     [StructLayout(LayoutKind.Sequential)]

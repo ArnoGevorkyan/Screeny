@@ -17,7 +17,6 @@ namespace ScreenTimeTracker.Services
 {
     public class WindowTrackingService : IDisposable
     {
-        internal const string IdleProcessName = "Idle / Away";
         private readonly System.Timers.Timer _timer;
         private AppUsageRecord? _currentRecord;
         private bool _disposed;
@@ -564,8 +563,8 @@ namespace ScreenTimeTracker.Services
                     var started = StartSegment(now);
                     _idleRecord = new AppUsageRecord
                     {
-                        ProcessName = IdleProcessName,
-                        ApplicationName = IdleProcessName,
+                        ProcessName = AppUsageRecord.IdleProcessName,
+                        ApplicationName = AppUsageRecord.IdleProcessName,
                         StartTime = started.DateTime,
                         Date = started.Date
                     };
