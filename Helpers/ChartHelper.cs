@@ -26,8 +26,7 @@ namespace ScreenTimeTracker.Helpers
         /// <param name="timePeriod">The time period (Daily, Weekly, etc.)</param>
         /// <param name="selectedDate">The selected date for filtering</param>
         /// <param name="selectedEndDate">Optional end date for range selection</param>
-        /// <returns>The total time calculated from the records</returns>
-        public static TimeSpan UpdateUsageChart(
+        public static void UpdateUsageChart(
             LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart, 
             IEnumerable<AppUsageRecord> usageRecords,
             ChartViewMode viewMode,
@@ -37,12 +36,9 @@ namespace ScreenTimeTracker.Helpers
         {
             if (chart == null)
             {
-                return TimeSpan.Zero;
+                return;
             }
 
-            // Use unique-time calculation to avoid double-counting overlapping apps
-            TimeSpan totalTime = TimeUtil.CalculateUniqueTotalTime(usageRecords);
-            
             // Get system accent color for chart series
             SKColor seriesColor;
             
@@ -430,8 +426,6 @@ namespace ScreenTimeTracker.Helpers
             
             if (chart.Parent is HourlyChartHost host)
                 host.SetBars(accessibleBars);
-
-            return totalTime;
         }
 
     }
