@@ -398,7 +398,7 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="100"/>
                         </Grid.ColumnDefinitions>
-                        <ComboBox x:Name="RangeListMode" Grid.ColumnSpan="4" Margin="0,0,0,6"
+                        <ComboBox x:Name="RangeListMode" Grid.ColumnSpan="4" Margin="0,0,0,6" HorizontalAlignment="Right"
                                   AutomationProperties.Name="Application list view" Visibility="Collapsed"
                                   SelectedIndex="0" SelectionChanged="RangeListMode_SelectionChanged">
                             <ComboBoxItem Content="Time by app"/>
