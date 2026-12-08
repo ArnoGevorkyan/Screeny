@@ -116,7 +116,7 @@ internal sealed class Probe(Process app, string output)
         var tracking = Id("TrackingStatusButton")!;
         ((InvokePattern)tracking.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
         WaitFor("tracking paused on synthetic history", () => Text(Id("TrackingStatusText")), name => name == "Paused");
-        WaitForNormalTheme("light-startup", light: true);
+        var normalLight = WaitForNormalTheme("light-startup", light: true);
         OpenPicker();
         TabTo(Preset, byId: false);
         Key(Enter);
@@ -145,15 +145,14 @@ internal sealed class Probe(Process app, string output)
         }
 
         SetContrast(off);
-        ApplyTheme(key, light: true);
-        WaitForNormalTheme("light", light: true);
+        WaitForNormalTheme("light", light: true, normalLight);
         OpenPicker();
         TabTo("Today", byId: false);
         Measure("light", "picker-focus", Caption);
         foreach (var (tag, light) in new[] { ("dark", false), ("light-return", true) })
         {
             ApplyTheme(key, light);
-            WaitForNormalTheme(tag, light);
+            WaitForNormalTheme(tag, light, light ? normalLight : null);
             var stayedOpen = PickerOpen();
             Console.WriteLine($"TRANSITION {tag}: picker remained open={stayedOpen} hwnd=0x{_window:x}");
             if (!stayedOpen) OpenPicker();
@@ -169,23 +168,26 @@ internal sealed class Probe(Process app, string output)
         Console.WriteLine($"RESULT theme contrast failures={_failures}; required ratio={MinimumContrast}:1");
     }
 
-    private void WaitForNormalTheme(string tag, bool light)
+    private int WaitForNormalTheme(string tag, bool light, int? expectedSurface = null)
     {
         WaitFor(tag + " contrast disabled", ReadPalette, palette => !palette.Contrast);
-        WaitForDashboard(tag, pixel => light ? Luminance(pixel) > 0.65 : Luminance(pixel) < 0.25);
+        return WaitForDashboard(tag, pixel => expectedSurface is int expected
+            ? pixel == expected
+            : light ? Luminance(pixel) > 0.65 : Luminance(pixel) < 0.1);
     }
 
-    private void WaitForDashboard(string tag, Func<int, bool> ready)
+    private int WaitForDashboard(string tag, Func<int, bool> ready)
     {
-        RestoreForeground();
-        var pixel = WaitFor(tag + " rendered dashboard palette", () =>
+        var pixel = WaitFor<int?>(tag + " rendered dashboard palette", () =>
         {
+            if (TryRestoreForeground() != _window) return null;
             using var bitmap = Capture();
             return bitmap.GetPixel(10, 100).ToArgb();
-        }, ready);
+        }, observed => observed is int color && ready(color))!.Value;
         Console.WriteLine($"DASHBOARD {tag}: {Hex(pixel)} hwnd=0x{_window:x}");
         Thread.Sleep(1100);
         MeasureCaptionButtons(tag);
+        return pixel;
     }
 
     private void MeasureCaptionButtons(string tag)
@@ -303,28 +305,31 @@ internal sealed class Probe(Process app, string output)
             throw new InvalidOperationException($"Original Screeny window 0x{_window:x} is not in the foreground.");
     }
 
-    private void RestoreForeground()
+    private void RestoreForeground() =>
+        WaitFor("foreground on the original Screeny window", TryRestoreForeground, hwnd => hwnd == _window);
+
+    private nint TryRestoreForeground()
     {
-        WaitFor("foreground on the original Screeny window", () =>
-        {
-            if (app.HasExited)
-                throw new InvalidOperationException($"Screeny exited before foreground activation (exit code {app.ExitCode}).");
-            GetWindowThreadProcessId(_window, out var pid);
-            if (pid != app.Id)
-                throw new InvalidOperationException("Screeny's original window was replaced.");
-            if (GetForegroundWindow() == _window) return _window;
-            SetForegroundWindow(_window);
-            if (GetForegroundWindow() == _window || PickerOpen() || !GetWindowRect(_window, out var frame))
-                return GetForegroundWindow();
-            var point = new Point(frame.Left + 40, frame.Top + 45);
-            if (WindowFromPoint(point) == _window && SetCursorPos(point.X, point.Y) &&
-                WindowFromPoint(point) == _window)
-            {
-                mouse_event(2, 0, 0, 0, 0);
-                mouse_event(4, 0, 0, 0, 0);
-            }
+        if (app.HasExited)
+            throw new InvalidOperationException($"Screeny exited before foreground activation (exit code {app.ExitCode}).");
+        GetWindowThreadProcessId(_window, out var pid);
+        if (pid != app.Id)
+            throw new InvalidOperationException("Screeny's original window was replaced.");
+        var foreground = GetForegroundWindow();
+        if (foreground == _window || foreground == 0 ||
+            AutomationElement.FromHandle(foreground).Current.ClassName == "CoverWindowClass")
+            return foreground;
+        SetForegroundWindow(_window);
+        if (GetForegroundWindow() == _window || PickerOpen() || !GetWindowRect(_window, out var frame))
             return GetForegroundWindow();
-        }, hwnd => hwnd == _window);
+        var point = new Point(frame.Left + 40, frame.Top + 45);
+        if (WindowFromPoint(point) == _window && SetCursorPos(point.X, point.Y) &&
+            WindowFromPoint(point) == _window)
+        {
+            mouse_event(2, 0, 0, 0, 0);
+            mouse_event(4, 0, 0, 0, 0);
+        }
+        return GetForegroundWindow();
     }
 
     private static void ApplyTheme(RegistryKey key, bool light)

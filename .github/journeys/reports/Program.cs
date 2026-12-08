@@ -395,6 +395,16 @@ internal sealed class Probe(Process app)
             if (Dates(selected) != Dates(expectedDates))
                 throw new InvalidOperationException($"native calendar selection: expected [{Dates(expectedDates)}], found [{Dates(selected)}]");
             Console.WriteLine($"PASS {range.Label} visible native selection: {Dates(selected)}");
+
+            if (range.Label == "Last 7 days" && date.Month == end.Month)
+            {
+                var tomorrow = days.Single(day => day.Date == end.AddDays(1));
+                Click(tomorrow.Cell, expectEnabled: false);
+                var retained = $"{range.Label} | {Dates(expectedDates)}";
+                WaitFor("future day cannot change the draft", retained, () =>
+                    $"{Text(Id("DatePickerCaption"))} | {Dates(days.Where(day => IsSelected(day.Cell)).Select(day => day.Date))}");
+                Console.WriteLine($"PASS {tomorrow.Date:yyyy-MM-dd} cannot change the {range.Label} draft");
+            }
         }
 
         if (keyboard)
@@ -523,10 +533,10 @@ internal sealed class Probe(Process app)
         ((InvokePattern)pattern).Invoke();
     }
 
-    private void Click(AutomationElement? element)
+    private void Click(AutomationElement? element, bool expectEnabled = true)
     {
-        if (!Visible(element) || !element!.Current.IsEnabled || GetForegroundWindow() != _window)
-            throw new InvalidOperationException($"expected a visible, enabled {Text(element)} in foreground Screeny");
+        if (!Visible(element) || element!.Current.IsEnabled != expectEnabled || GetForegroundWindow() != _window)
+            throw new InvalidOperationException($"expected a visible {(expectEnabled ? "enabled" : "disabled")} {Text(element)} in foreground Screeny");
         var bounds = element.Current.BoundingRectangle;
         var point = new Point((int)(bounds.Left + bounds.Width / 2), (int)(bounds.Top + bounds.Height / 2));
         GetWindowThreadProcessId(WindowFromPoint(point), out var owner);

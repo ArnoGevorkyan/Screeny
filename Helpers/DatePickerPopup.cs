@@ -25,7 +25,7 @@ namespace ScreenTimeTracker.Helpers
             ("This month", today => new Selection(new DateTime(today.Year, today.Month, 1), today))
         ];
         private readonly List<Button> _presetButtons = new();
-        private (Popup Popup, CalendarView Calendar, TextBlock Caption)? _view;
+        private (Popup Popup, CalendarView Calendar, TextBlock Caption, DateTime Today)? _view;
         private Selection _draft;
         private string? _draftPreset;
 
@@ -68,8 +68,10 @@ namespace ScreenTimeTracker.Helpers
             if (sender is not Button anchor)
                 return;
 
-            _view ??= CreatePopup();
-            var (popup, calendar, caption) = _view.Value;
+            var today = DateTime.Today;
+            if (_view is not { } view || view.Today != today)
+                _view = CreatePopup(today);
+            var (popup, calendar, caption, _) = _view.Value;
             _draft = new Selection(currentDate, isDateRange ? currentEndDate : null);
             _draftPreset = CommittedPreset;
 
@@ -77,9 +79,6 @@ namespace ScreenTimeTracker.Helpers
             calendar.SelectedDatesChanged -= CalendarSelectedDatesChanged;
             try
             {
-                var today = new DateTimeOffset(DateTime.Today);
-                if (calendar.MaxDate != today)
-                    calendar.MaxDate = today;
                 calendar.SelectedDates.Clear();
                 calendar.SelectionMode = _draft.End.HasValue
                     ? CalendarViewSelectionMode.Multiple : CalendarViewSelectionMode.Single;
@@ -103,8 +102,9 @@ namespace ScreenTimeTracker.Helpers
             popup.IsOpen = true;
         }
 
-        private (Popup, CalendarView, TextBlock) CreatePopup()
+        private (Popup, CalendarView, TextBlock, DateTime) CreatePopup(DateTime today)
         {
+            _presetButtons.Clear();
             var resources = Application.Current.Resources;
             var root = new Grid
             {
@@ -143,6 +143,7 @@ namespace ScreenTimeTracker.Helpers
 
             var calendar = new CalendarView
             {
+                MaxDate = new DateTimeOffset(new DateTime(today.Year, today.Month, DateTime.DaysInMonth(today.Year, today.Month))),
                 FirstDayOfWeek = Windows.Globalization.DayOfWeek.Monday,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
@@ -154,6 +155,11 @@ namespace ScreenTimeTracker.Helpers
                 CalendarIdentifier = "GregorianCalendar",
                 IsGroupLabelVisible = true,
                 IsTodayHighlighted = true
+            };
+            calendar.CalendarViewDayItemChanging += (_, args) =>
+            {
+                if (!args.InRecycleQueue)
+                    args.Item.IsBlackout = args.Item.Date.Date > today;
             };
             calendar.SelectedDatesChanged += CalendarSelectedDatesChanged;
             root.Children.Add(calendar);
@@ -205,7 +211,7 @@ namespace ScreenTimeTracker.Helpers
             actions.Children.Add(done);
             root.Children.Add(actions);
 
-            return (popup, calendar, caption);
+            return (popup, calendar, caption, today);
 
             void ContrastChanged(ThemeSettings sender, object args) =>
                 root.DispatcherQueue.TryEnqueue(() =>
