@@ -212,6 +212,8 @@ internal static class Probe
         string? mediaSource = null;
         Wait(() => (mediaSource = FindPlayingFixture()) != null, "syntheticMediaNotPlaying", 12000);
         var longA = Switch(aw, a);
+        Hold(aw, a, 6000);
+        Click(aw, a, Center(Bounds(aw)));
         var lastInput = ReadInput();
         Need(lastInput.Age < 1500, "idleAnchor");
         visits.Add(new(B, firstB, longA));
@@ -226,7 +228,7 @@ internal static class Probe
         Console.WriteLine("MEDIA samePlayingSession=true ownerWasBackground=true");
         Console.WriteLine($"IDLE beforeMs={nearCutoff.Age} afterMs={afterCutoff.Age} sameInputTick=true ownedForeground=true");
         var inputAt = afterCutoff.At.AddMilliseconds(-afterCutoff.Age);
-        var idleStart = new Moment(inputAt.AddMilliseconds(300750), inputAt.AddSeconds(309));
+        var idleStart = new Moment(inputAt.AddSeconds(-1), inputAt.AddSeconds(1));
         visits.Add(new(A, longA, idleStart));
         Ledger("idleOpen");
         Need(Foreground(aw, a) && ReadInput().Tick == lastInput.Tick, "inputBeforeReturn");

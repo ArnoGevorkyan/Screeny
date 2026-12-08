@@ -105,6 +105,9 @@ def observe(path, expected):
             return f"FAIL WrongOwnedTiming expected={visit!r} found=start:{start},end:{end}"
     if len(visits) < len(wanted):
         return "WAIT"
+    if any(cur[2] == "idle / away" and prev[2] in APPS and cur[0] != prev[1]
+           for prev, cur in zip(visits, visits[1:])):
+        return "FAIL IdleBoundary expected=away-start-equals-app-end"
     if any(cur[0] - prev[1] > 3000 * TICKS_PER_MS for prev, cur in zip(visits, visits[1:])):
         return "FAIL OwnedGap"
     return "OK " + hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode("ascii")).hexdigest()
@@ -207,6 +210,16 @@ def control(parent):
             bad_start = "2026-11-30T09:00:00.0000000+00:00"
             expected["visits"][0]["Start"] = {"Min": bad_start, "Max": bad_start}
             assert observe(path, expected).startswith("FAIL WrongOwnedTiming ")
+            expected["visits"][0]["Start"] = {"Min": a, "Max": a}
+            expected["visits"].append({"Name": "Idle / Away", "Start": {"Min": b, "Max": c},
+                                       "End": {"Min": c, "Max": c}})
+            gap = "2026-11-30T09:00:06.1000001+00:00"
+            db.execute("INSERT INTO app_usage VALUES (2,'2026-11-30','Idle / Away',?,?,?,5900,0,NULL)",
+                       (FIXTURE_LABEL, gap, c))
+            db.commit()
+            assert observe(path, expected) == "FAIL IdleBoundary expected=away-start-equals-app-end"
+            db.execute("DELETE FROM app_usage WHERE id=2")
+            db.commit()
             for step in (-120, 120):
                 first, second = ticks(a), ticks(b) + step * 1000 * TICKS_PER_MS
                 b_end = second + 6000 * TICKS_PER_MS

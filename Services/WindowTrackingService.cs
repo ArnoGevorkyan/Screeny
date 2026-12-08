@@ -88,19 +88,30 @@ namespace ScreenTimeTracker.Services
             public uint dwTime;
         }
 
-        private bool? ReadInputIdleState()
+        private TimeSpan? ReadInputAge()
         {
             var (success, tick) = ReadLastInput();
-            return success ? (Environment.TickCount - (int)tick) / 1000 > 300 : null;
+            if (!success) return null;
+
+#if UNIT_TEST
+            int now = TickCountForTest();
+#else
+            int now = Environment.TickCount;
+#endif
+            return TimeSpan.FromMilliseconds(Math.Max(0, unchecked(now - (int)tick)));
         }
+
+        private static bool? IsInputIdle(TimeSpan? age) => age is { } elapsed
+            ? elapsed.TotalMilliseconds >= 301_000 : null;
 
         private (bool Success, uint Tick) ReadLastInput()
         {
 #if UNIT_TEST
-            if (ReadLastInputForTest != null) return ReadLastInputForTest();
-#endif
+            return ReadLastInputForTest?.Invoke() ?? default;
+#else
             var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
             return (GetLastInputInfo(ref info), info.dwTime);
+#endif
         }
 
         private bool IsForegroundMediaPlaying()
@@ -154,6 +165,9 @@ namespace ScreenTimeTracker.Services
         {
             internal ClockReading(DateTimeOffset wallTime, TimeSpan monotonicTime)
                 : this(wallTime, monotonicTime, TimeZoneInfo.Local) { }
+
+            internal ClockReading ProjectTo(TimeSpan monotonicTime) =>
+                new(TimeZoneInfo.ConvertTime(WallTime + (monotonicTime - MonotonicTime), Zone), monotonicTime, Zone);
         }
 
         private static ClockReading ReadClock()
@@ -165,6 +179,7 @@ namespace ScreenTimeTracker.Services
 
 #if UNIT_TEST
         internal Func<ClockReading> ClockForTest { get; set; } = ReadClock;
+        internal Func<int> TickCountForTest { get; set; } = static () => Environment.TickCount;
         internal Func<(bool Success, uint Tick)>? ReadLastInputForTest { get; set; }
         internal Func<IntPtr, (uint ThreadId, uint ProcessId)>? ReadWindowOwnerForTest { get; set; }
         internal Func<Task<GlobalSystemMediaTransportControlsSessionManager>> RequestMediaManagerForTest { get; set; } =
@@ -228,7 +243,7 @@ namespace ScreenTimeTracker.Services
             CheckActiveWindow(generation);
         }
 
-        public void StopTracking()
+        public void StopTracking(bool displayOff = false)
         {
             lock (_lockObject)
             {
@@ -239,7 +254,11 @@ namespace ScreenTimeTracker.Services
                 IsTracking = false;
                 _trackingGeneration++;
 
-                FinalizeOpenRecords(Now);
+                var inputAge = displayOff && _currentRecord != null ? ReadInputAge() : null;
+                var now = Now;
+                if (inputAge is { } age)
+                    BeginAway(now, age);
+                FinalizeOpenRecords(now);
             }
         }
 
@@ -250,14 +269,15 @@ namespace ScreenTimeTracker.Services
                 if (GetTrackingGeneration() is not int generation) return;
 
                 long observation = NextObservation();
-                bool? inputIdle = ReadInputIdleState();
+                bool? inputIdle = IsInputIdle(ReadInputAge());
                 bool mediaPlaying = inputIdle != false && IsForegroundMediaPlaying();
                 int? refreshGeneration = null;
 
                 lock (_lockObject)
                 {
-                    bool? currentlyIdle = mediaPlaying || inputIdle is false ? false : ReadInputIdleState();
-                    if (ApplyIdleObservation(currentlyIdle, Now, generation, observation))
+                    var age = ReadInputAge();
+                    bool? currentlyIdle = mediaPlaying || inputIdle is false ? false : IsInputIdle(age);
+                    if (ApplyIdleObservation(currentlyIdle, Now, generation, observation, mediaPlaying ? null : age))
                         refreshGeneration = _trackingGeneration;
                 }
 
@@ -442,21 +462,24 @@ namespace ScreenTimeTracker.Services
             return slice;
         }
 
-        private ClockReading FinalizeCompletedDays(AppUsageRecord record, ClockReading now, out ClockReading end)
+        private ClockReading FinalizeCompletedDays(AppUsageRecord record, ClockReading now, out ClockReading end,
+            TimeSpan? confirmedThrough = null)
         {
             var start = _segmentStart;
             var unobservedGap = now.MonotonicTime - _lastRecordObservation > MaximumUnobservedInterval;
             var observedUntil = unobservedGap ? _lastRecordObservation : now.MonotonicTime;
-            var projectedWallTime = start.WallTime + (observedUntil - start.MonotonicTime);
-            end = new(TimeZoneInfo.ConvertTime(projectedWallTime, start.Zone), observedUntil, start.Zone);
+            end = start.ProjectTo(observedUntil);
+            var closesSegment = unobservedGap || !start.Zone.Equals(now.Zone);
             while (start.WallTime < end.WallTime && start.WallTime.Date < end.WallTime.Date)
             {
                 var midnight = FirstInstantAfterDay(start.WallTime, end.WallTime, start.Zone);
                 var boundary = new ClockReading(midnight, start.MonotonicTime + (midnight - start.WallTime), start.Zone);
+                if (!closesSegment && boundary.MonotonicTime > confirmedThrough)
+                    break;
                 FinalizeSegment(record, start, boundary);
                 start = boundary;
             }
-            if (unobservedGap || !start.Zone.Equals(now.Zone))
+            if (closesSegment)
             {
                 FinalizeSegment(record, start, end);
                 end = now;
@@ -498,12 +521,13 @@ namespace ScreenTimeTracker.Services
             _pendingForegroundAfterIdle = false;
         }
 
-        private void UpdateLiveRecord(ClockReading now)
+        private void UpdateLiveRecord(ClockReading now, TimeSpan? inputAge = null)
         {
             var record = _idleRecord ?? _currentRecord;
             if (record == null) return;
 
-            var start = FinalizeCompletedDays(record, now, out _);
+            var confirmedThrough = _idleRecord == null ? now.MonotonicTime - inputAge : null;
+            var start = FinalizeCompletedDays(record, now, out _, confirmedThrough);
             if (start != _segmentStart)
             {
                 _segmentStart = start;
@@ -528,21 +552,22 @@ namespace ScreenTimeTracker.Services
             return now.WallTime;
         }
 
-        private bool ApplyIdleObservation(bool? currentlyIdle, ClockReading now, int generation, long observation)
+        private bool ApplyIdleObservation(bool? currentlyIdle, ClockReading now, int generation, long observation,
+            TimeSpan? inputAge = null)
         {
             if (!IsTracking || generation != _trackingGeneration || observation <= _lastAppliedIdleObservation)
                 return false;
 
             _lastAppliedIdleObservation = observation;
-            ApplyIdleState(currentlyIdle, now);
+            ApplyIdleState(currentlyIdle, now, inputAge);
             return currentlyIdle is false && _pendingForegroundAfterIdle;
         }
 
-        private void ApplyIdleState(bool? currentlyIdle, ClockReading now)
+        private void ApplyIdleState(bool? currentlyIdle, ClockReading now, TimeSpan? inputAge)
         {
             if (currentlyIdle is not bool isIdle || isIdle == _isIdle)
             {
-                UpdateLiveRecord(now);
+                UpdateLiveRecord(now, inputAge);
                 return;
             }
 
@@ -552,25 +577,8 @@ namespace ScreenTimeTracker.Services
 
             if (isIdle)
             {
-                if (_currentRecord != null)
-                {
-                    FinalizeRecord(_currentRecord, now);
-                    _currentRecord = null;
-                }
-
-                if (_idleRecord == null)
-                {
-                    var started = StartSegment(now);
-                    _idleRecord = new AppUsageRecord
-                    {
-                        ProcessName = AppUsageRecord.IdleProcessName,
-                        ApplicationName = AppUsageRecord.IdleProcessName,
-                        StartTime = started.DateTime,
-                        Date = started.Date
-                    };
-                    PublishUsageRecord(_idleRecord);
-                }
-
+                BeginAway(now, inputAge);
+                UpdateLiveRecord(now);
                 return;
             }
 
@@ -579,6 +587,32 @@ namespace ScreenTimeTracker.Services
                 FinalizeRecord(_idleRecord, now);
                 _idleRecord = null;
             }
+        }
+
+        private void BeginAway(ClockReading now, TimeSpan? inputAge)
+        {
+            var cutoff = now;
+            if (_currentRecord != null)
+            {
+                if (inputAge is { } age && now.MonotonicTime - _lastRecordObservation <= MaximumUnobservedInterval)
+                {
+                    var lastInput = now.MonotonicTime - age;
+                    var start = _segmentStart;
+                    cutoff = start.ProjectTo(lastInput < start.MonotonicTime ? start.MonotonicTime : lastInput);
+                }
+
+                FinalizeRecord(_currentRecord, cutoff);
+                _currentRecord = null;
+            }
+
+            var started = StartSegment(cutoff);
+            _idleRecord = new AppUsageRecord
+            {
+                ProcessName = AppUsageRecord.IdleProcessName,
+                ApplicationName = AppUsageRecord.IdleProcessName,
+                StartTime = started.DateTime,
+                Date = started.Date
+            };
         }
 
 #if UNIT_TEST
@@ -676,7 +710,7 @@ namespace ScreenTimeTracker.Services
                     _currentRecord.ProcessId   == processId        &&
                     _currentRecord.WindowTitle == windowTitle)
                 {
-                    UpdateLiveRecord(now);
+                    UpdateLiveRecord(now, ReadInputAge());
                     return;
                 }
 

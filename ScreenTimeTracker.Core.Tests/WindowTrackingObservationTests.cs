@@ -15,6 +15,7 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
     private readonly List<UsageSlice> _finalized = [];
     private WindowTrackingService _tracker = null!;
     private DateTimeOffset _now = Start;
+    private int _tick;
     private (bool Success, uint Tick) _input;
 
     [TestInitialize]
@@ -23,7 +24,8 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
         _tracker = new WindowTrackingService
         {
             ClockForTest = () => new(_now, _now - Start),
-            ReadLastInputForTest = () => _input
+            ReadLastInputForTest = () => _input,
+            TickCountForTest = () => _tick
         };
         _tracker.UsageSliceFinalized += (_, slice) => _finalized.Add(slice);
         _tracker.StartTracking();
@@ -31,6 +33,95 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
 
     [TestCleanup]
     public void DisposeTracker() => _tracker.Dispose();
+
+    [TestMethod]
+    [DataRow(-120)]
+    [DataRow(120)]
+    public void Poll_IdleThresholdAfterClockChange_SplitsVisitAtLastInput(int clockChange)
+    {
+        var elapsed = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(_now, elapsed);
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+
+        elapsed = TimeSpan.FromSeconds(308);
+        Poll(308 + clockChange, 300);
+        Assert.IsEmpty(_finalized);
+
+        elapsed = TimeSpan.FromSeconds(309);
+        Poll(309 + clockChange, 301);
+        elapsed = TimeSpan.FromSeconds(320);
+        _now = Start.AddSeconds(320 + clockChange);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", 0, 8);
+        AssertSlice(_finalized[1], Idle, 8, 320);
+    }
+
+    [TestMethod]
+    public void Poll_LastInputBeforeCurrentVisit_KeepsPriorSliceAndOmitsEmptyVisit()
+    {
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+        _now = Start.AddSeconds(5);
+        _tracker.ProcessWindowChangeForTest((IntPtr)2, 0, "fixture-browser", "Document");
+
+        Poll(301, 301);
+        _now = Start.AddSeconds(320);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", 0, 5);
+        AssertSlice(_finalized[1], Idle, 5, 320);
+    }
+
+    [TestMethod]
+    public void Poll_IdleAfterMidnight_DoesNotFinalizeNoInputMinutesAsAppTime()
+    {
+        var midnight = Start.Date.AddDays(1);
+        var elapsed = TimeSpan.Zero;
+        _now = midnight.AddSeconds(-30);
+        _tracker.ClockForTest = () => new(_now, elapsed);
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+        var lastInput = _now.AddSeconds(10);
+
+        elapsed = TimeSpan.FromSeconds(35);
+        Poll((int)(midnight.AddSeconds(5) - Start).TotalSeconds, 25);
+        Assert.IsEmpty(_finalized);
+
+        elapsed = TimeSpan.FromSeconds(311);
+        Poll((int)(midnight.AddSeconds(281) - Start).TotalSeconds, 301);
+        _now = midnight.AddSeconds(290);
+        elapsed = TimeSpan.FromSeconds(320);
+        _tracker.StopTracking();
+
+        Assert.HasCount(3, _finalized);
+        Assert.AreEqual("fixture-editor", _finalized[0].ProcessName);
+        Assert.AreEqual(lastInput, _finalized[0].EndTime);
+        Assert.AreEqual(Idle, _finalized[1].ProcessName);
+        Assert.AreEqual(lastInput, _finalized[1].StartTime);
+        Assert.AreEqual((DateTimeOffset)midnight, _finalized[1].EndTime);
+        Assert.AreEqual(Idle, _finalized[2].ProcessName);
+        Assert.AreEqual((DateTimeOffset)midnight, _finalized[2].StartTime);
+        Assert.AreEqual(_now, _finalized[2].EndTime);
+    }
+
+    [TestMethod]
+    [DataRow(18)]
+    [DataRow(309)]
+    public void StopTracking_DisplayOff_EndsAppAtLastInputAndAwayAtDisplayOff(int offAt)
+    {
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+        Poll(offAt, offAt - 8);
+        _tracker.StopTracking(displayOff: true);
+
+        Poll(offAt + 10, offAt + 2);
+        _tracker.StopTracking(displayOff: true);
+
+        Assert.IsFalse(_tracker.IsTracking);
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-editor", 0, 8);
+        AssertSlice(_finalized[1], Idle, 8, offAt);
+    }
 
     [TestMethod]
     public void Poll_UnavailableInputDoesNotCloseIdle_KnownZeroClosesItOnce()
@@ -67,8 +158,8 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
                 : GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)));
         _tracker.StartTracking();
 
-        Poll(301, 301);
-        Poll(3600, 3600);
+        Poll(308, 301);
+        Poll(3600, 3593);
         _tracker.StopTracking();
 
         using var foreground = Process.GetCurrentProcess();
@@ -79,8 +170,8 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
         else
         {
             Assert.HasCount(2, _finalized);
-            AssertSlice(_finalized[0], foreground.ProcessName, 0, 301);
-            AssertSlice(_finalized[1], Idle, 301, 3600);
+            AssertSlice(_finalized[0], foreground.ProcessName, 0, 7);
+            AssertSlice(_finalized[1], Idle, 7, 3600);
         }
     }
 
@@ -215,7 +306,8 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
     private void Poll(int seconds, int? idleSeconds)
     {
         _now = Start.AddSeconds(seconds);
-        _input = (idleSeconds.HasValue, unchecked((uint)(Environment.TickCount - (idleSeconds ?? 0) * 1000)));
+        _tick = unchecked(seconds * 1000 - 300_000);
+        _input = (idleSeconds.HasValue, unchecked((uint)(_tick - (idleSeconds ?? 0) * 1000)));
         _tracker.PollForTest();
     }
 
