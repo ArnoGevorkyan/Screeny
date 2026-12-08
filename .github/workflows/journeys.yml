@@ -82,9 +82,9 @@ jobs:
           name: desktop-journey-observations
           path: |
             ${{ runner.temp }}/screeny-journeys/tracking/tracking.log
-            ${{ runner.temp }}/screeny-journeys/reports/reports.txt
-            ${{ runner.temp }}/screeny-journeys/reports/most-used.png
-            ${{ runner.temp }}/screeny-journeys/reports/last-7-days-picker.png
+            ${{ runner.temp }}/screeny-journeys/reports/*/reports.txt
+            ${{ runner.temp }}/screeny-journeys/reports/*/most-used.png
+            ${{ runner.temp }}/screeny-journeys/reports/*/last-7-days-picker.png
             ${{ runner.temp }}/screeny-journeys/locking/locking.txt
             ${{ runner.temp }}/screeny-journeys/session-end/locking.txt
             ${{ runner.temp }}/screeny-journeys/session-end-timeout/locking.txt
@@ -93,7 +93,7 @@ jobs:
             ${{ runner.temp }}/screeny-journeys/corruption/corruption.png
             ${{ runner.temp }}/screeny-journeys/theme/theme.txt
             ${{ runner.temp }}/screeny-journeys/theme/*.png
-            ${{ runner.temp }}/screeny-journeys/reports/app-list-*.png
+            ${{ runner.temp }}/screeny-journeys/reports/*/app-list-*.png
           retention-days: 7
           if-no-files-found: ignore
 
