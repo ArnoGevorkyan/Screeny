@@ -48,12 +48,15 @@ function Test-Launch([string] $Case, [bool] $Startup, [int] $ExitCode, [string] 
             if ($class.ToString() -ne '#32770' -or $process.MainWindowTitle -cne 'Screeny') {
                 throw "${Case}: expected the Screeny native launch dialog."
             }
-            if (-not [LaunchDialog]::PostMessage($handle, 0x0111, [IntPtr]1, [IntPtr]::Zero)) {
-                throw "${Case}: could not dismiss the launch dialog."
+            if (-not [LaunchDialog]::PostMessage($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+                throw "${Case}: could not request that the launch dialog close."
             }
         }
-        if (-not $process.WaitForExit(10000) -or $process.ExitCode -ne $ExitCode) {
-            throw "${Case}: expected exit $ExitCode without another window or owner."
+        if (-not $process.WaitForExit(10000)) {
+            throw "${Case}: expected exit $ExitCode, but the process remained open."
+        }
+        if ($process.ExitCode -ne $ExitCode) {
+            throw "${Case}: expected exit $ExitCode, found $($process.ExitCode)."
         }
         if ($Diagnostic) {
             $entries = @(if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log })
