@@ -19,6 +19,7 @@ public partial class App : Application
 
     private const uint MB_ICONERROR = 0x00000010;
     private const uint MB_OK = 0x00000000;
+    private const uint MB_SETFOREGROUND = 0x00010000;
     private const int MaxLogBytes = 1024 * 1024;
     private const string LogFileName = "app_log.txt";
 
@@ -180,6 +181,11 @@ public partial class App : Application
 
     private static string LogStatus(bool logged) =>
         logged ? $"See {LogFileName} in local app data for details." : "No diagnostic entry was saved.";
+
+    internal static void ShowLaunchError() =>
+        MessageBox(IntPtr.Zero,
+            "Screeny couldn't open. Try opening it again.\n\nIf it's already running, select the Screeny icon in the notification area.",
+            "Screeny", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 
     private static void ShowErrorAndExit(string eventName, string message, Exception ex)
     {
