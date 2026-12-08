@@ -11,6 +11,48 @@ namespace ScreenTimeTracker.Ledger.Tests;
 public sealed class UsageReportAggregationTests : LedgerFixture
 {
     [TestMethod]
+    public void RangeReport_MixedTimestampSeparators_OrdersEqualDurationVisitsByStart()
+    {
+        using var db = OpenDatabase();
+        InsertHistory(("late", "Legacy afternoon", " 18:00:00", " 18:00:12"));
+        var start = Start.Date.AddHours(8);
+        Assert.AreEqual(PersistenceResult.Saved,
+            db.SaveSliceWithResult(CreateSlice("early", start, 12)));
+
+        var records = db.GetDashboardRecordsWithLive(Start.Date.AddDays(-1), Start.Date,
+            new([], null, null), includeAllStoredRows: true);
+        Assert.IsNotNull(records);
+        var listed = records.Where(r => DashboardUsage.IsListed(r) && r.EndTime.HasValue)
+            .OrderByDescending(r => r.Duration).ToArray();
+        Assert.AreEqual(24, listed.Sum(r => r.Duration.TotalSeconds));
+        Assert.AreEqual("early, late", string.Join(", ", listed.Select(r => r.ProcessName)));
+    }
+
+    [TestMethod]
+    public void GetRawRecordsForDateRange_MixedPrecisionAndOffsets_PreservesWallTimeAndBreaksTies()
+    {
+        using var db = OpenDatabase();
+        InsertHistory(
+            ("fixture", "Later tick", " 09:00:00.0000002", " 09:00:12.0000002"),
+            ("fixture", "Earlier tick", "T09:00:00.0000001", "T09:00:12.0000001"),
+            ("fixture-z", "Legacy whole second", " 09:00:00", " 09:00:12"),
+            ("fixture-z", "Later process", "T09:00:00.0000000", "T09:00:12.0000000"),
+            ("fixture-a", "First row", "T09:00:00.0000000", "T09:00:13.0000000"),
+            ("fixture-a", "Second row", "T09:00:00.0000000", "T09:00:12.0000000"),
+            ("fixture", "Earlier instant", "T08:00:00.0000000+02:00", "T08:00:12.0000000+02:00"),
+            ("fixture", "Earlier wall time", "T07:00:00.0000000-02:00", "T07:00:12.0000000-02:00"));
+
+        var records = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+        CollectionAssert.AreEqual(new[]
+        {
+            "Earlier wall time", "Earlier instant", "Legacy whole second", "First row",
+            "Second row", "Later process", "Earlier tick", "Later tick"
+        }, records.Select(r => r.ApplicationName).ToArray());
+        var expectedStart = new DateTimeOffset(Start.Date.AddHours(7), TimeSpan.FromHours(-2));
+        Assert.IsTrue(records[0].CapturedInterval is { } captured && captured.Start.EqualsExact(expectedStart));
+    }
+
+    [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
     public void Reports_FractionalMilliseconds_PreserveExactTotalsBeforeAndAfterCommit(bool separated)
@@ -289,6 +331,31 @@ public sealed class UsageReportAggregationTests : LedgerFixture
 
     private static (string, string, double)[] Rows(IEnumerable<AppUsageRecord> records) =>
         records.Select(record => (record.ProcessName, record.DisplayName, record.Duration.TotalSeconds)).ToArray();
+
+    private void InsertHistory(params (string Process, string Name, string Start, string End)[] visits)
+    {
+        using var connection = new SqliteConnection($"Data Source={DatabasePath}");
+        connection.Open();
+        using var insert = connection.CreateCommand();
+        insert.CommandText = """
+            INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration)
+            VALUES ($day, $process, $name, $start, $end, 12000)
+            """;
+        var day = Start.ToString("yyyy-MM-dd");
+        insert.Parameters.AddWithValue("$day", day);
+        var process = insert.Parameters.Add("$process", SqliteType.Text);
+        var name = insert.Parameters.Add("$name", SqliteType.Text);
+        var start = insert.Parameters.Add("$start", SqliteType.Text);
+        var end = insert.Parameters.Add("$end", SqliteType.Text);
+        foreach (var visit in visits)
+        {
+            process.Value = visit.Process;
+            name.Value = visit.Name;
+            start.Value = day + visit.Start;
+            end.Value = day + visit.End;
+            insert.ExecuteNonQuery();
+        }
+    }
 
     private static UsageReportSnapshot.LiveVisit OpenVisit(string process, string app, DateTime start, int seconds,
         bool focused = true, UsageSlice? finalized = null)
