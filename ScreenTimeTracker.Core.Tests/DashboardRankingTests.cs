@@ -33,6 +33,31 @@ public sealed class DashboardRankingTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public void Calculate_AwayOvernight_ReportsOnlyActiveUsage(bool hasActiveUsage)
+    {
+        var day = new DateTime(2026, 11, 23);
+        AppUsageRecord Visit(string process, int startHour, int hours) => new()
+        {
+            Id = 1, ProcessName = process, Date = day,
+            StartTime = day.AddHours(startHour), EndTime = day.AddHours(startHour + hours),
+            _accumulatedDuration = TimeSpan.FromHours(hours)
+        };
+        var away = Visit("iDlE / aWaY", 0, 8);
+        var records = hasActiveUsage ? new[] { away, Visit("Editor", 8, 1) } : new[] { away };
+
+        var report = DashboardUsage.Calculate(records, day, day, day.AddHours(12));
+
+        Assert.AreEqual(TimeSpan.FromHours(hasActiveUsage ? 1 : 0), report.Total);
+        Assert.AreEqual(report.Total, report.DailyAverage);
+        Assert.AreEqual(TimeSpan.FromHours(8), report.IdleTotal);
+        Assert.IsTrue(report.Visits.Contains(away));
+        var mostUsed = DashboardUsage.RankApps(report.ActiveVisits).FirstOrDefault();
+        Assert.AreEqual(hasActiveUsage ? "Editor" : null, mostUsed.ProcessName);
+    }
+
+    [TestMethod]
     public void ListedApps_ShortScreenyAndIdleVisits_FollowDayListRules()
     {
         var day = new DateTime(2026, 11, 23);
@@ -55,8 +80,10 @@ public sealed class DashboardRankingTests
         CollectionAssert.AreEqual(new[] { "Code", "Idle / Away" }, apps.Select(a => a.ProcessName).ToArray());
         CollectionAssert.AreEqual(new[] { 603d, 300d }, apps.Select(a => a.Duration.TotalSeconds).ToArray());
         Assert.AreEqual("Visual Studio Code", apps[0].Record.DisplayName);
-        Assert.AreEqual(DashboardUsage.RankApps(report.Visits).First(), apps[0]);
-        Assert.AreEqual(TimeSpan.FromMilliseconds(903_051), report.Total);
+        Assert.AreEqual(DashboardUsage.RankApps(report.ActiveVisits).First(), apps[0]);
+        Assert.AreEqual(TimeSpan.FromMilliseconds(603_051), report.Total);
+        Assert.AreEqual(TimeSpan.FromTicks(TimeSpan.FromMilliseconds(603_051).Ticks / 2), report.DailyAverage);
+        Assert.AreEqual(TimeSpan.FromMinutes(5), report.IdleTotal);
     }
 
     [TestMethod]

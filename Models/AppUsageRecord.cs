@@ -19,8 +19,11 @@ namespace ScreenTimeTracker.Models
 {
     public class AppUsageRecord : ScreenyObservableObject
     {
+        internal const string IdleProcessName = "Idle / Away";
+
         public int Id { get; set; }
         public string ProcessName { get; set; } = string.Empty;
+        internal bool IsIdle => string.Equals(ProcessName, IdleProcessName, StringComparison.OrdinalIgnoreCase);
         public int ProcessId { get; set; }
         public string WindowTitle { get; set; } = string.Empty;
         public IntPtr WindowHandle { get; set; }

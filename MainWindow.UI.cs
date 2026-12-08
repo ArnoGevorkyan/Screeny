@@ -94,7 +94,7 @@ namespace ScreenTimeTracker
 
             ChartHelper.UpdateUsageChart(
                 UsageChartLive,
-                usage.Visits,
+                usage.ActiveVisits,
                 _viewModel.CurrentChartViewMode,
                 _viewModel.CurrentTimePeriod,
                 _viewModel.SelectedDate,
@@ -106,7 +106,7 @@ namespace ScreenTimeTracker
             {
                 ChartTimeValue.Text = total;
             }
-            UpdateSummaryTab(usage.Visits, total);
+            UpdateSummaryTab(usage, total);
             if (_viewModel.IsDateRangeSelected)
                 UpdateAveragePanel(usage.DailyAverage);
         }
@@ -267,7 +267,7 @@ namespace ScreenTimeTracker
             return (_viewModel?.SelectedDate.Date ?? DateTime.Today, _viewModel?.SelectedDate.Date ?? DateTime.Today);
         }
 
-        private void UpdateSummaryTab(IEnumerable<AppUsageRecord> visits, string total)
+        private void UpdateSummaryTab(DashboardUsage usage, string total)
         {
             try
             {
@@ -277,17 +277,12 @@ namespace ScreenTimeTracker
                     TotalScreenTime.Text = total;
                 }
 
-                // Compute idle time and update IdleRow visibility
-                var idleTotal = visits
-                                    .Where(r => string.Equals(r.ProcessName, WindowTrackingService.IdleProcessName, StringComparison.OrdinalIgnoreCase))
-                                    .Aggregate(TimeSpan.Zero, (sum, r) => sum + r.Duration);
-
                 if (IdleRow != null && IdleTimeValue != null)
                 {
-                    if (idleTotal.TotalSeconds >= 5)
+                    if (usage.IdleTotal.TotalSeconds >= 5)
                     {
                         IdleRow.Visibility = Visibility.Visible;
-                        IdleTimeValue.Text = TimeFormatter.FormatTimeSpan(idleTotal);
+                        IdleTimeValue.Text = TimeFormatter.FormatTimeSpan(usage.IdleTotal);
                     }
                     else
                     {
@@ -295,8 +290,8 @@ namespace ScreenTimeTracker
                     }
                 }
 
-                if (_viewModel.ShowAppTotals) UpdateRankedApps(DashboardUsage.ListedApps(visits));
-                var mostUsed = DashboardUsage.RankApps(visits).FirstOrDefault();
+                if (_viewModel.ShowAppTotals) UpdateRankedApps(DashboardUsage.ListedApps(usage.Visits));
+                var mostUsed = DashboardUsage.RankApps(usage.ActiveVisits).FirstOrDefault();
 
                 if (mostUsed.Record is { } mostUsedApp)
                 {

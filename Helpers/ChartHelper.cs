@@ -29,7 +29,7 @@ namespace ScreenTimeTracker.Helpers
         /// <returns>The total time calculated from the records</returns>
         public static TimeSpan UpdateUsageChart(
             LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart, 
-            ICollection<AppUsageRecord> usageRecords,
+            IEnumerable<AppUsageRecord> usageRecords,
             ChartViewMode viewMode,
             TimePeriod timePeriod,
             DateTime selectedDate,

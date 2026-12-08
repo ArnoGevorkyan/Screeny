@@ -15,6 +15,7 @@ Screeny shows how much time you spend in each app on Windows 11. It works offlin
 
 While Screeny runs, it records time for the app you are using.
 
+- Time away appears under **Idle** and does not count toward **Usage Time**, **Daily Average**, the chart, or **Most Used**.
 - To see other dates, select the date button. Select a preset such as **Last 7 days**, or select a day in the calendar and then select **Done**.
 - The selected dates stay the same at midnight. Select **Today** to see the new day.
 - To pause or resume tracking, select the status button that shows **Active** or **Paused**.
