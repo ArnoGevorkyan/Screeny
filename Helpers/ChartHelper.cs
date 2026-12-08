@@ -164,27 +164,6 @@ namespace ScreenTimeTracker.Helpers
                     }
                 }
 
-                double maxValue = values.Count > 0 ? values.Max() : 0;
-                
-                // Determine a good Y-axis maximum based on the actual data
-                double yAxisMax = maxValue;
-                if (yAxisMax < 0.005) yAxisMax = 0.01;  // Very small values
-                else if (yAxisMax < 0.05) yAxisMax = 0.1;  // Small values
-                else if (yAxisMax < 0.5) yAxisMax = 1;  // Medium values
-                else yAxisMax = Math.Ceiling(yAxisMax * 1.2);  // Large values
-                
-                // Create column series for hourly usage (values already clamped to max 1h)
-                var columnSeries = new ColumnSeries<double>
-                {
-                    Values       = values,
-                    Fill         = new SolidColorPaint(seriesColor),
-                    Stroke       = null,
-                    Padding      = 0,
-                    Name         = "Usage",
-                    AnimationsSpeed = TimeSpan.Zero,
-                    EasingFunction  = null
-                };
-
                 // To avoid the visual "jump" each second, keep the same series instance if one already
                 // exists; otherwise assign the new one.  This prevents LiveCharts from animating in a
                 // fresh collection every tick.
@@ -194,7 +173,19 @@ namespace ScreenTimeTracker.Helpers
                 }
                 else
                 {
-                chart.Series = new ISeries[] { columnSeries };
+                    chart.Series = new ISeries[]
+                    {
+                        new ColumnSeries<double>
+                        {
+                            Values = values,
+                            Fill = new SolidColorPaint(seriesColor),
+                            Stroke = null,
+                            Padding = 0,
+                            Name = "Usage",
+                            AnimationsSpeed = TimeSpan.Zero,
+                            EasingFunction = null
+                        }
+                    };
                 }
 
                 // Ensure the chart itself does not animate property changes.
