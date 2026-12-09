@@ -124,6 +124,114 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
     }
 
     [TestMethod]
+    [DataRow(false, 340)]
+    [DataRow(true, 360)]
+    public void Poll_PlaybackEnds_UsesLaterOfPlaybackAndLastInput(bool newerInput, int expectedCutoff)
+    {
+        bool playing = true;
+        StartPlayerVisit(() => playing ? "Player" : null);
+        var elapsed = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(_now, elapsed);
+
+        elapsed = TimeSpan.FromSeconds(310);
+        Poll(310, 302);
+        elapsed = TimeSpan.FromSeconds(340);
+        Poll(340, 332);
+        playing = false;
+        if (newerInput)
+        {
+            elapsed = TimeSpan.FromSeconds(360);
+            Poll(360, 0);
+        }
+
+        int idleAt = newerInput ? 670 : 350;
+        elapsed = TimeSpan.FromSeconds(idleAt);
+        Poll(idleAt - 120, newerInput ? 310 : 342);
+        elapsed = TimeSpan.FromSeconds(idleAt + 20);
+        _now = Start.AddSeconds(idleAt - 100);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", 0, expectedCutoff);
+        AssertSlice(_finalized[1], Idle, expectedCutoff, idleAt + 20);
+    }
+
+    [TestMethod]
+    [DataRow("Player", 340)]
+    [DataRow("BackgroundPlayer", 8)]
+    public void StopTracking_DisplayOff_UsesOnlyConfirmedForegroundPlayback(string source, int expectedCutoff)
+    {
+        StartPlayerVisit(() => source);
+        Poll(310, 302);
+        Poll(340, 332);
+        _now = Start.AddSeconds(350);
+        _tick += 10_000;
+
+        _tracker.StopTracking(displayOff: true);
+        _tracker.StopTracking(displayOff: true);
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", 0, expectedCutoff);
+        AssertSlice(_finalized[1], Idle, expectedCutoff, 350);
+    }
+
+    [TestMethod]
+    public void Poll_ForegroundSwitchNotYetTracked_DoesNotCreditItsPlaybackToOldVisit()
+    {
+        StartPlayerVisit(() => "Player");
+        _tracker.ForegroundWindowForTest = (IntPtr)2;
+        Poll(340, 332);
+        _now = Start.AddSeconds(350);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", 0, 8);
+        AssertSlice(_finalized[1], Idle, 8, 350);
+    }
+
+    [TestMethod]
+    public void Poll_InFlightPlayback_DoesNotExtendReopenedVisit()
+    {
+        StartPlayerVisit(() =>
+        {
+            _now = Start.AddSeconds(310);
+            _tracker.ProcessWindowChangeForTest((IntPtr)2, 0, "fixture-editor", "Document");
+            _now = Start.AddSeconds(320);
+            _tracker.ProcessWindowChangeForTest((IntPtr)1, (int)ProcessId, "fixture-player", "Video");
+            _now = Start.AddSeconds(340);
+            return "Player";
+        });
+        Poll(340, 332);
+        _now = Start.AddSeconds(350);
+        _tick += 10_000;
+        _tracker.StopTracking(displayOff: true);
+
+        Assert.HasCount(3, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", 0, 310);
+        AssertSlice(_finalized[1], "fixture-editor", 310, 320);
+        AssertSlice(_finalized[2], Idle, 320, 350);
+    }
+
+    [TestMethod]
+    public void Poll_PlaybackAcrossMidnight_FinalizesBothDaysBeforeAway()
+    {
+        int midnight = (int)(Start.Date.AddDays(1) - Start).TotalSeconds;
+        _now = Start.AddSeconds(midnight - 330);
+        bool playing = true;
+        StartPlayerVisit(() => playing ? "Player" : null);
+        Poll(midnight + 10, 332);
+        playing = false;
+        Poll(midnight + 20, 342);
+        _now = Start.AddSeconds(midnight + 30);
+        _tracker.StopTracking();
+
+        Assert.HasCount(3, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", midnight - 330, midnight);
+        AssertSlice(_finalized[1], "fixture-player", midnight, midnight + 10);
+        AssertSlice(_finalized[2], Idle, midnight + 10, midnight + 30);
+    }
+
+    [TestMethod]
     public void Poll_UnavailableInputDoesNotCloseIdle_KnownZeroClosesItOnce()
     {
         EnterIdle();
@@ -299,6 +407,22 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
         Assert.HasCount(2, _finalized);
         AssertSlice(_finalized[0], Idle, 10, 20);
         AssertSlice(_finalized[1], "fixture-browser", 22, 25);
+    }
+
+    private void StartPlayerVisit(Func<string?> playingSource)
+    {
+        _tracker.ForegroundWindowForTest = (IntPtr)1;
+        _tracker.ReadWindowOwnerForTest = _ => (11u, ProcessId);
+        _tracker.ReadMediaIdentityForTest = (_, _) => ("Player", null);
+        _tracker.RequestMediaManagerForTest = () =>
+        {
+            var source = playingSource();
+            return Task.FromResult(new GlobalSystemMediaTransportControlsSessionManager(
+                new MediaSession(source ?? "Player", source != null
+                    ? GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
+                    : GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)));
+        };
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, (int)ProcessId, "fixture-player", "Video");
     }
 
     private void EnterIdle() => Poll(10, 301);
