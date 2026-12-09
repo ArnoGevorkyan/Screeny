@@ -576,7 +576,8 @@ namespace ScreenTimeTracker.Services
                     (_currentRecord.WindowHandle == playing.Window && _currentRecord.ProcessId == playing.ProcessId))
                 {
                     currentlyIdle = false;
-                    if (_currentRecord != null)
+                    if (_currentRecord != null &&
+                        (_lastConfirmedPlayback == null || playing.ObservedAt > _lastConfirmedPlayback))
                         _lastConfirmedPlayback = playing.ObservedAt;
                 }
             }
