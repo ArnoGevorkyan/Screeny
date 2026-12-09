@@ -1,0 +1,42 @@
+name: Verify SCRE-168 rollover
+
+on:
+  push:
+    branches: [verify/scre-168]
+
+permissions:
+  contents: read
+
+jobs:
+  rollover:
+    name: Rollover / ${{ matrix.selection }}
+    strategy:
+      fail-fast: false
+      matrix:
+        selection: [day, range]
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build unsigned x64 app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          dotnet build ScreenTimeTracker.csproj -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=false -p:AppxPackageSigningEnabled=false
+          $apps = @(Get-ChildItem bin/x64/Release -Filter Screeny.exe -Recurse -File)
+          if ($apps.Count -ne 1) { throw "Expected a single Screeny.exe." }
+          git rev-parse HEAD 'HEAD^{tree}'
+          "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
+      - name: Observe report without reselection
+        run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/rollover" -Rollover ${{ matrix.selection }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: rollover-${{ matrix.selection }}
+          path: ${{ runner.temp }}/rollover/tracking.log
+          retention-days: 7

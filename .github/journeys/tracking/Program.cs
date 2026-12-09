@@ -11,7 +11,7 @@ using Windows.Media.Control;
 using Windows.Media.Playback;
 using Forms = System.Windows.Forms;
 
-internal static class Probe
+internal static partial class Probe
 {
     private const string A = "TrackerSmokeA", B = "TrackerSmokeB", Idle = "Idle / Away";
     private const string MediaTitle = "Screeny journey synthetic background playback";
@@ -55,7 +55,10 @@ internal static class Probe
         try
         {
             Need(args.Length is 6 or 7 or 9, "arguments");
-            Need(DateTime.Now.TimeOfDay < TimeSpan.FromHours(24) - TimeSpan.FromMinutes(9), "localDayBoundary");
+            if (IsRollover(args))
+                Need(TimeZoneInfo.Local.Id == "UTC" && DateTime.Today == new DateTime(2024, 2, 29), "leapDayClock");
+            else
+                Need(DateTime.Now.TimeOfDay < TimeSpan.FromHours(24) - TimeSpan.FromMinutes(9), "localDayBoundary");
             SetProcessDpiAwarenessContext(new nint(-4));
             Need(SetThreadExecutionState(0x80000003) != 0, "keepDesktopAwake");
             Observe(args, owned);
@@ -134,6 +137,11 @@ internal static class Probe
 
         Hold(screeny, app, 2500);
         Need(ReadInput().Age < 10000, "recentInputBeforeMeasurement");
+        if (IsRollover(args))
+        {
+            ObserveRollover(args, a, aw, screeny);
+            return;
+        }
         if (args.Length == 7)
         {
             ObserveTimeZoneChange(args, a, aw, b, bw, app, screeny, neutral);

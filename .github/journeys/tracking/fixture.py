@@ -110,6 +110,8 @@ def observe(path, expected):
         return "FAIL IdleBoundary expected=away-start-equals-app-end"
     if any(cur[0] - prev[1] > 3000 * TICKS_PER_MS for prev, cur in zip(visits, visits[1:])):
         return "FAIL OwnedGap"
+    if expected.get("rollover"):
+        return "OK " + json.dumps([(e - s) // (1000 * TICKS_PER_MS) for s, e, _ in visits])
     return "OK " + hashlib.sha256(json.dumps(rows, ensure_ascii=True).encode("ascii")).hexdigest()
 
 

@@ -1,7 +1,8 @@
 param(
     [string]$App,
     [string]$Output,
-    [ValidateSet('-2', '2')][string]$AdjustMinutes
+    [ValidateSet('-2', '2')][string]$AdjustMinutes,
+    [ValidateSet('day', 'range')][string]$Rollover
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,7 +74,7 @@ try {
     $pwsh = (Get-Process -Id $PID).Path
     $stage = 'clockSetup'
     $originalZone = (Get-TimeZone).Id
-    Set-TimeZone -Id 'India Standard Time'
+    Set-TimeZone -Id $(if ($Rollover) { 'UTC' } else { 'India Standard Time' })
     $minute = (Get-Date).TimeOfDay.TotalMinutes
     if ($minute -lt 5 -or $minute -gt 1425) { Set-TimeZone -Id 'UTC' }
     foreach ($name in @('vmictimesync', 'w32time')) {
@@ -82,7 +83,8 @@ try {
             $stoppedClockServices.Add($name)
         }
     }
-    foreach ($step in @('-2', '2', 'tracking', 'zone')) {
+    $steps = if ($Rollover) { @("rollover-$Rollover") } else { @('-2', '2', 'tracking', 'zone') }
+    foreach ($step in $steps) {
         $stage = $step
         if ((Test-Path -LiteralPath $profile) -or
             (Get-Process Screeny, TrackerSmokeA, TrackerSmokeB -ErrorAction SilentlyContinue)) {
@@ -98,7 +100,14 @@ try {
             $utc = [datetime]::UtcNow
             $elapsed = [Diagnostics.Stopwatch]::StartNew()
             try {
-                & $probe @probeArgs $step $pwsh $PSCommandPath
+                if ($Rollover) {
+                    $fake = [datetime]::new(2024, 2, 29, 23, 57, 32)
+                    Set-Date -Date $fake | Out-Null
+                    if ([Math]::Abs(((Get-Date) - $fake).TotalSeconds) -gt 2) { throw 'Leap-day clock setup missed.' }
+                    & $probe @probeArgs $step
+                } else {
+                    & $probe @probeArgs $step $pwsh $PSCommandPath
+                }
                 $probeExit = $LASTEXITCODE
             } finally {
                 $restore = $utc.Add($elapsed.Elapsed)
