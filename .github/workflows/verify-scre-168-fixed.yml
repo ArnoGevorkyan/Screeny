@@ -1,0 +1,66 @@
+name: Verify SCRE-168 fixed controls
+
+on:
+  push:
+    branches: [verify/scre-168-fixed]
+
+permissions:
+  contents: read
+
+jobs:
+  rollover:
+    name: Rollover / ${{ matrix.control }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - control: range
+            selection: range
+          - control: unrelated
+            selection: unrelated
+          - control: pending
+            selection: day
+          - control: race
+            selection: day
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.404'
+      - name: Pin the product and prepare the controlled observation
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Write-Host "Verifier $(git rev-parse HEAD); exact PR ancestor $(git rev-parse HEAD^)"
+          $expected = (Get-Content .github/verify-scre-168/pr-head.txt).Trim()
+          if ((git rev-parse HEAD^) -ne $expected) { throw 'Wrong product pin.' }
+          $extra = @(git diff --name-only $expected HEAD | Where-Object { $_ -notmatch '^\.github/(workflows/verify-scre-168-fixed\.yml|verify-scre-168/)' })
+          if ($extra.Count) { throw "Verifier commit changes product files: $extra" }
+          $control = '${{ matrix.control }}'
+          if ($control -eq 'race' -or $control -eq 'pending') {
+              python -I -B .github/verify-scre-168/prepare-controls.py $control
+          }
+          if ($control -eq 'race') {
+              "SCRE168_GATE=$env:RUNNER_TEMP/sc168-gate" >> $env:GITHUB_ENV
+          }
+          git diff --stat
+      - name: Build unsigned x64 app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          dotnet build ScreenTimeTracker.csproj -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=false -p:AppxPackageSigningEnabled=false
+          $apps = @(Get-ChildItem bin/x64/Release -Filter Screeny.exe -Recurse -File)
+          if ($apps.Count -ne 1) { throw "Expected a single Screeny.exe." }
+          "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
+      - name: Observe the selected report
+        run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/rollover" -Rollover ${{ matrix.selection }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: rollover-${{ matrix.control }}
+          path: ${{ runner.temp }}/rollover/rollover.txt
+          retention-days: 7
