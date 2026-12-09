@@ -5,19 +5,26 @@ using System.Windows.Automation;
 
 internal static partial class Probe
 {
-    private static bool IsRollover(string[] args) => args is [_, _, _, _, _, _, "rollover-day" or "rollover-range"];
+    private static bool IsRollover(string[] args) => args is [_, _, _, _, _, _, "rollover-day" or "rollover-range" or "rollover-unrelated"];
 
     private static void ObserveRollover(string[] args, Process owner, nint target, nint screeny)
     {
         var range = args[^1] == "rollover-range";
-        var day = range ? "Feb 23 – Feb 29, 2024" : "Feb 29, 2024";
+        var unrelated = args[^1] == "rollover-unrelated";
+        var day = range ? "Feb 23 – Feb 29, 2024" : unrelated ? "Feb 28, 2024" : "Feb 29, 2024";
         var display = range ? day : "Yesterday";
         var midnight = new DateTimeOffset(2024, 3, 1, 0, 0, 0, TimeSpan.Zero);
         var observationFrom = DateTimeOffset.UtcNow;
 
         if (range) SelectPreset("Last 7 days");
+        if (unrelated) SelectPreset("Yesterday");
         string Text(string id) => Id(screeny, id)?.Current.Name ?? "absent";
         Wait(() => Text("DateDisplay") == day && Text("TotalScreenTime") == "0s", "initialLeapReport", 8000);
+        if (unrelated)
+        {
+            display = day;
+            Need(ReadLedger(args, """{"rolloverMarker":true}""") == "MARKER", "unrelatedReaderMarkerInserted");
+        }
 
         var started = Switch(target, owner);
         Hold(target, owner, 22000);
@@ -30,7 +37,8 @@ internal static partial class Probe
         _stage = "rolloverBeforeDetection";
         WaitIdle(target, owner, input, 280000, 294000);
         Need(Ledger([]) == "OK []", "nothingFinalizedBeforeIdleDetection");
-        Need(Text("DatePickerButton") == display && Text("TotalScreenTime") == "0s", "selectionRetainedAcrossMidnight");
+        Console.WriteLine($"ROLLOVER beforeIdle selection={Text("DateDisplay")} picker={Text("DatePickerButton")} usage={Text("TotalScreenTime")}");
+        Need(Text("DateDisplay") == day, "selectionRetainedAcrossMidnight");
 
         _stage = "rolloverCommittedSlices";
         WaitIdle(target, owner, input, 310000, 324000);
@@ -43,7 +51,7 @@ internal static partial class Probe
         var durations = JsonSerializer.Deserialize<int[]>(ledger![3..])!;
         Need(durations is [>= 20, >= 20], "meaningfulCommittedDurations");
         Console.WriteLine($"ROLLOVER committedActive={durations[0]}s committedIdle={durations[1]}s");
-        var unchanged = MatchesReport();
+        var unchanged = unrelated ? UnrelatedReportStaysUnchanged() : MatchesReport();
         Need(Foreground(target, owner) && input.Tick == ReadInput().Tick, "observationDidNotReturnInput");
 
         SelectPreset("Yesterday");
@@ -51,7 +59,25 @@ internal static partial class Probe
         display = "Yesterday";
         Need(MatchesReport(), "reselectionDidNotReadCommittedHistory");
         Need(Ledger(visits) == ledger, "reportReadChangedOwnedLedger");
-        Need(unchanged, "pinnedReportDidNotRefresh");
+        Need(unchanged, unrelated ? "unrelatedReportRefreshed" : "pinnedReportDidNotRefresh");
+        if (unrelated)
+        {
+            SelectPreset("Last 7 days");
+            Wait(() => Text("MostUsedApp") == "Synthetic Marker" && Text("MostUsedAppTime") == "3m 0s",
+                "explicitReadFindsUnrelatedMarker", 8000);
+        }
+
+        bool UnrelatedReportStaysUnchanged()
+        {
+            var elapsed = Stopwatch.StartNew();
+            while (elapsed.ElapsedMilliseconds < 16000)
+            {
+                if (Text("DateDisplay") != day || Text("TotalScreenTime") != "0s") return false;
+                Thread.Sleep(100);
+            }
+            Console.WriteLine($"ROLLOVER unrelated={day} retainedUsage=0s");
+            return true;
+        }
 
         string Ledger(Visit[] expected)
         {

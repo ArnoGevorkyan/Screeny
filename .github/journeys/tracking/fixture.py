@@ -29,6 +29,13 @@ def ticks(text):
 def observe(path, expected):
     if not path.is_file():
         return "WAIT"
+    if expected.get("rolloverMarker"):
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", timeout=3, uri=True)) as db, db:
+            db.execute("""INSERT INTO app_usage
+                (date, process_name, app_name, start_time, end_time, duration, is_focused)
+                VALUES ('2024-02-28', 'SyntheticMarker', 'Synthetic Marker',
+                    '2024-02-28T12:00:00.0000000+00:00', '2024-02-28T12:03:00.0000000+00:00', 180000, 0)""")
+        return "MARKER"
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", timeout=0.25, uri=True)) as db:
             version, = db.execute("PRAGMA user_version").fetchone()

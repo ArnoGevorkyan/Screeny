@@ -2,7 +2,7 @@ param(
     [string]$App,
     [string]$Output,
     [ValidateSet('-2', '2')][string]$AdjustMinutes,
-    [ValidateSet('day', 'range')][string]$Rollover
+    [ValidateSet('day', 'range', 'unrelated')][string]$Rollover
 )
 
 $ErrorActionPreference = 'Stop'
@@ -104,7 +104,7 @@ try {
                     $fake = [datetime]::new(2024, 2, 29, 23, 57, 32)
                     Set-Date -Date $fake | Out-Null
                     if ([Math]::Abs(((Get-Date) - $fake).TotalSeconds) -gt 2) { throw 'Leap-day clock setup missed.' }
-                    & $probe @probeArgs $step
+                    & $probe @probeArgs $step | Tee-Object -FilePath (Join-Path $Output 'rollover.txt')
                 } else {
                     & $probe @probeArgs $step $pwsh $PSCommandPath
                 }

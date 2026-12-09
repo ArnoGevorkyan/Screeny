@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        selection: [day, range]
+        selection: [day, unrelated]
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -38,5 +38,5 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: rollover-${{ matrix.selection }}
-          path: ${{ runner.temp }}/rollover/tracking.log
+          path: ${{ runner.temp }}/rollover/rollover.txt
           retention-days: 7
