@@ -29,12 +29,14 @@ namespace ScreenTimeTracker.Services
         private ClockReading? _lastFinalizedEnd;
         private TimeSpan _lastRecordObservation;
         private TimeSpan? _lastConfirmedPlayback;
+        private TimeSpan? _lastEarlyPlaybackCheck;
         private bool _isIdle = false;
         private bool _pendingForegroundAfterIdle;
         private bool _mediaCheckFailed;
         private AppUsageRecord? _idleRecord;
         private static readonly TimeSpan MaximumUnobservedInterval = TimeSpan.FromHours(24);
         private static readonly TimeSpan MaximumBoundarySkew = TimeSpan.FromSeconds(1);
+        private static readonly TimeSpan EarlyPlaybackCheckInterval = TimeSpan.FromSeconds(5);
 
 #if !UNIT_TEST
         // ---------- WinEvent hook fields ----------
@@ -275,8 +277,11 @@ namespace ScreenTimeTracker.Services
                 if (GetTrackingGeneration() is not int generation) return;
 
                 long observation = NextObservation();
-                bool? inputIdle = IsInputIdle(ReadInputAge());
-                var playback = inputIdle != false ? ReadForegroundPlayback() : null;
+                var inputAge = ReadInputAge();
+                bool? inputIdle = IsInputIdle(inputAge);
+                var playback = inputIdle != false ||
+                    (inputAge >= EarlyPlaybackCheckInterval && ReserveEarlyPlaybackCheck(generation))
+                    ? ReadForegroundPlayback() : null;
                 int? refreshGeneration = null;
 
                 lock (_lockObject)
@@ -293,6 +298,19 @@ namespace ScreenTimeTracker.Services
             catch (Exception ex)
             {
                 App.LogException("Tracking timer failed", ex);
+            }
+        }
+
+        private bool ReserveEarlyPlaybackCheck(int generation)
+        {
+            lock (_lockObject)
+            {
+                var now = MonotonicNow;
+                if (generation != _trackingGeneration || now - _lastEarlyPlaybackCheck < EarlyPlaybackCheckInterval)
+                    return false;
+
+                _lastEarlyPlaybackCheck = now;
+                return true;
             }
         }
 
@@ -564,7 +582,7 @@ namespace ScreenTimeTracker.Services
         private bool ApplyIdleObservation(bool? currentlyIdle, ClockReading now, int generation, long observation,
             TimeSpan? inputAge = null, ForegroundPlayback? playback = null)
         {
-            if (!IsTracking || generation != _trackingGeneration || observation <= _lastAppliedIdleObservation)
+            if (!IsTracking || generation != _trackingGeneration)
                 return false;
 
             if (playback is { } playing)
@@ -581,6 +599,8 @@ namespace ScreenTimeTracker.Services
                         _lastConfirmedPlayback = playing.ObservedAt;
                 }
             }
+
+            if (observation <= _lastAppliedIdleObservation) return false;
 
             _lastAppliedIdleObservation = observation;
             ApplyIdleState(currentlyIdle, now, inputAge);
