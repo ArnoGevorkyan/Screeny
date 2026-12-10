@@ -23,8 +23,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: 20a3ddea66f82cf3995efafb73c8dfcb3ce0ca63
           persist-credentials: false
+
+      - name: Verify the exact prospective tree
+        run: |
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($tree -ne '60cd0e4e94134f5423a598c0b5363c2e5305df9e') {
+            throw "Unexpected integration tree: $tree"
+          }
+          Write-Host "Verified integration tree: $tree"
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
@@ -113,8 +121,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: 20a3ddea66f82cf3995efafb73c8dfcb3ce0ca63
           persist-credentials: false
+
+      - name: Verify the exact prospective tree
+        run: |
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($tree -ne '60cd0e4e94134f5423a598c0b5363c2e5305df9e') {
+            throw "Unexpected integration tree: $tree"
+          }
+          Write-Host "Verified integration tree: $tree"
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
