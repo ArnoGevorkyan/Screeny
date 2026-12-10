@@ -81,8 +81,14 @@ jobs:
         run: .github/journeys/corruption/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/corruption"
 
       - name: Chart and keyboard date picker theme contrast
+        id: theme
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/theme/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/theme"
+
+      - name: Record Windows fault metadata for a Screeny theme exit
+        if: ${{ !cancelled() && steps.theme.outcome == 'failure' }}
+        run: |
+          .github/journeys/theme/read-fault.ps1 -Observation "$env:RUNNER_TEMP/screeny-journeys/theme/theme.txt"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: ${{ !cancelled() }}

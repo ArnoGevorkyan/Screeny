@@ -23,6 +23,9 @@ internal sealed class Probe(Process app, string output)
     private static readonly Rectangle Caption = Rectangle.FromLTRB(315, 518, 400, 536);
     private nint _window;
     private int _failures;
+    private string _phase = "startup";
+    private int _activationRequests;
+    private int _recoveryClicks;
 
     [MTAThread]
     private static int Main(string[] args)
@@ -50,9 +53,9 @@ internal sealed class Probe(Process app, string output)
                     UseShellExecute = false,
                     WorkingDirectory = Path.GetDirectoryName(args[0])!
                 }) ?? throw new InvalidOperationException("Failed to launch Screeny.");
+                var probe = new Probe(app, args[1]);
                 try
                 {
-                    var probe = new Probe(app, args[1]);
                     probe.Run(key, previousContrast);
                     return probe._failures == 0 ? 0 : 1;
                 }
@@ -63,6 +66,11 @@ internal sealed class Probe(Process app, string output)
                         app.Kill();
                         if (!app.WaitForExit(5000))
                             throw new InvalidOperationException("Owned Screeny process did not exit.");
+                    }
+                    else
+                    {
+                        Console.WriteLine($"EARLY EXIT pid={app.Id} utc={DateTime.UtcNow:O} code=0x{app.ExitCode:X8} " +
+                            $"phase={probe._phase}; activationRequests={probe._activationRequests} recoveryClicks={probe._recoveryClicks}");
                     }
                 }
             }
@@ -117,6 +125,7 @@ internal sealed class Probe(Process app, string output)
         ((InvokePattern)tracking.GetCurrentPattern(InvokePattern.Pattern)).Invoke();
         WaitFor("tracking paused on synthetic history", () => Text(Id("TrackingStatusText")), name => name == "Paused");
         var normalLight = WaitForNormalTheme("light-startup", light: true);
+        BeginPhase("commit Last 7 days");
         OpenPicker();
         TabTo(Preset, byId: false);
         Key(Enter);
@@ -131,6 +140,7 @@ internal sealed class Probe(Process app, string output)
             ("High Contrast White", "white", true)
         })
         {
+            BeginPhase($"apply {scheme}");
             SetContrast(off with { Flags = off.Flags | ContrastOn, Scheme = scheme });
             var palette = WaitFor(scheme + " effective native palette", ReadPalette,
                 p => p.Contrast && p.Scheme == scheme && Contrast(p.Ink, p.Surface) >= MinimumContrast &&
@@ -138,21 +148,27 @@ internal sealed class Probe(Process app, string output)
             Console.WriteLine($"PALETTE {scheme}: {Hex(palette.Ink)} on {Hex(palette.Surface)} hwnd=0x{_window:x}");
             WaitForDashboard(tag, pixel => pixel == palette.Surface);
             Measure(tag, "dashboard", Axis);
+            BeginPhase($"open {tag} picker");
             OpenPicker();
             TabTo("Today", byId: false);
             Measure(tag, "picker-focus", Caption);
+            BeginPhase($"close {tag} picker");
             ClosePicker();
         }
 
+        BeginPhase("turn contrast off");
         SetContrast(off);
         WaitForNormalTheme("light", light: true, normalLight);
+        BeginPhase("open light picker");
         OpenPicker();
         TabTo("Today", byId: false);
         Measure("light", "picker-focus", Caption);
         foreach (var (tag, light) in new[] { ("dark", false), ("light-return", true) })
         {
+            BeginPhase($"apply {tag}");
             ApplyTheme(key, light);
             WaitForNormalTheme(tag, light, light ? normalLight : null);
+            BeginPhase($"check {tag} picker");
             var stayedOpen = PickerOpen();
             Console.WriteLine($"TRANSITION {tag}: picker remained open={stayedOpen} hwnd=0x{_window:x}");
             if (!stayedOpen) OpenPicker();
@@ -178,6 +194,7 @@ internal sealed class Probe(Process app, string output)
 
     private int WaitForDashboard(string tag, Func<int, bool> ready)
     {
+        BeginPhase($"wait for {tag} pixels after native palette");
         var pixel = WaitFor<int?>(tag + " rendered dashboard palette", () =>
         {
             if (TryRestoreForeground() != _window) return null;
@@ -319,6 +336,7 @@ internal sealed class Probe(Process app, string output)
         if (foreground == _window || foreground == 0 ||
             AutomationElement.FromHandle(foreground).Current.ClassName == "CoverWindowClass")
             return foreground;
+        _activationRequests++;
         SetForegroundWindow(_window);
         if (GetForegroundWindow() == _window || PickerOpen() || !GetWindowRect(_window, out var frame))
             return GetForegroundWindow();
@@ -326,10 +344,18 @@ internal sealed class Probe(Process app, string output)
         if (WindowFromPoint(point) == _window && SetCursorPos(point.X, point.Y) &&
             WindowFromPoint(point) == _window)
         {
+            _recoveryClicks++;
             mouse_event(2, 0, 0, 0, 0);
             mouse_event(4, 0, 0, 0, 0);
         }
         return GetForegroundWindow();
+    }
+
+    private void BeginPhase(string phase)
+    {
+        _phase = phase;
+        _activationRequests = 0;
+        _recoveryClicks = 0;
     }
 
     private static void ApplyTheme(RegistryKey key, bool light)
