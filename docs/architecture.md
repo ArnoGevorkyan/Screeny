@@ -4,6 +4,8 @@
 
 [Program.cs](../Program.cs) recognizes startup from the packaged Windows startup task or an exact, case-insensitive `--startup`, `/startup`, or `-startup` argument. It uses the same decision whether or not another instance is running. [App.xaml.cs](../App.xaml.cs) initializes SQLite and shows the window on manual launches and on first run. A later startup launch can leave the window hidden, but [MainWindow.xaml.cs](../MainWindow.xaml.cs) still starts tracking and the notification area icon. [MainWindow.Logic.cs](../MainWindow.Logic.cs) combines the user's tracking choice with temporary pause reasons such as sleep and display off.
 
+If a known interactive launch fails before `App` takes over, Screeny attempts a redacted local diagnostic and shows a Windows dialog with retry instructions. Startup tasks and explicit startup switches do not show this dialog. A failed request to reopen a running Screeny never starts another tracker.
+
 [WindowTrackingService](../Services/WindowTrackingService.cs) observes the foreground window and owns the open usage record. It publishes snapshots for live display. When an interval ends, the tracker raises `UsageSliceFinalized` with a [UsageSlice](../Models/UsageSlice.cs).
 
 A failed input-age read does not change idle state. The tracker resolves the process name from the observed window owner and discards the capture if that owner changes during the read. If the capture fails after idle ends, the tracker retries on the next poll that observes recent input or media playback. The visit starts when a capture succeeds; the gap stays untracked.

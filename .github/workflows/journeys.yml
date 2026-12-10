@@ -46,6 +46,10 @@ jobs:
           Write-Host "Screeny source: $(git rev-parse HEAD)"
           "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
 
+      - name: Launch feedback and quiet startup
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/startup/run.ps1 -App $env:SCREENY_EXE
+
       - name: Date presets, ranking and visits over 16 hours
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/reports/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/reports"

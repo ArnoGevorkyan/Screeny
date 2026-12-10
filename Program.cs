@@ -18,53 +18,36 @@ internal static class Program
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int NoPackage = 15700;
     private const byte ShowWindow = 1;
-    private static FileStream? _profileLease;
 
     [STAThread]
     private static int Main(string[] args)
     {
+        bool reportToUser = false;
         try
         {
-            string databasePath = Path.GetFullPath(DatabaseService.DefaultDatabasePath);
-            Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
-            try
-            {
-                _profileLease = File.Open(databasePath + ".owner", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException ex) when (ex.HResult == SharingViolation)
-            {
-            }
-
             string family = GetPackageFamily();
             WinRT.ComWrappersSupport.InitializeComWrappers();
-            bool startupTask = family.Length != 0 &&
-                Windows.ApplicationModel.AppInstance.GetActivatedEventArgs()?.Kind == ActivationKind.StartupTask;
-            bool startupRequested = startupTask || args.Any(arg =>
+            var activation = family.Length == 0 ? null :
+                Windows.ApplicationModel.AppInstance.GetActivatedEventArgs()?.Kind;
+            bool startupRequested = activation == ActivationKind.StartupTask || args.Any(arg =>
                 arg.Equals("--startup", StringComparison.OrdinalIgnoreCase) ||
                 arg.Equals("/startup", StringComparison.OrdinalIgnoreCase) ||
                 arg.Equals("-startup", StringComparison.OrdinalIgnoreCase));
+            reportToUser = !startupRequested && Environment.UserInteractive &&
+                (family.Length == 0 || activation == ActivationKind.Launch);
+
+            string databasePath = Path.GetFullPath(DatabaseService.DefaultDatabasePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
+            using var profileLease = OpenProfileLease(databasePath);
             using var process = Process.GetCurrentProcess();
             string identity = $"{process.SessionId}|{family}|{databasePath.ToUpperInvariant()}";
             string pipeName = "Screeny.Activate." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
 
-            if (_profileLease is null)
+            if (profileLease is null)
             {
-                if (startupRequested)
-                {
-                    return 0;
-                }
-
-                using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out,
-                    PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Anonymous);
-                client.Connect(5000);
-                if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint ownerPid))
-                {
-                    return 1;
-                }
-
-                AllowSetForegroundWindow(ownerPid);
-                client.WriteByte(ShowWindow);
-                return 0;
+                return startupRequested || TryActivateOwner(pipeName)
+                    ? 0
+                    : ReportLaunchFailure("Screeny launch failed: activation owner lookup failed.", reportToUser);
             }
 
             using var user = WindowsIdentity.GetCurrent();
@@ -82,6 +65,7 @@ internal static class Program
                 {
                     var dispatcher = DispatcherQueue.GetForCurrentThread();
                     SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
+                    reportToUser = false;
                     var app = new App(startupRequested);
                     _ = Task.Run(() => ListenAsync(server, dispatcher, app, stopping.Token));
                 });
@@ -94,9 +78,41 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            App.WriteToLog($"Screeny launch failed: {ex.GetType().Name} (0x{ex.HResult:X8}).");
-            return 1;
+            return ReportLaunchFailure($"Screeny launch failed: {ex.GetType().Name} (0x{ex.HResult:X8}).", reportToUser);
         }
+    }
+
+    private static FileStream? OpenProfileLease(string databasePath)
+    {
+        try
+        {
+            return File.Open(databasePath + ".owner", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException ex) when (ex.HResult == SharingViolation)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryActivateOwner(string pipeName)
+    {
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out,
+            PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Anonymous);
+        client.Connect(5000);
+        if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint ownerPid))
+            return false;
+
+        AllowSetForegroundWindow(ownerPid);
+        client.WriteByte(ShowWindow);
+        return true;
+    }
+
+    private static int ReportLaunchFailure(string diagnostic, bool reportToUser)
+    {
+        App.WriteToLog(diagnostic);
+        if (reportToUser)
+            App.ShowLaunchError();
+        return 1;
     }
 
     private static async Task ListenAsync(NamedPipeServerStream server, DispatcherQueue dispatcher,
