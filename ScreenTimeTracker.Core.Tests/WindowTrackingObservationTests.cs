@@ -157,6 +157,56 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
     }
 
     [TestMethod]
+    [DataRow(240.5, 240)]
+    [DataRow(301.0, 300)]
+    public void Poll_PlaybackEndsByIdleThreshold_KeepsLastConfirmedSample(double pausedAt, int expectedCutoff)
+    {
+        bool playing = true;
+        StartPlayerVisit(() => playing ? "Player" : null);
+
+        for (int ms = 500; ms <= 310_000; ms += 500)
+        {
+            playing = ms < pausedAt * 1000;
+            _now = Start.AddMilliseconds(ms);
+            _tick = ms;
+            _input = (true, 0);
+            _tracker.PollForTest();
+        }
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", 0, expectedCutoff);
+        AssertSlice(_finalized[1], Idle, expectedCutoff, 310);
+    }
+
+    [TestMethod]
+    public void Poll_EarlyPlaybackFinishesAfterNewerPoll_KeepsConfirmedSample()
+    {
+        bool playing = true;
+        bool firstCheck = true;
+        StartPlayerVisit(() =>
+        {
+            if (!playing) return null;
+            if (firstCheck)
+            {
+                firstCheck = false;
+                Poll(241, 241);
+            }
+            return "Player";
+        });
+
+        Poll(240, 240);
+        playing = false;
+        Poll(310, 310);
+        _now = Start.AddSeconds(320);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], "fixture-player", 0, 241);
+        AssertSlice(_finalized[1], Idle, 241, 320);
+    }
+
+    [TestMethod]
     [DataRow("Player", 340)]
     [DataRow("BackgroundPlayer", 8)]
     public void StopTracking_DisplayOff_UsesOnlyConfirmedForegroundPlayback(string source, int expectedCutoff)
