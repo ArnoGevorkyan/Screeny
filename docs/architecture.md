@@ -36,6 +36,8 @@ The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. W
 
 Reports merge three sources at read time: SQLite rows, finalized slices still in the writer queue, and the open record. A row already in SQLite wins over its queued or open copy. The merge uses the same date, process, start, and end key as the writer. Reports never save usage.
 
+A slice finalized for a prior day refreshes the visible report if its stored date is in the selection. The read includes queued and saved slices; an open visit still contributes only when the selection includes today.
+
 The live row uses elapsed time through the tracker's last observation. For a saved or queued visit longer than 16 hours, the report uses its recorded duration, up to 24 hours, if it fits the span of its endpoints. The check uses the stored offsets when present. If the endpoints don't establish that span, the 16-hour limit still applies. This changes the report, not the ledger.
 
 The hourly chart uses saved offsets to split visits at local hour and offset changes. The two occurrences of a repeated hour have separate bars when the second has usage. Rows without offsets keep their wall-clock placement, and the headline still uses stored durations.

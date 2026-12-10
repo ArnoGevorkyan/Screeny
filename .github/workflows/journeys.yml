@@ -68,6 +68,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/tracking"
 
+      - name: Refresh the open leap-day report after idle
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: .github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/rollover" -Rollover day
+
       - name: New York spring and fall chart
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: .github/journeys/dst/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/dst"
@@ -92,6 +96,7 @@ jobs:
           name: desktop-journey-observations
           path: |
             ${{ runner.temp }}/screeny-journeys/tracking/tracking.log
+            ${{ runner.temp }}/screeny-journeys/rollover/rollover.txt
             ${{ runner.temp }}/screeny-journeys/reports/*/reports.txt
             ${{ runner.temp }}/screeny-journeys/reports/*/most-used.png
             ${{ runner.temp }}/screeny-journeys/reports/*/last-7-days-picker.png

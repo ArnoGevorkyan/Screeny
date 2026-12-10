@@ -23,6 +23,7 @@ namespace ScreenTimeTracker
         private int _chartRevision;
         private bool _chartRefreshPending;
         private bool _chartRefreshRequested;
+        private bool _historicalReportDirty;
         private bool _reconcilingReport;
         private readonly HashSet<StoredUsageSliceKey> _unconfirmedReportSlices = [];
         private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
@@ -36,6 +37,7 @@ namespace ScreenTimeTracker
         private int InvalidateUsageView()
         {
             _loadedDashboardVisits = null;
+            _historicalReportDirty = false;
             _unconfirmedReportSlices.Clear();
             _terminalReportSlices.Clear();
             _listedOpenVisit = null;
@@ -58,6 +60,7 @@ namespace ScreenTimeTracker
             _dashboardVisible = visible;
             ++_usageViewRevision;
             _chartRefreshRequested = false;
+            _historicalReportDirty = false;
             _isChartDirty = false;
             UpdateDashboardTimer();
             if (!visible) return;
@@ -396,10 +399,12 @@ namespace ScreenTimeTracker
                     var refused = _terminalReportSlices.ToArray();
                     var isRange = _viewModel.IsDateRangeSelected;
                     var refreshDay = !isRange && start == DateTime.Today;
-                    var evidence = refreshDay || _unconfirmedReportSlices.Count > 0
+                    var refreshHistory = _historicalReportDirty;
+                    var refreshRows = refreshDay || refreshHistory;
+                    var evidence = refreshRows || _unconfirmedReportSlices.Count > 0
                         ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
                     var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
-                    var reconcile = refused.Length > 0;
+                    var reconcile = refreshHistory || refused.Length > 0;
                     if (reconcile && !CanRefreshAfterDrain) return;
                     _reconcilingReport = reconcile;
                     var readEnd = mode == ChartViewMode.Hourly ? start : end;
@@ -407,9 +412,9 @@ namespace ScreenTimeTracker
                     {
                         if (!_dashboardVisible || !IsCurrentUsageView(revision) || _databaseService is not { } database)
                             return (null, null);
-                        if (refreshDay || reconcile)
+                        if (refreshRows || reconcile)
                         {
-                            var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: !refreshDay);
+                            var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: !refreshRows);
                             return full is { } present ? (present.Rows, present.Visits) : (null, null);
                         }
                         var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, readEnd, evidence: evidence);
@@ -428,9 +433,10 @@ namespace ScreenTimeTracker
                         _chartRefreshRequested = true;
                         return;
                     }
+                    _historicalReportDirty = false;
                     _terminalReportSlices.ExceptWith(refused);
                     if (report.Rows != null)
-                        PublishReportRows(report.Rows, evidence!, isRange, preserveDayRows: refreshDay);
+                        PublishReportRows(report.Rows, evidence!, isRange, preserveDayRows: !isRange && refreshRows);
                     else if (evidence != null)
                         _unconfirmedReportSlices.ExceptWith(evidence.Committed);
                     UpdateUsageChart(report.Visits);
@@ -611,6 +617,17 @@ namespace ScreenTimeTracker
         private void TrackingService_UsageSliceFinalized(object? sender, UsageSlice slice)
         {
             _sliceWriter.Enqueue(slice);
+            if (_disposed || !_dashboardVisible) return;
+            var revision = _usageViewRevision;
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!IsCurrentUsageView(revision) || !_dashboardVisible || !CanRefreshAfterDrain) return;
+                var (start, end) = GetCurrentViewDateRange();
+                if (slice.Date < start || slice.Date > end || slice.Date == DateTime.Today) return;
+
+                _historicalReportDirty = true;
+                DoChartRefresh();
+            });
         }
 
         private void ReportPersistenceHealth(PersistenceHealthStatus health, bool drained, UsageSlice? refused)
