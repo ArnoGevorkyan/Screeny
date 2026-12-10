@@ -612,7 +612,9 @@ namespace ScreenTimeTracker.Services
                 SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated, date
                 FROM app_usage
                 WHERE date >= @StartDate AND date <= @EndDate
-                ORDER BY date ASC, start_time ASC, process_name ASC;";
+                ORDER BY date ASC, replace(substr(start_time, 1, 19), 'T', ' ') ASC,
+                         CAST('0' || substr(start_time, 20) AS REAL) ASC,
+                         start_time ASC, process_name ASC, NULLIF(id, -1) ASC NULLS LAST;";
 
             List<AppUsageRecord> records = new List<AppUsageRecord>();
 
