@@ -15,6 +15,7 @@
   <ItemGroup>
     <Compile Include="../Helpers/ApplicationNameNormalizer.cs;../Helpers/ApplicationProcessingHelper.cs;../Helpers/ExecutableFilePath.cs;../Helpers/TimeFormatter.cs" LinkBase="Production" />
     <Compile Include="../Helpers/DashboardUsage.cs" LinkBase="Production" />
+    <Compile Include="../Helpers/DatePickerPopup.Period.cs" LinkBase="Production" />
     <Compile Include="../Models/AppUsageRecord.cs;../Models/PersistenceHealthStatus.cs;../Models/ProcessFilter.cs;../Models/ScreenyObservableObject.cs;../Models/UsageSlice.cs" LinkBase="Production" />
     <Compile Include="../Services/DatabaseService.cs;../Services/PersistenceResult.cs;../Services/UsageReportSnapshot.cs;../Services/UsageSliceWriter.cs;../Services/WindowTrackingService.cs" LinkBase="Production" />
   </ItemGroup>
