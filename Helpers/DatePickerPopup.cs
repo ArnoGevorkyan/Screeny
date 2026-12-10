@@ -10,7 +10,7 @@ using Windows.UI.ViewManagement;
 
 namespace ScreenTimeTracker.Helpers
 {
-    public class DatePickerPopup
+    public partial class DatePickerPopup
     {
         private const double PopupWidth = 510;
         private const double CalendarDayMinHeight = 46;
@@ -48,14 +48,6 @@ namespace ScreenTimeTracker.Helpers
                 match ??= label;
             }
             return match;
-        }
-
-        internal static string FormatPeriod(DateTime start, DateTime? end)
-        {
-            if (end is not DateTime last || last == start) return start.ToString("MMM d, yyyy");
-
-            var first = start.ToString(start.Year == last.Year ? "MMM d" : "MMM d, yyyy");
-            return $"{first} – {last:MMM d, yyyy}";
         }
 
         public DatePickerPopup(Window owner)
