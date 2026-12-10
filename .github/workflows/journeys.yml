@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [master]
   push:
-    branches: [master]
+    branches: [master, verify/scre-168-integration]
   schedule:
     - cron: '23 7 * * *'
   workflow_dispatch:

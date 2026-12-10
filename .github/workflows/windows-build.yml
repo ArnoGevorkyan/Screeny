@@ -1,6 +1,8 @@
 name: Windows build
 
 on:
+  push:
+    branches: [verify/scre-168-integration]
   pull_request:
     branches: [master]
 
