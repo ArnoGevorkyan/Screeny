@@ -246,6 +246,7 @@ namespace ScreenTimeTracker
                     if (hasPreviousView) UpdateUsageChart(report.Visits);
                     else UpdateChartViewMode(report.Visits);
                     ShowHistory(HistoryState.Ready);
+                    if (_historicalReportDirty) DoChartRefresh();
                     return;
                 }
             }
@@ -299,10 +300,11 @@ namespace ScreenTimeTracker
             _unconfirmedReportSlices.Clear();
             _terminalReportSlices.Clear();
             _listedOpenVisit = evidence.ListedOpenVisit;
-            foreach (var row in preserveDayRows ? records.AsEnumerable() : _usageRecords)
+            foreach (var row in isRange || preserveDayRows ? records.AsEnumerable() : _usageRecords)
             {
                 if (row.PendingReportKeys is not { } keys) continue;
-                _unconfirmedReportSlices.UnionWith(keys);
+                if (!isRange || DashboardUsage.GetReportableProcessName(row.ProcessName) != null)
+                    _unconfirmedReportSlices.UnionWith(keys);
                 row.PendingReportKeys = null;
             }
         }
