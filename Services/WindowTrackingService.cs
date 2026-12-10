@@ -28,6 +28,7 @@ namespace ScreenTimeTracker.Services
         private ClockReading _segmentStart;
         private ClockReading? _lastFinalizedEnd;
         private TimeSpan _lastRecordObservation;
+        private TimeSpan? _lastConfirmedPlayback;
         private bool _isIdle = false;
         private bool _pendingForegroundAfterIdle;
         private bool _mediaCheckFailed;
@@ -114,7 +115,9 @@ namespace ScreenTimeTracker.Services
 #endif
         }
 
-        private bool IsForegroundMediaPlaying()
+        private readonly record struct ForegroundPlayback(IntPtr Window, uint ProcessId, TimeSpan ObservedAt);
+
+        private ForegroundPlayback? ReadForegroundPlayback()
         {
             try
             {
@@ -124,18 +127,18 @@ namespace ScreenTimeTracker.Services
                 var mgr = GlobalSystemMediaTransportControlsSessionManager.RequestAsync().GetAwaiter().GetResult();
 #endif
                 var sessions = mgr.GetSessions();
-                if (sessions.Count == 0) return false;
+                if (sessions.Count == 0) return null;
 
                 var window = ReadForegroundWindow();
-                if (window == IntPtr.Zero) return false;
+                if (window == IntPtr.Zero) return null;
                 var owner = ReadWindowOwner(window);
-                if (owner.ThreadId == 0 || owner.ProcessId == 0) return false;
+                if (owner.ThreadId == 0 || owner.ProcessId == 0) return null;
 #if UNIT_TEST
                 var (appId, executablePath) = ReadMediaIdentityForTest?.Invoke(window, owner.ProcessId) ?? default;
 #else
                 var (appId, executablePath) = Win32Interop.ReadMediaIdentity(window, (int)owner.ProcessId);
 #endif
-                if (appId == null && executablePath == null) return false;
+                if (appId == null && executablePath == null) return null;
 
                 var comparison = StringComparison.OrdinalIgnoreCase;
                 foreach (var session in sessions)
@@ -147,7 +150,8 @@ namespace ScreenTimeTracker.Services
                           string.Equals(source, Path.GetFileName(executablePath), comparison);
                     if (ownsSession && session.GetPlaybackInfo()?.PlaybackStatus ==
                         GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
-                        return ReadForegroundWindow() == window && ReadWindowOwner(window) == owner;
+                        return ReadForegroundWindow() == window && ReadWindowOwner(window) == owner
+                            ? new ForegroundPlayback(window, owner.ProcessId, MonotonicNow) : null;
                 }
             }
             catch (Exception ex)
@@ -155,7 +159,7 @@ namespace ScreenTimeTracker.Services
                 if (!_mediaCheckFailed) App.LogException("Media playback check failed", ex);
                 _mediaCheckFailed = true;
             }
-            return false;
+            return null;
         }
 
         public event EventHandler<AppUsageRecord>? UsageRecordUpdated;
@@ -187,8 +191,10 @@ namespace ScreenTimeTracker.Services
         internal Func<IntPtr, uint, (string? AppId, string? ExecutablePath)>? ReadMediaIdentityForTest { get; set; }
         internal IntPtr ForegroundWindowForTest { get; set; }
         private ClockReading Now => ClockForTest();
+        private TimeSpan MonotonicNow => Now.MonotonicTime;
 #else
         private static ClockReading Now => ReadClock();
+        private static TimeSpan MonotonicNow => Stopwatch.GetElapsedTime(0);
 #endif
         
         public bool IsTracking { get; private set; }
@@ -270,14 +276,14 @@ namespace ScreenTimeTracker.Services
 
                 long observation = NextObservation();
                 bool? inputIdle = IsInputIdle(ReadInputAge());
-                bool mediaPlaying = inputIdle != false && IsForegroundMediaPlaying();
+                var playback = inputIdle != false ? ReadForegroundPlayback() : null;
                 int? refreshGeneration = null;
 
                 lock (_lockObject)
                 {
                     var age = ReadInputAge();
-                    bool? currentlyIdle = mediaPlaying || inputIdle is false ? false : IsInputIdle(age);
-                    if (ApplyIdleObservation(currentlyIdle, Now, generation, observation, mediaPlaying ? null : age))
+                    bool? currentlyIdle = inputIdle is false ? false : IsInputIdle(age);
+                    if (ApplyIdleObservation(currentlyIdle, Now, generation, observation, age, playback))
                         refreshGeneration = _trackingGeneration;
                 }
 
@@ -526,10 +532,12 @@ namespace ScreenTimeTracker.Services
             var record = _idleRecord ?? _currentRecord;
             if (record == null) return;
 
-            var confirmedThrough = _idleRecord == null ? now.MonotonicTime - inputAge : null;
+            var confirmedThrough = _idleRecord == null ? LastConfirmedActivity(now, inputAge) : null;
             var start = FinalizeCompletedDays(record, now, out _, confirmedThrough);
             if (start != _segmentStart)
             {
+                if (start == now)
+                    _lastConfirmedPlayback = null;
                 _segmentStart = start;
                 record.StartTime = start.WallTime.DateTime;
                 record.Date = start.WallTime.Date;
@@ -549,14 +557,30 @@ namespace ScreenTimeTracker.Services
             }
             _segmentStart = now;
             _lastRecordObservation = now.MonotonicTime;
+            _lastConfirmedPlayback = null;
             return now.WallTime;
         }
 
         private bool ApplyIdleObservation(bool? currentlyIdle, ClockReading now, int generation, long observation,
-            TimeSpan? inputAge = null)
+            TimeSpan? inputAge = null, ForegroundPlayback? playback = null)
         {
             if (!IsTracking || generation != _trackingGeneration || observation <= _lastAppliedIdleObservation)
                 return false;
+
+            if (playback is { } playing)
+            {
+                if (observation <= _lastAppliedForegroundObservation)
+                    return false;
+
+                if (_currentRecord == null ||
+                    (_currentRecord.WindowHandle == playing.Window && _currentRecord.ProcessId == playing.ProcessId))
+                {
+                    currentlyIdle = false;
+                    if (_currentRecord != null &&
+                        (_lastConfirmedPlayback == null || playing.ObservedAt > _lastConfirmedPlayback))
+                        _lastConfirmedPlayback = playing.ObservedAt;
+                }
+            }
 
             _lastAppliedIdleObservation = observation;
             ApplyIdleState(currentlyIdle, now, inputAge);
@@ -589,16 +613,23 @@ namespace ScreenTimeTracker.Services
             }
         }
 
+        private TimeSpan? LastConfirmedActivity(ClockReading now, TimeSpan? inputAge)
+        {
+            if (inputAge is not { } age) return _lastConfirmedPlayback;
+            var lastInput = now.MonotonicTime - age;
+            return _lastConfirmedPlayback > lastInput ? _lastConfirmedPlayback : lastInput;
+        }
+
         private void BeginAway(ClockReading now, TimeSpan? inputAge)
         {
             var cutoff = now;
             if (_currentRecord != null)
             {
-                if (inputAge is { } age && now.MonotonicTime - _lastRecordObservation <= MaximumUnobservedInterval)
+                if (now.MonotonicTime - _lastRecordObservation <= MaximumUnobservedInterval &&
+                    LastConfirmedActivity(now, inputAge) is { } lastActivity)
                 {
-                    var lastInput = now.MonotonicTime - age;
                     var start = _segmentStart;
-                    cutoff = start.ProjectTo(lastInput < start.MonotonicTime ? start.MonotonicTime : lastInput);
+                    cutoff = start.ProjectTo(lastActivity < start.MonotonicTime ? start.MonotonicTime : lastActivity);
                 }
 
                 FinalizeRecord(_currentRecord, cutoff);
@@ -638,7 +669,7 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        internal bool IsForegroundMediaPlayingForTest() => IsForegroundMediaPlaying();
+        internal bool IsForegroundMediaPlayingForTest() => ReadForegroundPlayback().HasValue;
         internal void PollForTest() => Timer_Elapsed(null, null!);
 #endif
 
