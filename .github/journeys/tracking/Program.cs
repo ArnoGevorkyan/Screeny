@@ -90,6 +90,7 @@ internal static partial class Probe
             SetThreadExecutionState(0x80000000);
         }
         if (result == 0 && args.Length == 6) Console.WriteLine("RESULT nativeTrackerSmoke=pass");
+        Console.WriteLine($"NATIVE mode={(args.Length >= 7 ? args[6] : "tracking")} exit={result}");
         return result;
     }
 
@@ -178,8 +179,34 @@ internal static partial class Probe
         trackingToggle.Invoke();
         Wait(() => Status(screeny) == "Paused" && ReadShortVisit(2), "shortReturnCommittedAfterPause", 9000);
         var expectedTotal = ledger!.Split()[1];
-        Wait(() => Id(screeny, "TotalScreenTime")?.Current.Name == expectedTotal &&
-            ReadDailyDuration(screeny) == expectedTotal, $"pausedDailyListAndHeadline should both show {expectedTotal}", 9000);
+        try
+        {
+            Wait(() => Id(screeny, "TotalScreenTime")?.Current.Name == expectedTotal &&
+                ReadDailyDuration(screeny) == expectedTotal, $"pausedDailyListAndHeadline should both show {expectedTotal}", 9000);
+        }
+        catch (Stop)
+        {
+            try
+            {
+                var headline = Id(screeny, "TotalScreenTime")?.Current.Name;
+                var daily = ReadDailyDuration(screeny);
+                var rows = new List<string>();
+                var list = Id(screeny, "UsageListView")?.GetCurrentPattern(ItemContainerPattern.Pattern) as ItemContainerPattern;
+                AutomationElement? row = null;
+                while (rows.Count < 10 && list?.FindItemByProperty(row, null, null) is { } next)
+                {
+                    row = next;
+                    if (row.TryGetCurrentPattern(VirtualizedItemPattern.Pattern, out var pattern))
+                        ((VirtualizedItemPattern)pattern).Realize();
+                    rows.Add(row.Current.Name);
+                }
+                Console.WriteLine($"SHORT UI headline={headline ?? "<null>"} daily={daily ?? "<null>"} rows={JsonSerializer.Serialize(rows)} ledgerOracle={ledger}");
+            }
+            catch (Exception ex) { Console.WriteLine($"SHORT UI diagnostic failed: {ex.GetType().Name}"); }
+            try { Console.WriteLine($"SHORT SQLite {ReadLedger(args, "{\"shortDiagnostic\":true}")}"); }
+            catch (Exception ex) { Console.WriteLine($"SHORT SQLite diagnostic failed: {ex.GetType().Name}"); }
+            throw;
+        }
         Console.WriteLine($"PASS daily short visit plus return matches SQLite at {expectedTotal}");
         trackingToggle.Invoke();
         Wait(() => Status(screeny) == "Active", "resumeAfterShortReturn", 8000);

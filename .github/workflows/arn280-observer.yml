@@ -22,7 +22,42 @@ jobs:
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
           Write-Host "HARNESS exit=$exit"
-          if ($exit -ne 1 -or ($output -join "`n") -notmatch 'Tracking exit regression: tracking, zone') {
+          if ($exit -ne 1 -or ($output -join "`n") -notmatch 'Tracking exit regression: tracking, zone(?!,)') {
             throw 'Expected the stock failure in tracking and zone only'
           }
           exit 0
+
+  native:
+    name: Native short return (stock wrapper)
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cd9b611d01034633879715175d019f9ddf7b37aa
+          path: stock
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build the unchanged public app
+        working-directory: stock
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Write-Host "PRODUCT $(git rev-parse HEAD)"
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          dotnet build ScreenTimeTracker.csproj -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=false -p:AppxPackageSigningEnabled=false
+          $apps = @(Get-ChildItem bin/x64/Release -Filter Screeny.exe -Recurse -File)
+          if ($apps.Count -ne 1) { throw 'Expected one app' }
+          "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
+      - name: Replay the tracking journey and report its actual exit
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          Copy-Item .github/journeys/tracking/Program.cs,.github/journeys/tracking/fixture.py stock/.github/journeys/tracking/
+          & stock/.github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/arn280-native"
+          $exit = $LASTEXITCODE
+          Write-Host "NATIVE WRAPPER stock exit=$exit"
+          exit $exit

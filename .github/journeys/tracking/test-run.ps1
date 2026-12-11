@@ -12,7 +12,10 @@ function Join-Path($Path, $ChildPath) {
     }
 }
 
-function dotnet { & cmd.exe /d /c exit 0 }
+function dotnet {
+    New-Item -ItemType Directory -Path $args[([array]::IndexOf($args, '-o') + 1)] | Out-Null
+    & cmd.exe /d /c exit 0
+}
 function Get-Date { if ($fakeDate) { $fakeDate } else { Microsoft.PowerShell.Utility\Get-Date } }
 function Set-Date($Date) {
     $script:fakeDate = $Date
