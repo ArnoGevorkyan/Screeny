@@ -1,0 +1,28 @@
+name: ARN-280 Windows observer
+on:
+  push:
+    branches: [verify-arn280-exit]
+
+permissions:
+  contents: read
+
+jobs:
+  focused:
+    name: Focused stock exit-code controls
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Observe the stock regression without failing the workflow
+        run: |
+          $PSVersionTable | Out-String | Write-Host
+          $output = & (Get-Process -Id $PID).Path -NoProfile -File .github/journeys/tracking/test-run.ps1 2>&1
+          $exit = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          Write-Host "HARNESS exit=$exit"
+          if ($exit -ne 1 -or ($output -join "`n") -notmatch 'Tracking exit regression: tracking, zone') {
+            throw 'Expected the stock failure in tracking and zone only'
+          }
+          exit 0
