@@ -40,7 +40,7 @@ jobs:
           exit $exit
 
   native:
-    name: Native short return (fixed wrapper)
+    name: Native short return (fixed wrapper, UI and ledger capture)
     needs: focused
     runs-on: windows-2025
     timeout-minutes: 15

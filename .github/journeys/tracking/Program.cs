@@ -184,12 +184,13 @@ internal static partial class Probe
             Wait(() => Id(screeny, "TotalScreenTime")?.Current.Name == expectedTotal &&
                 ReadDailyDuration(screeny) == expectedTotal, $"pausedDailyListAndHeadline should both show {expectedTotal}", 9000);
         }
-        catch (Stop)
+        finally
         {
             try
             {
                 var headline = Id(screeny, "TotalScreenTime")?.Current.Name;
                 var daily = ReadDailyDuration(screeny);
+                Console.WriteLine($"SHORT UI headline={headline ?? "<null>"} daily={daily ?? "<null>"} ledgerOracle={ledger}");
                 var rows = new List<string>();
                 var list = Id(screeny, "UsageListView")?.GetCurrentPattern(ItemContainerPattern.Pattern) as ItemContainerPattern;
                 AutomationElement? row = null;
@@ -200,12 +201,11 @@ internal static partial class Probe
                         ((VirtualizedItemPattern)pattern).Realize();
                     rows.Add(row.Current.Name);
                 }
-                Console.WriteLine($"SHORT UI headline={headline ?? "<null>"} daily={daily ?? "<null>"} rows={JsonSerializer.Serialize(rows)} ledgerOracle={ledger}");
+                Console.WriteLine($"SHORT UI rows={JsonSerializer.Serialize(rows)}");
             }
             catch (Exception ex) { Console.WriteLine($"SHORT UI diagnostic failed: {ex.GetType().Name}"); }
             try { Console.WriteLine($"SHORT SQLite {ReadLedger(args, "{\"shortDiagnostic\":true}")}"); }
             catch (Exception ex) { Console.WriteLine($"SHORT SQLite diagnostic failed: {ex.GetType().Name}"); }
-            throw;
         }
         Console.WriteLine($"PASS daily short visit plus return matches SQLite at {expectedTotal}");
         trackingToggle.Invoke();
