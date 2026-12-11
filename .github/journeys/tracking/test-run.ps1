@@ -41,10 +41,10 @@ try {
 set "step=%~7"
 if not defined step set "step=tracking"
 if "%step%"=="%SCREENY_TEST_FAILURE%" (
-    echo FIXTURE step=%step% exit=41
+    >>"%SCREENY_TEST_MARKERS%" echo FIXTURE step=%step% exit=41
     exit /b 41
 )
-echo FIXTURE step=%step% exit=0
+>>"%SCREENY_TEST_MARKERS%" echo FIXTURE step=%step% exit=0
 exit /b 0
 '@
     $regressions = @()
@@ -52,6 +52,7 @@ exit /b 0
         $env:SCREENY_TEST_FAILURE = $failure
         $fakeDate = $null
         $output = Join-Path $root.FullName $failure
+        $env:SCREENY_TEST_MARKERS = Join-Path $root.FullName "$failure.txt"
         $options = if ($failure -eq 'rollover-day') { @{ Rollover = 'day' } } else { @{} }
         & "$PSScriptRoot/run.ps1" -App $app.FullName -Output $output @options
         $observedExit = $LASTEXITCODE
@@ -67,7 +68,9 @@ exit /b 0
             default { "STOP stage=$failure expected=probe-exit-0 found=41" }
         }
         $expectedExit = if ($failure -eq 'none') { 0 } else { 1 }
-        $probes = @($lines -like 'FIXTURE step=*') -join ';'
+        $probes = if (Test-Path -LiteralPath $env:SCREENY_TEST_MARKERS) {
+            (Get-Content -LiteralPath $env:SCREENY_TEST_MARKERS) -join ';'
+        }
         $stops = @($lines -like 'STOP stage=*') -join ';'
         $clean = $lines -contains 'FIXTURE restoreZone' -and $lines -contains 'FIXTURE restoreService=w32time' -and
             -not (Test-Path -LiteralPath $testProfile) -and -not (Get-ChildItem -LiteralPath $output -Directory)
@@ -77,8 +80,11 @@ exit /b 0
             $regressions += $failure
         }
     }
-    if ($regressions) { throw "Tracking exit regression: $($regressions -join ', ')" }
+    if ($regressions) {
+        Write-Host "REGRESSION cases=$($regressions -join ',')"
+        throw 'Tracking runner exit or cleanup did not match expectations.'
+    }
 } finally {
-    Remove-Item Env:SCREENY_TEST_FAILURE -ErrorAction SilentlyContinue
+    Remove-Item Env:SCREENY_TEST_FAILURE, Env:SCREENY_TEST_MARKERS -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $root.FullName -Recurse -Force
 }

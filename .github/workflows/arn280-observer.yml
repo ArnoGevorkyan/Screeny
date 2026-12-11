@@ -8,27 +8,40 @@ permissions:
 
 jobs:
   focused:
-    name: Focused stock exit-code controls
+    name: Compare stock and fixed exit-code controls
     runs-on: windows-2025
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cd9b611d01034633879715175d019f9ddf7b37aa
+          path: stock
+          persist-credentials: false
       - name: Observe the stock regression without failing the workflow
         run: |
           $PSVersionTable | Out-String | Write-Host
-          $output = & (Get-Process -Id $PID).Path -NoProfile -File .github/journeys/tracking/test-run.ps1 2>&1
+          Copy-Item .github/journeys/tracking/test-run.ps1 stock/.github/journeys/tracking/
+          $output = & (Get-Process -Id $PID).Path -NoProfile -File stock/.github/journeys/tracking/test-run.ps1 2>&1
           $exit = $LASTEXITCODE
           $output | ForEach-Object { Write-Host $_ }
-          Write-Host "HARNESS exit=$exit"
-          if ($exit -ne 1 -or ($output -join "`n") -notmatch 'Tracking exit regression: tracking, zone(?!,)') {
-            throw 'Expected the stock failure in tracking and zone only'
+          Write-Host "HARNESS stock exit=$exit"
+          if ($exit -ne 1 -or 'REGRESSION cases=tracking,zone,-2' -notin $output) {
+            throw 'Expected the stock regression in tracking, zone, and after the first clock failure'
           }
           exit 0
+      - name: Require the fixed runner to pass the same controls
+        run: |
+          & (Get-Process -Id $PID).Path -NoProfile -File .github/journeys/tracking/test-run.ps1
+          $exit = $LASTEXITCODE
+          Write-Host "HARNESS fixed exit=$exit"
+          exit $exit
 
   native:
-    name: Native short return (stock wrapper)
+    name: Native short return (fixed wrapper)
+    needs: focused
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
@@ -56,8 +69,8 @@ jobs:
       - name: Replay the tracking journey and report its actual exit
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          Copy-Item .github/journeys/tracking/Program.cs,.github/journeys/tracking/fixture.py stock/.github/journeys/tracking/
-          & stock/.github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/arn280-native"
+          Copy-Item .github/journeys/tracking/run.ps1,.github/journeys/tracking/Program.cs,.github/journeys/tracking/fixture.py stock/.github/journeys/tracking/
+          & ./stock/.github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/arn280-native"
           $exit = $LASTEXITCODE
-          Write-Host "NATIVE WRAPPER stock exit=$exit"
+          Write-Host "NATIVE WRAPPER fixed exit=$exit"
           exit $exit
