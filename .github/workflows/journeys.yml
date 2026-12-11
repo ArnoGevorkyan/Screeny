@@ -30,6 +30,9 @@ jobs:
         with:
           dotnet-version: '10.0.404'
 
+      - name: Verify tracking runner exit handling
+        run: .github/journeys/tracking/test-run.ps1
+
       - name: Build the unsigned x64 app
         id: build
         run: |
