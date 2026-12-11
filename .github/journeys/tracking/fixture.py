@@ -49,6 +49,13 @@ def observe(path, expected):
         primary = (getattr(error, "sqlite_errorcode", 0) or 0) & 255
         return "WAIT" if primary in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else "FAIL LedgerRead"
 
+    if expected.get("shortDiagnostic"):
+        return json.dumps([
+            (day, name if name.casefold() in APPS | {"screeny", "idle / away"} else "<other>",
+             start, end, duration, focused)
+            for _, day, name, _, start, end, duration, focused, _ in rows
+        ])
+
     timeline = []
     offsets = {}
     for _, day, name, label, start, end, duration, focused, _ in rows:
