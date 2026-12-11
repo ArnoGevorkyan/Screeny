@@ -179,7 +179,11 @@ internal static partial class Probe
         Wait(() => Foreground(aw, a) && Id(screeny, "TotalScreenTime")?.Current.Name is { } total &&
             total != "0s" && total != ledger!.Split()[1] && ReadDailyRow(screeny).Duration == total,
             "dailyListAndHeadlineWhileLive", 14000);
-        Switch(screeny, app, neutral);
+        Console.WriteLine($"SHORT CONTROL live headline={Id(screeny, "TotalScreenTime")?.Current.Name} daily={ReadDailyRow(screeny).Duration}");
+        var bEntered = Switch(bw, b);
+        Hold(bw, b, 1900);
+        var bLeft = Switch(screeny, app, neutral);
+        Console.WriteLine($"SHORT CONTROL B entered={bEntered.Min:O} left={bLeft.Min:O}");
         trackingToggle.Invoke();
         var comparison = "WAIT";
         try
@@ -205,6 +209,7 @@ internal static partial class Probe
             throw new Stop($"{ex.Message}; {comparison}");
         }
         Console.WriteLine($"PASS daily short visit plus return matches SQLite {comparison[6..]}");
+        Console.WriteLine($"SHORT CONTROL SQLite {ReadLedger(args, JsonSerializer.Serialize(new { shortDiagnostic = true }))}");
         trackingToggle.Invoke();
         Wait(() => Status(screeny) == "Active", "resumeAfterShortReturn", 8000);
 
