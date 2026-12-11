@@ -40,10 +40,10 @@ jobs:
           exit $exit
 
   native:
-    name: Native short return (fixed wrapper, UI and ledger capture)
+    name: Native short return (full Desktop prelude, fixed wrapper)
     needs: focused
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -66,11 +66,25 @@ jobs:
           $apps = @(Get-ChildItem bin/x64/Release -Filter Screeny.exe -Recurse -File)
           if ($apps.Count -ne 1) { throw 'Expected one app' }
           "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
+      - name: Launch feedback and quiet startup
+        working-directory: stock
+        run: .github/journeys/startup/run.ps1 -App $env:SCREENY_EXE
+      - name: Date presets, ranking and visits over 16 hours
+        working-directory: stock
+        run: .github/journeys/reports/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/reports"
+      - name: Save, Reset and tray Exit
+        working-directory: stock
+        run: .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/locking"
+      - name: Canceled and confirmed end-session notifications
+        working-directory: stock
+        run: |
+          .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/session-end" -Mode session-end
+          .github/journeys/locking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/session-end-timeout" -Mode session-end-timeout
       - name: Replay the tracking journey and report its actual exit
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
           Copy-Item .github/journeys/tracking/run.ps1,.github/journeys/tracking/Program.cs,.github/journeys/tracking/fixture.py stock/.github/journeys/tracking/
-          & ./stock/.github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/arn280-native"
+          & ./stock/.github/journeys/tracking/run.ps1 -App $env:SCREENY_EXE -Output "$env:RUNNER_TEMP/screeny-journeys/tracking"
           $exit = $LASTEXITCODE
           Write-Host "NATIVE WRAPPER fixed exit=$exit"
           exit $exit
