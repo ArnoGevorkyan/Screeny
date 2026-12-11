@@ -12,6 +12,10 @@ from pathlib import Path
 APPS = {"trackersmokea", "trackersmokeb"}
 NAMES = APPS | {"idle / away"}
 FIXTURE_LABEL = "Screeny Tracking Fixture"
+DASHBOARD_IGNORED_PROCESSES = {
+    "dwm", "csrss", "services", "svchost", "winlogon", "wininit", "lsass", "smss", "system", "registry",
+    "msmpeng", "securityhealthservice", "smartscreen", "tiworker", "usoclient", "audiodg", "explorer", "screeny",
+}
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MICROSECOND = timedelta(microseconds=1)
 TICKS_PER_MS = 10_000
@@ -24,6 +28,60 @@ def ticks(text):
         raise ValueError()
     fraction = (match[1] or "").ljust(7, "0")
     return ((datetime.fromisoformat(text) - EPOCH) // MICROSECOND) * 10 + int(fraction[-1])
+
+
+def format_duration(total_ticks, headline=False):
+    seconds = total_ticks // (1000 * TICKS_PER_MS)
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if headline and hours >= 24:
+        days, hours = divmod(hours, 24)
+        return f"{days}d {hours}h {minutes}m"
+    if hours:
+        return f"{hours}h {minutes}m {seconds}s"
+    return f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
+
+
+def check_paused_dashboard(rows, dashboard):
+    totals = dict(a=0, otherActive=0, idle=0, ignored=0)
+    for _, day, process, _, _, _, duration, _, _ in rows:
+        process_key = process.casefold()
+        if day != dashboard["day"]:
+            if process_key == "trackersmokea":
+                return f"FAIL ShortReturnDay expected={dashboard['day']} found={day}"
+            continue
+        name = process.replace(" (x86)", "").replace(" (x64)", "").strip().casefold()
+        if (not name or name in DASHBOARD_IGNORED_PROCESSES or
+                name.startswith(("microsoft windows", "windows ")) or "shell experience" in name):
+            bucket = "ignored"
+        elif process_key == "idle / away":
+            bucket = "idle"
+        else:
+            bucket = "a" if process_key == "trackersmokea" else "otherActive"
+        totals[bucket] += round(duration * TICKS_PER_MS)
+
+    row = format_duration(totals["a"])
+    headline = format_duration(min(totals["a"] + totals["otherActive"], 86_400_000 * TICKS_PER_MS), headline=True)
+    mismatches = []
+    if not dashboard["fixtureRow"] or dashboard["row"] != row:
+        mismatches.append("row")
+    if dashboard["headline"] != headline:
+        mismatches.append("headline")
+    if dashboard["selection"] != "Today" or dashboard["date"] != dashboard["expectedDate"]:
+        mismatches.append("date")
+    if dashboard["status"] != "Paused":
+        mismatches.append("pause")
+    if not mismatches:
+        return f"MATCH row={row} headline={headline}"
+
+    observed = {key: dashboard[key] for key in ("row", "headline", "fixtureRow", "selection", "date", "status")}
+    for field in ("row", "headline"):
+        if observed[field] is not None and not re.fullmatch(r"\d+[dhms](?: \d+[dhms])*", observed[field]):
+            observed[field] = "<unexpected>"
+    return "MISMATCH " + json.dumps({
+        "day": dashboard["day"], "expected": {"row": row, "headline": headline, "date": dashboard["expectedDate"]},
+        "observed": observed, "ticks": totals, "mismatches": mismatches,
+    }, separators=(",", ":"))
 
 
 def observe(path, expected):
@@ -85,9 +143,10 @@ def observe(path, expected):
             return "WAIT"
         if len(durations) != count or not 3000 <= durations[0] < 5000 or (count == 2 and durations[1] < 6000):
             return f"FAIL ShortReturn expected=one-short-and-one-long-visit found={durations}"
+        if "dashboard" in expected:
+            return check_paused_dashboard(rows, expected["dashboard"])
         total_ticks = sum(round(duration * TICKS_PER_MS) for duration in durations)
-        minutes, seconds = divmod(total_ticks // (1000 * TICKS_PER_MS), 60)
-        return f"SHORT {minutes}m {seconds}s" if minutes else f"SHORT {seconds}s"
+        return f"SHORT {format_duration(total_ticks)}"
 
     timeline = [row[:3] for row in timeline]
     timeline.sort()
@@ -253,6 +312,31 @@ def control(parent):
                        (FIXTURE_LABEL, split, finish))
             db.commit()
             assert observe(path, {"shortReturn": 2}) == "SHORT 11s"
+            for row_id, process, offset, milliseconds in [
+                (3, "TrackerSmokeB", 0, 2250),
+                (4, "SyntheticForeground", 2250, 875),
+                (5, "Explorer", 3125, 6500),
+                (6, "Idle / Away", 9625, 6500),
+                (7, "Screeny", 16125, 2000),
+                (8, "Windows Synthetic (x64)", 18125, 2000),
+                (9, "SyntheticForeground", 86_400_000, 10_000),
+            ]:
+                start = datetime.fromisoformat(finish) + timedelta(milliseconds=1 + offset)
+                end = start + timedelta(milliseconds=milliseconds)
+                db.execute("INSERT INTO app_usage VALUES (?,?,?,?,?,?,?,0,NULL)",
+                           (row_id, start.date().isoformat(), process, FIXTURE_LABEL, start.isoformat(),
+                            end.isoformat(), milliseconds))
+            db.commit()
+            paused = {"day": "2026-11-30", "date": "Nov 30, 2026", "expectedDate": "Nov 30, 2026",
+                      "selection": "Today", "status": "Paused", "fixtureRow": True, "row": "11s", "headline": "14s"}
+            assert observe(path, {"shortReturn": 2, "dashboard": paused}) == "MATCH row=11s headline=14s"
+            for field, wrong_value in [("row", "14s"), ("headline", "11s")]:
+                result = observe(path, {"shortReturn": 2, "dashboard": {**paused, field: wrong_value}})
+                assert result.startswith("MISMATCH "), result
+                diagnostic = json.loads(result.removeprefix("MISMATCH "))
+                assert diagnostic["mismatches"] == [field]
+                assert diagnostic["ticks"] == dict(a=110_000_000, otherActive=31_250_000,
+                                                   idle=65_000_000, ignored=105_000_000)
             db.execute("DELETE FROM app_usage")
             db.commit()
             assert observe(path, {"shortReturn": 0}) == "SHORT 0s"
