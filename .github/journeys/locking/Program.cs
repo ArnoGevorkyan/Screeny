@@ -337,8 +337,9 @@ internal sealed partial class Probe(Process app, string fixture, string db)
                 var name = focus?.Name ?? "";
                 found = name;
                 if (focus?.ProcessId != explorer || name == "Start") break;
-                if (name.StartsWith("Screeny -", StringComparison.Ordinal))
+                if (name == "Screeny" || name.StartsWith("Screeny -", StringComparison.Ordinal))
                 {
+                    Expect("paused tray icon name", "Screeny", name);
                     Key(121, 16);
                     nint menu = 0;
                     WaitFor("tray popup owner", app.Id.ToString(), () =>
