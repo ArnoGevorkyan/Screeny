@@ -379,7 +379,7 @@ namespace ScreenTimeTracker
 
             string trayTooltip = App.StartedFromWindowsStartup ?
                 "Screeny - Running in background" :
-                "Screeny - Tracking";
+                "Screeny";
             _trayIconHelper?.AddIcon(trayTooltip);
 
             SetTrackingRequested(true);
