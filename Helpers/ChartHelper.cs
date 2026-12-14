@@ -7,9 +7,11 @@ using Microsoft.UI.Xaml;
 using ScreenTimeTracker.Models;
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 namespace ScreenTimeTracker.Helpers
 {
@@ -18,6 +20,533 @@ namespace ScreenTimeTracker.Helpers
     /// </summary>
     public class ChartHelper
     {
+        private struct IntervalSlot
+        {
+            public int Count;
+            public bool OutOfOrder;
+            public long CurStart;
+            public long CurEnd;
+            public long MergedTicks;
+        }
+
+        internal static double[] CalculateDailyHours(
+            IEnumerable<AppUsageRecord> usageRecords,
+            DateTime rangeStartDate,
+            int daysToShow,
+            DateTime now)
+        {
+            var values = new double[daysToShow];
+            if (daysToShow <= 0) return values;
+
+            long rangeStartTicks = rangeStartDate.Date.Ticks;
+            long rangeEndTicks = rangeStartTicks + (long)daysToShow * TimeSpan.TicksPerDay;
+            long nowTicks = now.Ticks;
+
+            if (usageRecords is List<AppUsageRecord> list)
+            {
+                ComputeDailyFromSpan(CollectionsMarshal.AsSpan(list), rangeStartTicks, rangeEndTicks, nowTicks, values);
+                return values;
+            }
+
+            if (usageRecords is AppUsageRecord[] array)
+            {
+                ComputeDailyFromSpan(array, rangeStartTicks, rangeEndTicks, nowTicks, values);
+                return values;
+            }
+
+            // Single-pass general enumerable path with in-place primitive sort only when out-of-order.
+            var dayStarts = new List<long>?[daysToShow];
+            var dayEnds = new List<long>?[daysToShow];
+            var outOfOrder = new bool[daysToShow];
+            var lastStarts = new long[daysToShow];
+
+            foreach (var record in usageRecords)
+            {
+                long startTicks = record.StartTime.Ticks;
+                if (startTicks < rangeStartTicks || startTicks >= rangeEndTicks) continue;
+                long endTicks = record.EndTime is { } e
+                    ? e.Ticks
+                    : (record.IsFocused ? nowTicks : startTicks + record.Duration.Ticks);
+                if (endTicks <= startTicks) continue;
+
+                int dayIndex = (int)((startTicks - rangeStartTicks) / TimeSpan.TicksPerDay);
+                var starts = dayStarts[dayIndex];
+                if (starts == null)
+                {
+                    dayStarts[dayIndex] = new List<long>(8) { startTicks };
+                    dayEnds[dayIndex] = new List<long>(8) { endTicks };
+                    lastStarts[dayIndex] = startTicks;
+                }
+                else
+                {
+                    if (startTicks < lastStarts[dayIndex]) outOfOrder[dayIndex] = true;
+                    lastStarts[dayIndex] = startTicks;
+                    starts.Add(startTicks);
+                    dayEnds[dayIndex]!.Add(endTicks);
+                }
+            }
+
+            for (int i = 0; i < daysToShow; i++)
+            {
+                var starts = dayStarts[i];
+                if (starts == null) continue;
+                long totalTicks = MergeAndSumTicks(
+                    CollectionsMarshal.AsSpan(starts),
+                    CollectionsMarshal.AsSpan(dayEnds[i]!),
+                    outOfOrder[i]);
+                values[i] = Math.Min(24.0, totalTicks / (double)TimeSpan.TicksPerHour);
+            }
+
+            return values;
+        }
+
+        private static void ComputeDailyFromSpan(
+            ReadOnlySpan<AppUsageRecord> records,
+            long rangeStartTicks,
+            long rangeEndTicks,
+            long nowTicks,
+            double[] values)
+        {
+            int daysToShow = values.Length;
+            var slots = new IntervalSlot[daysToShow];
+            bool anyOutOfOrder = false;
+            long cachedDayStart = long.MinValue;
+            long cachedDayEnd = long.MinValue;
+            int cachedDayIndex = -1;
+
+            for (int i = 0; i < records.Length; i++)
+            {
+                var record = records[i];
+                long startTicks = record.StartTime.Ticks;
+                if (startTicks < rangeStartTicks || startTicks >= rangeEndTicks) continue;
+                long endTicks = record.EndTime is { } e
+                    ? e.Ticks
+                    : (record.IsFocused ? nowTicks : startTicks + record.Duration.Ticks);
+                if (endTicks <= startTicks) continue;
+
+                int dayIndex;
+                if (startTicks >= cachedDayStart && startTicks < cachedDayEnd)
+                {
+                    dayIndex = cachedDayIndex;
+                }
+                else
+                {
+                    dayIndex = (int)((startTicks - rangeStartTicks) / TimeSpan.TicksPerDay);
+                    cachedDayIndex = dayIndex;
+                    cachedDayStart = rangeStartTicks + dayIndex * TimeSpan.TicksPerDay;
+                    cachedDayEnd = cachedDayStart + TimeSpan.TicksPerDay;
+                }
+
+                ref var slot = ref slots[dayIndex];
+                if (!TryAppendMonotonic(ref slot, startTicks, endTicks))
+                    anyOutOfOrder = true;
+            }
+
+            if (!anyOutOfOrder)
+            {
+                for (int i = 0; i < daysToShow; i++)
+                {
+                    ref readonly var slot = ref slots[i];
+                    if (slot.Count == 0) continue;
+                    long totalTicks = slot.MergedTicks + (slot.CurEnd - slot.CurStart);
+                    values[i] = Math.Min(24.0, totalTicks / (double)TimeSpan.TicksPerHour);
+                }
+                return;
+            }
+
+            int totalOutOfOrder = 0;
+            var offsets = ArrayPool<int>.Shared.Rent(daysToShow);
+            var cursors = ArrayPool<int>.Shared.Rent(daysToShow);
+            for (int i = 0; i < daysToShow; i++)
+            {
+                if (slots[i].OutOfOrder)
+                {
+                    offsets[i] = totalOutOfOrder;
+                    cursors[i] = totalOutOfOrder;
+                    totalOutOfOrder += slots[i].Count;
+                }
+            }
+
+            var startBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
+            var endBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
+            try
+            {
+                cachedDayStart = long.MinValue;
+                cachedDayEnd = long.MinValue;
+                cachedDayIndex = -1;
+                for (int i = 0; i < records.Length; i++)
+                {
+                    var record = records[i];
+                    long startTicks = record.StartTime.Ticks;
+                    if (startTicks < rangeStartTicks || startTicks >= rangeEndTicks) continue;
+
+                    int dayIndex;
+                    if (startTicks >= cachedDayStart && startTicks < cachedDayEnd)
+                    {
+                        dayIndex = cachedDayIndex;
+                    }
+                    else
+                    {
+                        dayIndex = (int)((startTicks - rangeStartTicks) / TimeSpan.TicksPerDay);
+                        cachedDayIndex = dayIndex;
+                        cachedDayStart = rangeStartTicks + dayIndex * TimeSpan.TicksPerDay;
+                        cachedDayEnd = cachedDayStart + TimeSpan.TicksPerDay;
+                    }
+                    if (!slots[dayIndex].OutOfOrder) continue;
+
+                    long endTicks = record.EndTime is { } e
+                        ? e.Ticks
+                        : (record.IsFocused ? nowTicks : startTicks + record.Duration.Ticks);
+                    if (endTicks <= startTicks) continue;
+
+                    int pos = cursors[dayIndex]++;
+                    startBuf[pos] = startTicks;
+                    endBuf[pos] = endTicks;
+                }
+
+                for (int i = 0; i < daysToShow; i++)
+                {
+                    ref readonly var slot = ref slots[i];
+                    if (slot.Count == 0) continue;
+
+                    long totalTicks = slot.OutOfOrder
+                        ? MergeAndSumTicks(startBuf.AsSpan(offsets[i], slot.Count), endBuf.AsSpan(offsets[i], slot.Count), sortRequired: true)
+                        : slot.MergedTicks + (slot.CurEnd - slot.CurStart);
+                    values[i] = Math.Min(24.0, totalTicks / (double)TimeSpan.TicksPerHour);
+                }
+            }
+            finally
+            {
+                ArrayPool<long>.Shared.Return(startBuf);
+                ArrayPool<long>.Shared.Return(endBuf);
+                ArrayPool<int>.Shared.Return(offsets);
+                ArrayPool<int>.Shared.Return(cursors);
+            }
+        }
+
+        internal static double[] CalculateHourlyHours(
+            IEnumerable<AppUsageRecord> records,
+            TimeZoneInfo zone,
+            DateTime now,
+            out bool[] hasSlot)
+        {
+            var hours = new double[48];
+            hasSlot = new bool[48];
+            var slots = new IntervalSlot[48];
+            bool anyOutOfOrder = false;
+            bool supportsDst = zone.SupportsDaylightSavingTime;
+            long fixedOffsetTicks = supportsDst ? 0 : zone.BaseUtcOffset.Ticks;
+            long cachedUtcDay = long.MinValue;
+            bool cachedDayConstant = !supportsDst;
+            long cachedDayOffsetTicks = fixedOffsetTicks;
+            long nowTicks = now.Ticks;
+
+            ReadOnlySpan<AppUsageRecord> span = records switch
+            {
+                List<AppUsageRecord> list => CollectionsMarshal.AsSpan(list),
+                AppUsageRecord[] array => array,
+                _ => CollectionsMarshal.AsSpan(records.ToList())
+            };
+
+            for (int i = 0; i < span.Length; i++)
+                ProcessHourlyRecord(span[i], zone, supportsDst, nowTicks, ref cachedUtcDay, ref cachedDayConstant, ref cachedDayOffsetTicks, slots, ref anyOutOfOrder, null, null, null);
+
+            if (!anyOutOfOrder)
+            {
+                for (int i = 0; i < 48; i++)
+                {
+                    ref readonly var slot = ref slots[i];
+                    if (slot.Count == 0) continue;
+                    hasSlot[i] = true;
+                    long totalTicks = slot.MergedTicks + (slot.CurEnd - slot.CurStart);
+                    hours[i] = Math.Clamp(totalTicks / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                }
+                return hours;
+            }
+
+            int totalOutOfOrder = 0;
+            var offsets = ArrayPool<int>.Shared.Rent(48);
+            var cursors = ArrayPool<int>.Shared.Rent(48);
+            for (int i = 0; i < 48; i++)
+            {
+                if (slots[i].OutOfOrder)
+                {
+                    offsets[i] = totalOutOfOrder;
+                    cursors[i] = totalOutOfOrder;
+                    totalOutOfOrder += slots[i].Count;
+                }
+            }
+
+            var startBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
+            var endBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
+            try
+            {
+                for (int i = 0; i < span.Length; i++)
+                    ProcessHourlyRecord(span[i], zone, supportsDst, nowTicks, ref cachedUtcDay, ref cachedDayConstant, ref cachedDayOffsetTicks, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
+
+                for (int i = 0; i < 48; i++)
+                {
+                    ref readonly var slot = ref slots[i];
+                    if (slot.Count == 0) continue;
+                    hasSlot[i] = true;
+                    long totalTicks = slot.OutOfOrder
+                        ? MergeAndSumTicks(startBuf.AsSpan(offsets[i], slot.Count), endBuf.AsSpan(offsets[i], slot.Count), sortRequired: true)
+                        : slot.MergedTicks + (slot.CurEnd - slot.CurStart);
+                    hours[i] = Math.Clamp(totalTicks / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                }
+            }
+            finally
+            {
+                ArrayPool<long>.Shared.Return(startBuf);
+                ArrayPool<long>.Shared.Return(endBuf);
+                ArrayPool<int>.Shared.Return(offsets);
+                ArrayPool<int>.Shared.Return(cursors);
+            }
+
+            return hours;
+        }
+
+        private static void ProcessHourlyRecord(
+            AppUsageRecord record,
+            TimeZoneInfo zone,
+            bool supportsDst,
+            long nowTicks,
+            ref long cachedUtcDay,
+            ref bool cachedDayConstant,
+            ref long cachedDayOffsetTicks,
+            IntervalSlot[] slots,
+            ref bool anyOutOfOrder,
+            int[]? cursors,
+            long[]? startBuf,
+            long[]? endBuf)
+        {
+            if (record.CapturedInterval is { } captured)
+            {
+                long startUtcTicks = captured.Start.UtcTicks;
+                long endUtcTicks = captured.End.UtcTicks;
+                if (endUtcTicks <= startUtcTicks) return;
+
+                if (supportsDst)
+                {
+                    long utcDay = startUtcTicks / TimeSpan.TicksPerDay;
+                    if (utcDay != cachedUtcDay)
+                    {
+                        cachedUtcDay = utcDay;
+                        long checkStart = Math.Max(0, utcDay * TimeSpan.TicksPerDay - TimeSpan.TicksPerDay);
+                        long checkEnd = Math.Min(DateTime.MaxValue.Ticks, (utcDay + 2) * TimeSpan.TicksPerDay);
+                        var offStart = zone.GetUtcOffset(new DateTime(checkStart, DateTimeKind.Utc));
+                        var offMid = zone.GetUtcOffset(new DateTime(startUtcTicks, DateTimeKind.Utc));
+                        var offEnd = zone.GetUtcOffset(new DateTime(checkEnd, DateTimeKind.Utc));
+                        cachedDayConstant = offStart == offMid && offMid == offEnd;
+                        cachedDayOffsetTicks = offMid.Ticks;
+                    }
+                }
+
+                if (cachedDayConstant)
+                {
+                    long localStart = startUtcTicks + cachedDayOffsetTicks;
+                    long localEnd = endUtcTicks + cachedDayOffsetTicks;
+                    if (localStart < 0 || localEnd > DateTime.MaxValue.Ticks || !IsWithinDayTicks(localStart, localEnd)) return;
+                    EmitWallHours(localStart, localEnd, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
+                    return;
+                }
+
+                var start = TimeZoneInfo.ConvertTime(captured.Start, zone);
+                var end = TimeZoneInfo.ConvertTime(captured.End, zone);
+                if (!IsWithinDayTicks(start.DateTime.Ticks, end.DateTime.Ticks)) return;
+
+                for (var cursor = start.UtcDateTime; cursor < end.UtcDateTime;)
+                {
+                    var local = TimeZoneInfo.ConvertTime(new DateTimeOffset(cursor), zone);
+                    var wall = local.DateTime;
+                    var until = cursor + (wall.Date.AddHours(wall.Hour + 1) - wall);
+                    if (until > end.UtcDateTime) until = end.UtcDateTime;
+                    if (zone.GetUtcOffset(until) != local.Offset)
+                        until = FindOffsetChange(cursor, until, local.Offset, zone);
+
+                    bool repeated = zone.IsAmbiguousTime(wall) &&
+                        local.Offset == zone.GetAmbiguousTimeOffsets(wall).Min();
+                    int slotIndex = (wall.Hour << 1) | (repeated ? 1 : 0);
+                    EmitHourlySlot(slotIndex, wall.Ticks, wall.Ticks + (until - cursor).Ticks, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
+                    cursor = until;
+                }
+                return;
+            }
+
+            long wallStartTicks = record.StartTime.Ticks;
+            long wallEndTicks = record.EndTime is { } we
+                ? we.Ticks
+                : (record.IsFocused ? nowTicks : wallStartTicks + record.Duration.Ticks);
+            if (wallEndTicks <= wallStartTicks || !IsWithinDayTicks(wallStartTicks, wallEndTicks)) return;
+
+            EmitWallHours(wallStartTicks, wallEndTicks, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
+        }
+
+        private static void EmitWallHours(
+            long wallStartTicks,
+            long wallEndTicks,
+            IntervalSlot[] slots,
+            ref bool anyOutOfOrder,
+            int[]? cursors,
+            long[]? startBuf,
+            long[]? endBuf)
+        {
+            long dayStart = wallStartTicks - (wallStartTicks % TimeSpan.TicksPerDay);
+            int firstHour = (int)((wallStartTicks - dayStart) / TimeSpan.TicksPerHour);
+            long endDayStart = wallEndTicks - (wallEndTicks % TimeSpan.TicksPerDay);
+            int lastHour = endDayStart > dayStart ? 23 : (int)((wallEndTicks - dayStart) / TimeSpan.TicksPerHour);
+
+            for (int hour = firstHour; hour <= lastHour; hour++)
+            {
+                int slotIndex = hour << 1;
+                if (cursors != null && !slots[slotIndex].OutOfOrder) continue;
+                long slotStart = dayStart + hour * TimeSpan.TicksPerHour;
+                long slotEnd = slotStart + TimeSpan.TicksPerHour;
+                long overlapStart = wallStartTicks > slotStart ? wallStartTicks : slotStart;
+                long overlapEnd = wallEndTicks < slotEnd ? wallEndTicks : slotEnd;
+                if (overlapEnd > overlapStart)
+                    EmitHourlySlot(slotIndex, overlapStart, overlapEnd, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
+            }
+        }
+
+        private static void EmitHourlySlot(
+            int slotIndex,
+            long startTicks,
+            long endTicks,
+            IntervalSlot[] slots,
+            ref bool anyOutOfOrder,
+            int[]? cursors,
+            long[]? startBuf,
+            long[]? endBuf)
+        {
+            ref var slot = ref slots[slotIndex];
+            if (cursors != null)
+            {
+                if (slot.OutOfOrder)
+                {
+                    int pos = cursors[slotIndex]++;
+                    startBuf![pos] = startTicks;
+                    endBuf![pos] = endTicks;
+                }
+            }
+            else if (!TryAppendMonotonic(ref slot, startTicks, endTicks))
+            {
+                anyOutOfOrder = true;
+            }
+        }
+
+        private static bool TryAppendMonotonic(ref IntervalSlot slot, long startTicks, long endTicks)
+        {
+            int prevCount = slot.Count++;
+            if (slot.OutOfOrder)
+                return false;
+
+            if (prevCount == 0)
+            {
+                slot.CurStart = startTicks;
+                slot.CurEnd = endTicks;
+                return true;
+            }
+
+            if (startTicks >= slot.CurStart)
+            {
+                if (startTicks <= slot.CurEnd)
+                {
+                    if (endTicks > slot.CurEnd) slot.CurEnd = endTicks;
+                }
+                else
+                {
+                    slot.MergedTicks += slot.CurEnd - slot.CurStart;
+                    slot.CurStart = startTicks;
+                    slot.CurEnd = endTicks;
+                }
+                return true;
+            }
+
+            slot.OutOfOrder = true;
+            return false;
+        }
+
+        private static long MergeAndSumTicks(Span<long> starts, Span<long> ends, bool sortRequired)
+        {
+            if (starts.Length == 0) return 0;
+            if (sortRequired && starts.Length > 1)
+                SortIntervalsByStart(starts, ends);
+
+            long curStart = starts[0];
+            long curEnd = ends[0];
+            long total = 0;
+
+            for (int i = 1; i < starts.Length; i++)
+            {
+                long s = starts[i];
+                long e = ends[i];
+                if (s <= curEnd)
+                {
+                    if (e > curEnd) curEnd = e;
+                }
+                else
+                {
+                    total += curEnd - curStart;
+                    curStart = s;
+                    curEnd = e;
+                }
+            }
+
+            return total + (curEnd - curStart);
+        }
+
+        private static void SortIntervalsByStart(Span<long> starts, Span<long> ends)
+        {
+            // Bounded insertion sort handles nearly-sorted days (scattered legacy rows or appended pending slices)
+            // in O(N), falling back to O(N log N) IntroSort if inversions exceed budget.
+            int budget = starts.Length * 4;
+            int shifts = 0;
+            for (int i = 1; i < starts.Length; i++)
+            {
+                long keyStart = starts[i];
+                if (keyStart >= starts[i - 1]) continue;
+
+                long keyEnd = ends[i];
+                int j = i - 1;
+                do
+                {
+                    starts[j + 1] = starts[j];
+                    ends[j + 1] = ends[j];
+                    j--;
+                    if (++shifts > budget)
+                    {
+                        starts[j + 1] = keyStart;
+                        ends[j + 1] = keyEnd;
+                        starts.Sort(ends);
+                        return;
+                    }
+                }
+                while (j >= 0 && starts[j] > keyStart);
+
+                starts[j + 1] = keyStart;
+                ends[j + 1] = keyEnd;
+            }
+        }
+
+        private static bool IsWithinDayTicks(long startTicks, long endTicks)
+        {
+            long startDay = startTicks - (startTicks % TimeSpan.TicksPerDay);
+            long endDay = endTicks - (endTicks % TimeSpan.TicksPerDay);
+            return endDay == startDay || (endTicks == endDay && endDay == startDay + TimeSpan.TicksPerDay);
+        }
+
+        private static DateTime FindOffsetChange(DateTime start, DateTime end, TimeSpan offset, TimeZoneInfo zone)
+        {
+            while (end.Ticks - start.Ticks > 1)
+            {
+                var middle = start.AddTicks((end.Ticks - start.Ticks) / 2);
+                if (zone.GetUtcOffset(middle) == offset) start = middle;
+                else end = middle;
+            }
+            return end;
+        }
+
         /// <summary>
         /// Updates the usage chart with hourly data
         /// </summary>
@@ -46,7 +575,7 @@ namespace ScreenTimeTracker.Helpers
             // Try to get the system accent color
             try
             {
-                if (Application.Current.Resources.TryGetValue("SystemAccentColor", out object accentColorObj) && 
+                if (Application.Current.Resources.TryGetValue("SystemAccentColor", out object? accentColorObj) && 
                     accentColorObj is Windows.UI.Color accentColor)
                 {
                     seriesColor = new SKColor(accentColor.R, accentColor.G, accentColor.B);
@@ -62,24 +591,32 @@ namespace ScreenTimeTracker.Helpers
                 // Fallback color if anything goes wrong
                 seriesColor = SKColors.DodgerBlue;
             }
-            
+
+            var now = DateTime.Now;
+            var today = now.Date;
             var accessibleBars = new List<(string Hour, string Duration)>();
             if (viewMode == ChartViewMode.Hourly)
             {
-                var now = DateTime.Now;
-                var hourlyUsage = UsageIntervals.HourlyHours(usageRecords, TimeZoneInfo.Local, now);
-                var nonZeroHours = hourlyUsage.Keys.Select(bin => bin.Hour).Distinct().OrderBy(hour => hour).ToList();
+                var hourlySlots = CalculateHourlyHours(usageRecords, TimeZoneInfo.Local, now, out var hasSlot);
+
+                var nonZeroHours = new List<int>(24);
+                for (int hr = 0; hr < 24; hr++)
+                {
+                    if (hasSlot[hr << 1] || hasSlot[(hr << 1) | 1])
+                        nonZeroHours.Add(hr);
+                }
 
                 bool hasUsage = nonZeroHours.Count > 0;
                 if (!hasUsage)
                 {
-                    hourlyUsage[(now.Hour, false)] = 0.001;
+                    hourlySlots[now.Hour << 1] = 0.001;
+                    hasSlot[now.Hour << 1] = true;
                     nonZeroHours.Add(now.Hour);
                 }
 
                 // Determine if we should show a compact view (no empty bars)
                 bool showCompact = selectedEndDate == null &&
-                                   (selectedDate.Date == DateTime.Today || selectedDate.Date == DateTime.Today.AddDays(-1));
+                                   (selectedDate.Date == today || selectedDate.Date == today.AddDays(-1));
 
                 List<int> displayHours;
                 int filteredStartHour = 0;
@@ -93,8 +630,8 @@ namespace ScreenTimeTracker.Helpers
                 else
                 {
                     // Original padding/min-range logic ----------------------
-                    int earliestHour = nonZeroHours.First();
-                    int latestHour   = nonZeroHours.Last();
+                    int earliestHour = nonZeroHours[0];
+                    int latestHour   = nonZeroHours[^1];
 
                     if (nonZeroHours.Count <= 3)
                     {
@@ -115,20 +652,24 @@ namespace ScreenTimeTracker.Helpers
                     }
 
                     // For today, never show future hours
-                    if (selectedDate.Date == DateTime.Today)
+                    if (selectedDate.Date == today)
                     {
-                        int nowHour = DateTime.Now.Hour;
+                        int nowHour = now.Hour;
                         if (filteredEndHour > nowHour) filteredEndHour = nowHour;
                     }
 
-                    displayHours = Enumerable.Range(filteredStartHour, filteredEndHour - filteredStartHour + 1).ToList();
+                    int spanCount = Math.Max(0, filteredEndHour - filteredStartHour + 1);
+                    displayHours = new List<int>(spanCount);
+                    for (int h = filteredStartHour; h <= filteredEndHour; h++)
+                        displayHours.Add(h);
                 }
 
                 // Build values + labels ---------------------------------------------------
-                var values = new List<double>();
-                var labels = new List<string>();
+                var values = new List<double>(displayHours.Count + 1);
+                var labels = new List<string>(displayHours.Count + 1);
 
                 bool useShortLabels = chart.ActualWidth < 500;
+                bool useMediumLabels = !useShortLabels && chart.ActualWidth < 700;
 
                 foreach (int hr in displayHours)
                 {
@@ -136,17 +677,19 @@ namespace ScreenTimeTracker.Helpers
                     string period = hr >= 12 ? "PM" : "AM";
                     string hour = $"{clockHour} {period}";
                     string label = useShortLabels ? $"{clockHour}{(hr >= 12 ? "p" : "a")}"
-                        : chart.ActualWidth < 700 ? $"{clockHour}{period}" : hour;
-                    bool hasRepeatedHour = hourlyUsage.TryGetValue((hr, true), out var repeated);
-                    if (!showCompact || !hasRepeatedHour || hourlyUsage.ContainsKey((hr, false)))
+                        : useMediumLabels ? $"{clockHour}{period}" : hour;
+                    int firstIdx = hr << 1;
+                    int secondIdx = firstIdx | 1;
+                    bool hasRepeatedHour = hasSlot[secondIdx];
+                    if (!showCompact || !hasRepeatedHour || hasSlot[firstIdx])
                     {
-                        AddBar(hourlyUsage.GetValueOrDefault((hr, false)),
+                        AddBar(hourlySlots[firstIdx],
                             hasRepeatedHour ? $"{label} (1st)" : label,
                             hasRepeatedHour ? $"{hour} (first occurrence)" : hour);
                     }
                     if (hasRepeatedHour)
                     {
-                        AddBar(repeated, $"{label} (2nd)", $"{hour} (second occurrence)");
+                        AddBar(hourlySlots[secondIdx], $"{label} (2nd)", $"{hour} (second occurrence)");
                     }
                 }
 
@@ -239,44 +782,42 @@ namespace ScreenTimeTracker.Helpers
                     rangeStartDate = selectedDate.Date.AddDays(-(daysToShow - 1));
                 }
 
-                var today = DateTime.Today;
                 var yesterday = today.AddDays(-1);
                 var culture = CultureInfo.CurrentCulture;
-                var intervalsByDay = new List<(DateTime Start, DateTime End)>?[daysToShow];
-
-                foreach (var record in usageRecords)
-                {
-                    var start = record.StartTime;
-                    var end   = record.EndTime ?? (record.IsFocused ? DateTime.Now : record.StartTime + record.Duration);
-                    if (end <= start) continue;
-
-                    int dayIndex = (start.Date - rangeStartDate).Days;
-                    if (dayIndex < 0 || dayIndex >= daysToShow) continue;
-
-                    (intervalsByDay[dayIndex] ??= []).Add((start, end));
-                }
+                var dailyHours = CalculateDailyHours(usageRecords, rangeStartDate, daysToShow, now);
 
                 var values = new List<double>(daysToShow);
                 var labels = new List<string>(daysToShow);
+                bool allZero = true;
+                double maxValue = 0;
+                int todayIndex = -1;
+
                 for (int i = 0; i < daysToShow; i++)
                 {
                     var date = rangeStartDate.AddDays(i);
-                    var intervals = intervalsByDay[i];
-                    double hours = intervals is null
-                        ? 0
-                        : Math.Min(24, UsageIntervals.Merge(intervals).Sum(iv => (iv.End - iv.Start).TotalHours));
+                    double hours = dailyHours[i];
                     values.Add(hours);
-                    labels.Add(date == today ? "Today" : date == yesterday ? "Yesterday" : date.ToString("MMM d", culture));
+                    if (hours >= 0.0001) allZero = false;
+                    if (hours > maxValue) maxValue = hours;
+
+                    if (date == today)
+                    {
+                        todayIndex = i;
+                        labels.Add("Today");
+                    }
+                    else if (date == yesterday)
+                    {
+                        labels.Add("Yesterday");
+                    }
+                    else
+                    {
+                        labels.Add(date.ToString("MMM d", culture));
+                    }
                 }
 
-                // If all values are zero, add a tiny value to make the chart visible
-                bool allZero = values.All(v => v < 0.0001);
-                double maxValue = values.Count > 0 ? values.Max() : 0;
-                
                 if (allZero || maxValue < 0.001)
                 {
                     // Only add the tiny value to today or the last day if today isn't in range
-                    int todayIndex = labels.IndexOf("Today");
                     if (todayIndex >= 0)
                     {
                         values[todayIndex] = 0.001;

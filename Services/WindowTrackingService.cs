@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Timers;
@@ -176,10 +177,119 @@ namespace ScreenTimeTracker.Services
                 new(TimeZoneInfo.ConvertTime(WallTime + (monotonicTime - MonotonicTime), Zone), monotonicTime, Zone);
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SystemTime
+        {
+            public ushort Year, Month, DayOfWeek, Day, Hour, Minute, Second, Milliseconds;
+        }
+
+        [InlineArray(32)]
+        private struct FixedUShort32 { private ushort _e0; }
+
+        [InlineArray(128)]
+        private struct FixedUShort128 { private ushort _e0; }
+
+        internal static int DynamicTimeZoneInfoSize => Unsafe.SizeOf<DynamicTimeZoneInformation>();
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DynamicTimeZoneInformation
+        {
+            public int Bias;
+            public FixedUShort32 StandardName;
+            public SystemTime StandardDate;
+            public int StandardBias;
+            public FixedUShort32 DaylightName;
+            public SystemTime DaylightDate;
+            public int DaylightBias;
+            public FixedUShort128 TimeZoneKeyName;
+            public byte DynamicDaylightTimeDisabled;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern uint GetDynamicTimeZoneInformation(ref DynamicTimeZoneInformation lpTimeZoneInformation);
+
+        private const uint TimeZoneIdInvalid = 0xFFFFFFFFu;
+        private static readonly object ClockZoneLock = new();
+        private static TimeZoneInfo? _cachedLocalZone;
+        private static bool _hasCachedWinTz;
+        private static DynamicTimeZoneInformation _cachedWinTz;
+        private static string? _cachedTzEnv;
+        private static long _cachedLocaltimeTicks;
+        private static long _lastUnixZoneCheckTimestamp;
+
+        private static TimeZoneInfo ReadLocalTimeZone()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                DynamicTimeZoneInformation current = default;
+                if (GetDynamicTimeZoneInformation(ref current) == TimeZoneIdInvalid)
+                {
+                    lock (ClockZoneLock)
+                    {
+                        TimeZoneInfo.ClearCachedData();
+                        _hasCachedWinTz = false;
+                        return _cachedLocalZone = TimeZoneInfo.Local;
+                    }
+                }
+
+                lock (ClockZoneLock)
+                {
+                    if (_cachedLocalZone != null && _hasCachedWinTz &&
+                        MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref current, 1))
+                            .SequenceEqual(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref _cachedWinTz, 1))))
+                    {
+                        return _cachedLocalZone;
+                    }
+
+                    TimeZoneInfo.ClearCachedData();
+                    _cachedWinTz = current;
+                    _hasCachedWinTz = true;
+                    return _cachedLocalZone = TimeZoneInfo.Local;
+                }
+            }
+
+            var tzEnv = Environment.GetEnvironmentVariable("TZ");
+            long nowTimestamp = Stopwatch.GetTimestamp();
+            lock (ClockZoneLock)
+            {
+                bool tzChanged = _cachedLocalZone == null || !string.Equals(tzEnv, _cachedTzEnv, StringComparison.Ordinal);
+                if (!tzChanged && Stopwatch.GetElapsedTime(_lastUnixZoneCheckTimestamp, nowTimestamp) >= TimeSpan.FromSeconds(1))
+                {
+                    _lastUnixZoneCheckTimestamp = nowTimestamp;
+                    long mtime = ReadLocaltimeTicks();
+                    if (mtime != _cachedLocaltimeTicks)
+                    {
+                        _cachedLocaltimeTicks = mtime;
+                        tzChanged = true;
+                    }
+                }
+
+                if (!tzChanged)
+                    return _cachedLocalZone!;
+
+                TimeZoneInfo.ClearCachedData();
+                _cachedTzEnv = tzEnv;
+                _cachedLocaltimeTicks = ReadLocaltimeTicks();
+                _lastUnixZoneCheckTimestamp = nowTimestamp;
+                return _cachedLocalZone = TimeZoneInfo.Local;
+            }
+        }
+
+        private static long ReadLocaltimeTicks()
+        {
+            try
+            {
+                return File.Exists("/etc/localtime") ? File.GetLastWriteTimeUtc("/etc/localtime").Ticks : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private static ClockReading ReadClock()
         {
-            TimeZoneInfo.ClearCachedData();
-            var zone = TimeZoneInfo.Local;
+            var zone = ReadLocalTimeZone();
             return new(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone), Stopwatch.GetElapsedTime(0), zone);
         }
 
@@ -279,14 +389,14 @@ namespace ScreenTimeTracker.Services
                 long observation = NextObservation();
                 var inputAge = ReadInputAge();
                 bool? inputIdle = IsInputIdle(inputAge);
-                var playback = inputIdle != false ||
-                    (inputAge >= EarlyPlaybackCheckInterval && ReserveEarlyPlaybackCheck(generation))
-                    ? ReadForegroundPlayback() : null;
+                bool checkedPlayback = inputIdle != false ||
+                    (inputAge >= EarlyPlaybackCheckInterval && ReserveEarlyPlaybackCheck(generation));
+                var playback = checkedPlayback ? ReadForegroundPlayback() : null;
                 int? refreshGeneration = null;
 
                 lock (_lockObject)
                 {
-                    var age = ReadInputAge();
+                    var age = checkedPlayback ? ReadInputAge() : inputAge;
                     bool? currentlyIdle = inputIdle is false ? false : IsInputIdle(age);
                     if (ApplyIdleObservation(currentlyIdle, Now, generation, observation, age, playback))
                         refreshGeneration = _trackingGeneration;
@@ -443,7 +553,8 @@ namespace ScreenTimeTracker.Services
 
         private void PublishUsageRecord(AppUsageRecord record)
         {
-            UsageRecordUpdated?.Invoke(this, record.CreateSnapshot(LiveElapsed));
+            if (UsageRecordUpdated is { } handler)
+                handler.Invoke(this, record.CreateSnapshot(LiveElapsed));
         }
 
         private void FinalizeRecord(AppUsageRecord record, ClockReading now)

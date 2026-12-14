@@ -2,16 +2,17 @@ using Microsoft.Data.Sqlite;
 using ScreenTimeTracker.Models;
 using System;
 using ScreenTimeTracker.Helpers;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
 using SQLitePCL;
 using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text.RegularExpressions;
-using System.Text.Json;
 
 namespace ScreenTimeTracker.Services
 {
@@ -141,15 +142,23 @@ namespace ScreenTimeTracker.Services
         private void OpenConnection(SqliteConnection connection, int busyTimeoutMilliseconds = BusyTimeoutMilliseconds)
         {
             connection.Open();
+            var handle = connection.Handle!;
             if (_ledgerFileId.HasValue && ReadFileId(connection) != _ledgerFileId)
             {
                 SqliteConnection.ClearPool(connection);
                 throw new IOException("The opened database is not the initialized ledger.");
             }
 
-            using var command = connection.CreateCommand();
-            command.CommandText = $"PRAGMA busy_timeout = {busyTimeoutMilliseconds};";
-            command.ExecuteNonQuery();
+            int rc = raw.sqlite3_busy_timeout(handle, busyTimeoutMilliseconds);
+            if (rc != raw.SQLITE_OK)
+                ThrowSqliteError(handle, rc);
+        }
+
+        private static void ThrowSqliteError(sqlite3 db, int rc)
+        {
+            int extended = raw.sqlite3_extended_errcode(db);
+            string message = raw.sqlite3_errmsg(db).utf8_to_string() ?? $"SQLite Error {rc}.";
+            throw new SqliteException($"SQLite Error {rc}: '{message}'.", rc, extended);
         }
 
         private static bool DatabaseFileExists(string path)
@@ -270,7 +279,7 @@ namespace ScreenTimeTracker.Services
             }
             else
             {
-                var (hasDate, hasV2Columns) = ReadLedgerLayout(table!);
+                var (hasDate, hasNotNullDate, hasV2Columns) = ReadLedgerLayout(table!);
                 if ((version == 1 && !hasDate) || (version == LatestSchemaVersion && !hasV2Columns))
                     throw new InvalidDataException($"Unrecognized ledger layout for schema version {version}.");
 
@@ -278,25 +287,33 @@ namespace ScreenTimeTracker.Services
                 if (!hasDate)
                     Execute("ALTER TABLE app_usage ADD COLUMN date TEXT;");
 
-                command.CommandText = "SELECT 1 FROM app_usage WHERE date IS NULL LIMIT 1;";
-                if (command.ExecuteScalar() != null)
+                if (!hasNotNullDate)
                 {
-                    command.CommandText = """
-                        SELECT 1 FROM app_usage
-                        WHERE date IS NULL
-                          AND (datetime(start_time) IS NULL
-                               OR substr(start_time, 1, 4) = '0000'
-                               OR date(substr(start_time, 1, 10), '+0 days') IS NOT substr(start_time, 1, 10))
-                        LIMIT 1;
-                        """;
+                    command.CommandText = "SELECT 1 FROM app_usage WHERE date IS NULL LIMIT 1;";
                     if (command.ExecuteScalar() != null)
-                        throw new InvalidDataException("A legacy ledger row has no usable start date.");
+                    {
+                        command.CommandText = """
+                            SELECT 1 FROM app_usage
+                            WHERE date IS NULL
+                              AND (datetime(start_time) IS NULL
+                                   OR substr(start_time, 1, 4) = '0000'
+                                   OR date(substr(start_time, 1, 10), '+0 days') IS NOT substr(start_time, 1, 10))
+                            LIMIT 1;
+                            """;
+                        if (command.ExecuteScalar() != null)
+                            throw new InvalidDataException("A legacy ledger row has no usable start date.");
 
-                    Execute("UPDATE app_usage SET date = substr(start_time, 1, 10) WHERE date IS NULL;");
-                    backfilledDates = true;
+                        Execute("UPDATE app_usage SET date = substr(start_time, 1, 10) WHERE date IS NULL;");
+                        backfilledDates = true;
+                    }
+
+                    command.CommandText = "SELECT 1 FROM app_usage WHERE date IS NULL LIMIT 1;";
+                    if (command.ExecuteScalar() != null)
+                        throw new InvalidDataException("The ledger contains a missing date.");
                 }
 
-                command.CommandText = "SELECT 1 FROM app_usage WHERE date IS NULL OR date = '' LIMIT 1;";
+                // Uses SEARCH on idx_app_usage_date (O(log N)) instead of a full covering-index scan.
+                command.CommandText = "SELECT 1 FROM app_usage WHERE date = '' LIMIT 1;";
                 if (command.ExecuteScalar() != null)
                     throw new InvalidDataException("The ledger contains a missing date.");
 
@@ -341,7 +358,7 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        private static (bool HasDate, bool HasV2Columns) ReadLedgerLayout(string table)
+        private static (bool HasDate, bool HasNotNullDate, bool HasV2Columns) ReadLedgerLayout(string table)
         {
             const string prefix = "CREATE TABLE APP_USAGE ( ";
             const string suffix = " )";
@@ -351,13 +368,14 @@ namespace ScreenTimeTracker.Services
             var columns = table[prefix.Length..^suffix.Length].Split(" , ").ToHashSet();
             string[] required = ["PROCESS_NAME TEXT NOT NULL", "APP_NAME TEXT", "START_TIME TEXT NOT NULL", "END_TIME TEXT", "DURATION INTEGER"];
             bool hasId = columns.Remove("ID INTEGER PRIMARY KEY") || columns.Remove("ID INTEGER PRIMARY KEY AUTOINCREMENT");
-            bool hasDate = columns.Remove("DATE TEXT") || columns.Remove("DATE TEXT NOT NULL");
+            bool hasNotNullDate = columns.Remove("DATE TEXT NOT NULL");
+            bool hasDate = hasNotNullDate || columns.Remove("DATE TEXT");
             bool hasFocus = columns.Remove("IS_FOCUSED INTEGER DEFAULT 0") || columns.Remove("IS_FOCUSED INTEGER");
             bool hasLastUpdated = columns.Remove("LAST_UPDATED TEXT");
             if (!hasId || !required.All(columns.Remove) || hasFocus != hasLastUpdated || columns.Count != 0)
                 throw new InvalidDataException("Unrecognized fields in the app_usage table.");
 
-            return (hasDate, hasFocus);
+            return (hasDate, hasNotNullDate, hasFocus);
         }
 
         private static string NormalizeSchemaSql(string sql) =>
@@ -439,122 +457,240 @@ namespace ScreenTimeTracker.Services
         }
 
         /// <summary>
-        /// Retrieves all app usage records for a specific date
+        /// Retrieves all app usage records for a specific date, pre-grouped by normalized reportable process name.
         /// </summary>
-        private List<AppUsageRecord> GetRecordsForDate(DateTime date, UsageReportSnapshot snapshot,
+        private Dictionary<string, AppUsageRecord> GetGroupedRecordsForDate(DateTime date, UsageReportSnapshot snapshot,
             List<AppUsageRecord>? hourlyRecords, bool requireHistory, out bool representedOnChart)
         {
             representedOnChart = false;
+            var processGroups = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
             if (!_initializedSuccessfully)
             {
                 if (requireHistory) throw new InvalidOperationException("History storage is unavailable.");
                 Debug.WriteLine("Database not initialized, skipping get records operation");
-                return new List<AppUsageRecord>();
+                return processGroups;
             }
 
             var dateString = StoredUsageSliceKey.FormatDay(date);
-            Debug.WriteLine($"Getting records for date: {dateString}");
-            
+            var dayDate = date.Date;
+            var finalizedKey = snapshot.Live?.FinalizedKey;
+            bool checkFinalized = finalizedKey is { } fk && string.Equals(fk.Date, dateString, StringComparison.Ordinal);
+            var evidence = snapshot.Evidence;
+
+            List<UsageSlice>? pendingForDay = null;
+            Dictionary<StoredUsageSliceKey, int>? pendingMap = null;
+            bool[]? pendingMatched = null;
+            if (snapshot.Pending is { Length: > 0 } pending)
+            {
+                foreach (var slice in pending)
+                {
+                    if (!string.Equals(slice.StorageKey.Date, dateString, StringComparison.Ordinal))
+                        continue;
+                    pendingMap ??= new Dictionary<StoredUsageSliceKey, int>();
+                    if (pendingMap.TryAdd(slice.StorageKey, pendingForDay?.Count ?? 0))
+                        (pendingForDay ??= []).Add(slice);
+                }
+                if (pendingForDay != null)
+                    pendingMatched = new bool[pendingForDay.Count];
+            }
+
+            bool needRowKey = evidence != null || checkFinalized || pendingMap != null;
+            bool representedLive = false;
+
             using var connection = CreateConnection();
             OpenConnection(connection);
-            
-            using var command = connection.CreateCommand();
+            var db = connection.Handle!;
+
+            const string sql = """
+                SELECT id, process_name, app_name, start_time, end_time, duration
+                FROM app_usage
+                WHERE date = ?1 AND end_time IS NOT NULL
+                ORDER BY process_name, start_time;
+                """;
+
+            int rc = raw.sqlite3_prepare_v2(db, sql, out var stmt);
+            if (rc != raw.SQLITE_OK) ThrowSqliteError(db, rc);
+
+            try
             {
-                SetReportCommand(command, @"
-                    SELECT id, process_name, app_name, start_time, end_time, duration, last_updated
-                    FROM app_usage
-                    WHERE date = $date AND end_time IS NOT NULL
-                    ORDER BY process_name, start_time;", snapshot.Pending);
-                command.Parameters.AddWithValue("$date", dateString);
-                
-                using (var reader = command.ExecuteReader())
+                rc = raw.sqlite3_bind_text(stmt, 1, dateString);
+                if (rc != raw.SQLITE_OK) ThrowSqliteError(db, rc);
+
+                var interner = new Utf8StringInterner();
+                var reportableCache = new Dictionary<string, string?>(32, StringComparer.Ordinal);
+                var parseCache = new TimestampParseCache();
+
+                while ((rc = raw.sqlite3_step(stmt)) == raw.SQLITE_ROW)
                 {
-                    var finalizedKey = snapshot.Live?.FinalizedKey;
-                    bool representedLive = false;
-                    // Dictionary to aggregate records with the same process name
-                    var processGroups = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
-                    
-                    while (reader.Read())
+                    var processName = interner.Intern(raw.sqlite3_column_blob(stmt, 1));
+                    var appSpan = raw.sqlite3_column_blob(stmt, 2);
+                    var applicationName = !appSpan.IsEmpty
+                        ? interner.Intern(appSpan)
+                        : (raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_NULL ? processName : string.Empty);
+                    var startSpan = raw.sqlite3_column_blob(stmt, 3);
+                    var endSpan = raw.sqlite3_column_blob(stmt, 4);
+
+                    ParseTimestampUtf8(startSpan, ref parseCache, out var dbStartTime, out var capturedStart, out _, out _, out var rawStart);
+                    ParseTimestampUtf8(endSpan, ref parseCache, out var dbEndTime, out var capturedEnd, out _, out _, out var rawEnd);
+                    (DateTimeOffset Start, DateTimeOffset End)? captured = capturedStart.HasValue && capturedEnd.HasValue
+                        ? (capturedStart.Value, capturedEnd.Value)
+                        : null;
+                    double durationMs = raw.sqlite3_column_double(stmt, 5);
+                    var duration = ComputeVisitDuration(durationMs, VisitSpan(captured, dbStartTime, dbEndTime));
+
+                    StoredUsageSliceKey rowKey = default;
+                    if (needRowKey)
                     {
-                        string processName = reader.GetString(reader.GetOrdinal("process_name"));
-                        string applicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName;
-                        var startText = reader.GetString(reader.GetOrdinal("start_time"));
-                        var endText = reader.GetString(reader.GetOrdinal("end_time"));
-                        var rowKey = new StoredUsageSliceKey(dateString, processName, startText, endText);
-                        var dbStartTime = DateTime.Parse(startText, CultureInfo.InvariantCulture);
-                        var dbEndTime = DateTime.Parse(endText, CultureInfo.InvariantCulture);
-                        var captured = ReadCapturedInterval(startText, endText, dbStartTime, dbEndTime);
-                        var duration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime));
-                        DateTime? lastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated")), CultureInfo.InvariantCulture) : null;
-                        bool addToChart = false;
-                        if (hourlyRecords != null && DashboardUsage.GetReportableProcessName(processName) != null)
+                        rowKey = new StoredUsageSliceKey(
+                            dateString,
+                            processName,
+                            rawStart ?? Encoding.UTF8.GetString(startSpan),
+                            rawEnd ?? Encoding.UTF8.GetString(endSpan));
+                        if (pendingMap != null && pendingMap.TryGetValue(rowKey, out int pendingIdx))
+                            pendingMatched![pendingIdx] = true;
+                        evidence?.Observe(rowKey, pending: false);
+                    }
+
+                    if (!reportableCache.TryGetValue(processName, out var normalizedProcess))
+                    {
+                        normalizedProcess = DashboardUsage.GetReportableProcessName(processName);
+                        reportableCache[processName] = normalizedProcess;
+                    }
+
+                    bool addToChart = false;
+                    if (normalizedProcess != null)
+                    {
+                        if (hourlyRecords != null)
                         {
-                            var visit = new AppUsageRecord
+                            bool positive = captured is { } iv ? iv.End > iv.Start : dbEndTime > dbStartTime;
+                            if (positive)
                             {
-                                Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                Date = date.Date,
-                                ProcessName = processName,
-                                ApplicationName = applicationName,
-                                StartTime = dbStartTime,
-                                EndTime = dbEndTime,
-                                CapturedInterval = captured,
-                                _accumulatedDuration = duration
-                            };
-                            if (visit.HasPositiveInterval)
-                            {
-                                hourlyRecords.Add(visit);
+                                hourlyRecords.Add(new AppUsageRecord
+                                {
+                                    Id = raw.sqlite3_column_int(stmt, 0),
+                                    Date = dayDate,
+                                    ProcessName = processName,
+                                    ApplicationName = applicationName,
+                                    StartTime = dbStartTime,
+                                    EndTime = dbEndTime,
+                                    CapturedInterval = captured,
+                                    _accumulatedDuration = duration
+                                });
                                 addToChart = true;
                             }
                         }
 
-                        if (processGroups.TryGetValue(processName, out var existingRecord))
+                        if (duration > TimeSpan.Zero)
                         {
-                            // Add the duration to the existing record
-                            existingRecord._accumulatedDuration += duration;
-                            if (lastUpdated.HasValue && (!existingRecord.LastUpdated.HasValue || lastUpdated.Value > existingRecord.LastUpdated.Value))
-                                existingRecord.LastUpdated = lastUpdated;
-                            if (dbStartTime < existingRecord.StartTime) existingRecord.StartTime = dbStartTime;
-                            if (dbEndTime > existingRecord.EndTime) existingRecord.EndTime = dbEndTime;
-
-
-                            Debug.WriteLine($"Merged record: {processName}, total duration now: {existingRecord.Duration.TotalSeconds:F1}s, IsFocused: {existingRecord.IsFocused}");
+                            MergeGroupedRecord(processGroups, normalizedProcess, applicationName, date, dbStartTime, dbEndTime, duration, pendingKey: null);
                         }
-                        else
+                    }
+
+                    if (checkFinalized && rowKey == finalizedKey!.Value)
+                    {
+                        representedLive = true;
+                        representedOnChart |= addToChart;
+                    }
+                }
+
+                if (rc != raw.SQLITE_DONE) ThrowSqliteError(db, rc);
+
+                if (pendingForDay != null)
+                {
+                    for (int i = 0; i < pendingForDay.Count; i++)
+                    {
+                        if (pendingMatched![i]) continue;
+                        var slice = pendingForDay[i];
+                        var key = slice.StorageKey;
+                        var dbStartTime = slice.StartTime.LocalDateTime;
+                        var dbEndTime = slice.EndTime.LocalDateTime;
+                        (DateTimeOffset Start, DateTimeOffset End) captured = (slice.StartTime, slice.EndTime);
+                        var duration = ComputeVisitDuration(slice.Duration.TotalMilliseconds, slice.EndTime - slice.StartTime);
+
+                        evidence?.Observe(key, pending: true);
+
+                        if (!reportableCache.TryGetValue(key.Process, out var normalizedProcess))
                         {
-                            // Create a new record
-                            var record = new AppUsageRecord
+                            normalizedProcess = DashboardUsage.GetReportableProcessName(key.Process);
+                            reportableCache[key.Process] = normalizedProcess;
+                        }
+
+                        bool addToChart = false;
+                        if (normalizedProcess != null)
+                        {
+                            if (hourlyRecords != null && captured.End > captured.Start)
                             {
-                                Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                IsAggregate = true,
-                                ProcessName = processName,
-                                ApplicationName = applicationName,
-                                Date = date, // Use date for the Date field
-                                StartTime = dbStartTime, // Use actual start time from database
-                                EndTime = dbEndTime,
-                                LastUpdated = lastUpdated
-                            };
-                            
-                            record._accumulatedDuration = duration;
-                            
-                            // Add to our dictionary
-                            processGroups[processName] = record;
-                            existingRecord = record;
-                            Debug.WriteLine($"Added new record: {processName}, Duration: {record.Duration.TotalSeconds:F1}s, IsFocused: {record.IsFocused}");
+                                var visit = new AppUsageRecord
+                                {
+                                    Id = -1,
+                                    Date = dayDate,
+                                    ProcessName = key.Process,
+                                    ApplicationName = slice.ApplicationName,
+                                    StartTime = dbStartTime,
+                                    EndTime = dbEndTime,
+                                    CapturedInterval = captured,
+                                    _accumulatedDuration = duration
+                                };
+                                hourlyRecords.Add(visit);
+                                addToChart = true;
+                            }
+
+                            if (duration > TimeSpan.Zero)
+                            {
+                                MergeGroupedRecord(processGroups, normalizedProcess, slice.ApplicationName, date, dbStartTime, dbEndTime, duration,
+                                    evidence != null ? key : null);
+                            }
                         }
-                        if (rowKey == finalizedKey)
+
+                        if (checkFinalized && key == finalizedKey!.Value)
                         {
                             representedLive = true;
                             representedOnChart |= addToChart;
                         }
-                        if (ObserveReportRow(reader, snapshot.Evidence, snapshot.Pending, rowKey))
-                            (existingRecord.PendingReportKeys ??= []).Add(rowKey);
                     }
-                    
-                    // Convert dictionary values to our final list
-                    if (representedLive) snapshot.Live!.MarkRepresented();
-                    return processGroups.Values.ToList();
                 }
+
+                if (representedLive) snapshot.Live!.MarkRepresented();
+                return processGroups;
             }
+            finally
+            {
+                stmt.Dispose();
+            }
+        }
+
+        private static void MergeGroupedRecord(
+            Dictionary<string, AppUsageRecord> groups,
+            string normalizedProcess,
+            string applicationName,
+            DateTime date,
+            DateTime startTime,
+            DateTime endTime,
+            TimeSpan duration,
+            StoredUsageSliceKey? pendingKey)
+        {
+            if (!groups.TryGetValue(normalizedProcess, out var app))
+            {
+                app = new AppUsageRecord
+                {
+                    ProcessName = normalizedProcess,
+                    IsAggregate = true,
+                    ApplicationName = applicationName,
+                    Date = date,
+                    StartTime = startTime,
+                    EndTime = endTime
+                };
+                groups.Add(normalizedProcess, app);
+            }
+            else
+            {
+                if (startTime < app.StartTime) app.StartTime = startTime;
+                if (!app.EndTime.HasValue || endTime > app.EndTime.Value) app.EndTime = endTime;
+            }
+
+            app._accumulatedDuration += duration;
+            if (pendingKey is { } key)
+                (app.PendingReportKeys ??= []).Add(key);
         }
 
         public void PerformDatabaseMaintenance()
@@ -591,85 +727,808 @@ namespace ScreenTimeTracker.Services
         }
 
         public List<AppUsageRecord> GetRawRecordsForDateRange(DateTime startDate, DateTime endDate)
-            => ReadRawRecordsForDateRange(startDate, endDate) ?? throw new InvalidOperationException("History storage is unavailable.");
+            => ReadRawRecordsForDateRange(startDate, endDate, includeLastUpdated: true) ?? throw new InvalidOperationException("History storage is unavailable.");
 
-        private List<AppUsageRecord>? ReadRawRecordsForDateRange(DateTime startDate, DateTime endDate, UsageSlice[]? pending = null,
-            UsageReportSnapshot.LiveVisit? live = null, UsageReportEvidence? evidence = null)
+        private struct RowSortKey
         {
-            // Ensure the database is initialized
+            public long WallTicks;
+            public string? RawStartTime;
+            public int OffsetSortKey;
+            public string ProcessName;
+            public int Id;
+            public string? DateText;
+        }
+
+        private readonly struct DayRowSortComparer : IComparer<RowSortKey>
+        {
+            public int Compare(RowSortKey a, RowSortKey b) => CompareWithinDay(in a, in b);
+        }
+
+        private readonly struct FullRowSortComparer : IComparer<RowSortKey>
+        {
+            public int Compare(RowSortKey a, RowSortKey b)
+            {
+                int cmp = string.CompareOrdinal(a.DateText, b.DateText);
+                return cmp != 0 ? cmp : CompareWithinDay(in a, in b);
+            }
+        }
+
+        private static int CompareWithinDay(in RowSortKey a, in RowSortKey b)
+        {
+            if (a.WallTicks != long.MinValue && b.WallTicks != long.MinValue)
+            {
+                int cmp = a.WallTicks.CompareTo(b.WallTicks);
+                if (cmp != 0) return cmp;
+
+                if (a.RawStartTime == null && b.RawStartTime == null)
+                {
+                    cmp = a.OffsetSortKey.CompareTo(b.OffsetSortKey);
+                    if (cmp != 0) return cmp;
+                }
+                else
+                {
+                    string sa = a.RawStartTime ?? ReconstructCanonicalStart(a.WallTicks, a.OffsetSortKey);
+                    string sb = b.RawStartTime ?? ReconstructCanonicalStart(b.WallTicks, b.OffsetSortKey);
+                    cmp = string.CompareOrdinal(sa, sb);
+                    if (cmp != 0) return cmp;
+                }
+            }
+            else
+            {
+                string sa = a.RawStartTime ?? ReconstructCanonicalStart(a.WallTicks, a.OffsetSortKey);
+                string sb = b.RawStartTime ?? ReconstructCanonicalStart(b.WallTicks, b.OffsetSortKey);
+                int cmp = CompareExoticStartTimes(sa, sb);
+                if (cmp != 0) return cmp;
+            }
+
+            int procCmp = string.CompareOrdinal(a.ProcessName, b.ProcessName);
+            if (procCmp != 0) return procCmp;
+
+            long idA = a.Id == -1 ? long.MaxValue : a.Id;
+            long idB = b.Id == -1 ? long.MaxValue : b.Id;
+            return idA.CompareTo(idB);
+        }
+
+        private static string ReconstructCanonicalStart(long wallTicks, int offsetSortKey)
+        {
+            var wall = new DateTime(wallTicks, DateTimeKind.Unspecified);
+            int prefix = offsetSortKey >> 16;
+            if (prefix == 'Z')
+                return wall.ToString("yyyy-MM-ddTHH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+
+            int oh = (offsetSortKey >> 8) & 0xFF;
+            int om = offsetSortKey & 0xFF;
+            char sign = (char)prefix;
+            return string.Create(CultureInfo.InvariantCulture, $"{wall:yyyy-MM-ddTHH:mm:ss.fffffff}{sign}{oh:00}:{om:00}");
+        }
+
+        private static int CompareExoticStartTimes(string a, string b)
+        {
+            string headA = (a.Length >= 19 ? a[..19] : a).Replace('T', ' ');
+            string headB = (b.Length >= 19 ? b[..19] : b).Replace('T', ' ');
+            int cmp = string.CompareOrdinal(headA, headB);
+            if (cmp != 0) return cmp;
+
+            double fracA = ParseSqliteLeadingDouble(a.Length > 19 ? a.AsSpan(19) : ReadOnlySpan<char>.Empty);
+            double fracB = ParseSqliteLeadingDouble(b.Length > 19 ? b.AsSpan(19) : ReadOnlySpan<char>.Empty);
+            cmp = fracA.CompareTo(fracB);
+            if (cmp != 0) return cmp;
+
+            return string.CompareOrdinal(a, b);
+        }
+
+        private static double ParseSqliteLeadingDouble(ReadOnlySpan<char> tail)
+        {
+            // Mirrors SQLite CAST('0' || substr(start_time, 20) AS REAL).
+            if (tail.IsEmpty || tail[0] != '.') return 0.0;
+            int end = 1;
+            while (end < tail.Length && (uint)(tail[end] - '0') <= 9) end++;
+            if (end == 1) return 0.0;
+            Span<char> buf = stackalloc char[Math.Min(end + 1, 32)];
+            buf[0] = '0';
+            int copyLen = Math.Min(end, buf.Length - 1);
+            tail[..copyLen].CopyTo(buf[1..]);
+            return double.TryParse(buf[..(copyLen + 1)], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var val)
+                ? val : 0.0;
+        }
+
+        private List<AppUsageRecord>? ReadRawRecordsForDateRange(
+            DateTime startDate,
+            DateTime endDate,
+            UsageSlice[]? pending = null,
+            UsageReportSnapshot.LiveVisit? live = null,
+            UsageReportEvidence? evidence = null,
+            bool filterReportable = false,
+            bool includeLastUpdated = false)
+        {
             if (!IsDatabaseInitialized())
             {
-                System.Diagnostics.Debug.WriteLine($"ERROR: Database not initialized in GetRawRecordsForDateRange");
+                Debug.WriteLine("ERROR: Database not initialized in GetRawRecordsForDateRange");
                 return null;
             }
 
-            // Convert dates to the format stored in the database (YYYY-MM-DD)
             string startDateStr = StoredUsageSliceKey.FormatDay(startDate);
             string endDateStr = StoredUsageSliceKey.FormatDay(endDate);
 
-            // Create SQL to get all records for the date range
-            string sql = @"
-                SELECT id, process_name, app_name, start_time, end_time, duration, is_focused, last_updated, date
-                FROM app_usage
-                WHERE date >= @StartDate AND date <= @EndDate
-                ORDER BY date ASC, replace(substr(start_time, 1, 19), 'T', ' ') ASC,
-                         CAST('0' || substr(start_time, 20) AS REAL) ASC,
-                         start_time ASC, process_name ASC, NULLIF(id, -1) ASC NULLS LAST;";
+            List<UsageSlice>? pendingInRange = null;
+            Dictionary<StoredUsageSliceKey, int>? pendingMap = null;
+            bool[]? pendingMatched = null;
+            HashSet<string>? pendingDates = null;
 
-            List<AppUsageRecord> records = new List<AppUsageRecord>();
-
-            // Use a new connection for safety, though the class member _connection should be managed (opened/closed) per method.
-            using (var connection = CreateConnection())
+            if (pending is { Length: > 0 })
             {
-                OpenConnection(connection);
-                using (var command = connection.CreateCommand())
+                foreach (var slice in pending)
                 {
-                    SetReportCommand(command, sql, pending);
-                    command.Parameters.AddWithValue("@StartDate", startDateStr);
-                    command.Parameters.AddWithValue("@EndDate", endDateStr);
+                    var key = slice.StorageKey;
+                    if (string.CompareOrdinal(key.Date, startDateStr) < 0 ||
+                        string.CompareOrdinal(key.Date, endDateStr) > 0)
+                        continue;
 
-                    using (var reader = command.ExecuteReader())
+                    pendingMap ??= new Dictionary<StoredUsageSliceKey, int>();
+                    if (pendingMap.TryAdd(key, pendingInRange?.Count ?? 0))
                     {
-                        var finalizedKey = live?.FinalizedKey;
-                        while (reader.Read())
+                        (pendingInRange ??= []).Add(slice);
+                        (pendingDates ??= new HashSet<string>(StringComparer.Ordinal)).Add(key.Date);
+                    }
+                }
+                if (pendingInRange != null)
+                    pendingMatched = new bool[pendingInRange.Count];
+            }
+
+            var finalizedKey = live?.FinalizedKey;
+            bool checkFinalized = finalizedKey is { } fk &&
+                string.CompareOrdinal(fk.Date, startDateStr) >= 0 &&
+                string.CompareOrdinal(fk.Date, endDateStr) <= 0;
+            string? finalizedDateStr = checkFinalized ? finalizedKey!.Value.Date : null;
+
+            int daySpan = Math.Max(1, (endDate.Date - startDate.Date).Days + 1);
+            int initialCapacity = Math.Clamp(daySpan * 64, 64, 16384);
+            var records = new List<AppUsageRecord>(initialCapacity);
+            var sortKeys = ArrayPool<RowSortKey>.Shared.Rent(initialCapacity);
+
+            try
+            {
+                using var connection = CreateConnection();
+                OpenConnection(connection);
+                var db = connection.Handle!;
+
+                // Uses idx_app_usage_date directly in date order without a SQLite temp B-tree.
+                string cols = includeLastUpdated
+                    ? "id, process_name, app_name, start_time, end_time, duration, is_focused, date, last_updated"
+                    : "id, process_name, app_name, start_time, end_time, duration, is_focused, date";
+                string filter = filterReportable ? " AND end_time IS NOT NULL" : string.Empty;
+                string sql = $"SELECT {cols} FROM app_usage WHERE date >= ?1 AND date <= ?2{filter} ORDER BY date ASC;";
+
+                int rc = raw.sqlite3_prepare_v2(db, sql, out var stmt);
+                if (rc != raw.SQLITE_OK) ThrowSqliteError(db, rc);
+
+                try
+                {
+                    rc = raw.sqlite3_bind_text(stmt, 1, startDateStr);
+                    if (rc != raw.SQLITE_OK) ThrowSqliteError(db, rc);
+                    rc = raw.sqlite3_bind_text(stmt, 2, endDateStr);
+                    if (rc != raw.SQLITE_OK) ThrowSqliteError(db, rc);
+
+                    var interner = new Utf8StringInterner();
+                    var parseCache = new TimestampParseCache();
+                    Dictionary<string, bool>? reportableCache = filterReportable
+                        ? new Dictionary<string, bool>(32, StringComparer.Ordinal)
+                        : null;
+
+                    long lastDateKey = -1;
+                    DateTime lastDateVal = default;
+                    string lastDateString = string.Empty;
+                    bool lastDateNeedsKey = false;
+                    int dayStartIdx = 0;
+                    bool dayOutOfOrder = false;
+
+                    while ((rc = raw.sqlite3_step(stmt)) == raw.SQLITE_ROW)
+                    {
+                        var dateSpan = raw.sqlite3_column_blob(stmt, 7);
+                        DateTime rowDate;
+                        string? rowDateText = null;
+                        bool dateChanged;
+
+                        if (dateSpan.Length == 10 && TryMakeDateKey10(dateSpan, out long dk))
                         {
-                            var processName = reader.GetString(reader.GetOrdinal("process_name"));
-                            var startText = reader.GetString(reader.GetOrdinal("start_time"));
-                            var endText = reader.IsDBNull(reader.GetOrdinal("end_time")) ? null : reader.GetString(reader.GetOrdinal("end_time"));
-                            var dateText = reader.GetString(reader.GetOrdinal("date"));
-                            StoredUsageSliceKey? rowKey = endText == null ? null : new(dateText, processName, startText, endText);
-                            var dbStartTime = DateTime.Parse(startText, CultureInfo.InvariantCulture);
-                            var dbEndTime = endText == null ? (DateTime?)null : DateTime.Parse(endText, CultureInfo.InvariantCulture);
-                            var captured = endText != null && dbEndTime is { } end
-                                ? ReadCapturedInterval(startText, endText, dbStartTime, end)
-                                : null;
+                            if (dk == lastDateKey)
+                            {
+                                rowDate = lastDateVal;
+                                dateChanged = false;
+                            }
+                            else
+                            {
+                                dateChanged = true;
+                                if (dayOutOfOrder && records.Count - dayStartIdx > 1)
+                                    SortSlice(sortKeys, records, dayStartIdx, records.Count - dayStartIdx);
+                                dayStartIdx = records.Count;
+                                dayOutOfOrder = false;
+
+                                rowDate = ParseDate10OrFallback(dateSpan, out rowDateText);
+                                lastDateKey = dk;
+                                lastDateVal = rowDate;
+                                if (evidence != null || checkFinalized || pendingDates != null)
+                                {
+                                    lastDateString = rowDateText ?? Encoding.UTF8.GetString(dateSpan);
+                                    lastDateNeedsKey = evidence != null ||
+                                        (checkFinalized && string.Equals(lastDateString, finalizedDateStr, StringComparison.Ordinal)) ||
+                                        (pendingDates != null && pendingDates.Contains(lastDateString));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            rowDateText = Encoding.UTF8.GetString(dateSpan);
+                            dateChanged = !string.Equals(rowDateText, lastDateString, StringComparison.Ordinal);
+                            if (dateChanged)
+                            {
+                                if (dayOutOfOrder && records.Count - dayStartIdx > 1)
+                                    SortSlice(sortKeys, records, dayStartIdx, records.Count - dayStartIdx);
+                                dayStartIdx = records.Count;
+                                dayOutOfOrder = false;
+
+                                rowDate = DateTime.Parse(rowDateText, CultureInfo.InvariantCulture);
+                                lastDateKey = -1;
+                                lastDateVal = rowDate;
+                                lastDateString = rowDateText;
+                                lastDateNeedsKey = evidence != null ||
+                                    (checkFinalized && string.Equals(lastDateString, finalizedDateStr, StringComparison.Ordinal)) ||
+                                    (pendingDates != null && pendingDates.Contains(lastDateString));
+                            }
+                            else
+                            {
+                                rowDate = lastDateVal;
+                            }
+                        }
+
+                        var processName = interner.Intern(raw.sqlite3_column_blob(stmt, 1));
+
+                        // Fast skip for non-reportable rows when filtering and no evidence/live tracking needs the row.
+                        bool reportable = true;
+                        if (reportableCache != null)
+                        {
+                            if (!reportableCache.TryGetValue(processName, out reportable))
+                            {
+                                reportable = DashboardUsage.GetReportableProcessName(processName) != null;
+                                reportableCache[processName] = reportable;
+                            }
+                            if (!reportable && !lastDateNeedsKey)
+                                continue;
+                        }
+
+                        var startSpan = raw.sqlite3_column_blob(stmt, 3);
+                        ParseTimestampUtf8(startSpan, ref parseCache, out var dbStartTime, out var capturedStart,
+                            out long startWallTicks, out int startOffsetKey, out var rawStart);
+
+                        var endSpan = raw.sqlite3_column_blob(stmt, 4);
+                        bool endIsNull = endSpan.IsEmpty && !filterReportable && raw.sqlite3_column_type(stmt, 4) == raw.SQLITE_NULL;
+
+                        DateTime? dbEndTime = null;
+                        DateTimeOffset? capturedEnd = null;
+                        string? rawEnd = null;
+                        if (!endIsNull)
+                        {
+                            ParseTimestampUtf8(endSpan, ref parseCache, out var parsedEnd, out capturedEnd, out _, out _, out rawEnd);
+                            dbEndTime = parsedEnd;
+                        }
+
+                        (DateTimeOffset Start, DateTimeOffset End)? captured = !endIsNull && capturedStart.HasValue && capturedEnd.HasValue
+                            ? (capturedStart.Value, capturedEnd.Value)
+                            : null;
+
+                        bool hasPositiveInterval = captured is { } interval
+                            ? interval.End > interval.Start
+                            : dbEndTime > dbStartTime;
+
+                        bool isFocused = endIsNull && raw.sqlite3_column_int(stmt, 6) == 1;
+
+                        if (!endIsNull && lastDateNeedsKey)
+                        {
+                            var rowKey = new StoredUsageSliceKey(
+                                lastDateString,
+                                processName,
+                                rawStart ?? Encoding.UTF8.GetString(startSpan),
+                                rawEnd ?? Encoding.UTF8.GetString(endSpan));
+                            if (pendingMap != null && pendingMap.TryGetValue(rowKey, out int pIdx))
+                                pendingMatched![pIdx] = true;
+                            if (checkFinalized && rowKey == finalizedKey!.Value && !isFocused && hasPositiveInterval)
+                                live!.MarkRepresented();
+                            evidence?.Observe(rowKey, pending: false);
+                        }
+
+                        if (filterReportable && (!reportable || isFocused || !hasPositiveInterval))
+                            continue;
+
+                        int id = raw.sqlite3_column_int(stmt, 0);
+                        var appSpan = raw.sqlite3_column_blob(stmt, 2);
+                        var applicationName = !appSpan.IsEmpty
+                            ? interner.Intern(appSpan)
+                            : (raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_NULL ? processName : string.Empty);
+                        double durationMs = raw.sqlite3_column_double(stmt, 5);
+                        var duration = ComputeVisitDuration(durationMs, VisitSpan(captured, dbStartTime, dbEndTime));
+
+                        DateTime? lastUpdated = null;
+                        if (includeLastUpdated && raw.sqlite3_column_type(stmt, 8) != raw.SQLITE_NULL)
+                        {
+                            ParseTimestampUtf8(raw.sqlite3_column_blob(stmt, 8), ref parseCache, out var parsedUpd, out _, out _, out _, out _);
+                            lastUpdated = parsedUpd;
+                        }
+
+                        var record = new AppUsageRecord
+                        {
+                            Id = id,
+                            ProcessName = processName,
+                            ApplicationName = applicationName,
+                            StartTime = dbStartTime,
+                            EndTime = dbEndTime,
+                            CapturedInterval = captured,
+                            _accumulatedDuration = duration,
+                            IsFocused = isFocused,
+                            LastUpdated = lastUpdated,
+                            Date = rowDate
+                        };
+
+                        int idx = records.Count;
+                        if (idx >= sortKeys.Length)
+                        {
+                            var grown = ArrayPool<RowSortKey>.Shared.Rent(sortKeys.Length * 2);
+                            sortKeys.AsSpan(0, idx).CopyTo(grown);
+                            ArrayPool<RowSortKey>.Shared.Return(sortKeys, clearArray: true);
+                            sortKeys = grown;
+                        }
+
+                        var sortKey = new RowSortKey
+                        {
+                            WallTicks = startWallTicks,
+                            RawStartTime = rawStart,
+                            OffsetSortKey = startOffsetKey,
+                            ProcessName = processName,
+                            Id = id,
+                            DateText = pendingInRange != null ? (lastDateString.Length > 0 ? lastDateString : Encoding.UTF8.GetString(dateSpan)) : null
+                        };
+                        sortKeys[idx] = sortKey;
+                        records.Add(record);
+
+                        if (!dayOutOfOrder && idx > dayStartIdx && CompareWithinDay(in sortKeys[idx - 1], in sortKey) > 0)
+                            dayOutOfOrder = true;
+                    }
+
+                    if (rc != raw.SQLITE_DONE) ThrowSqliteError(db, rc);
+
+                    if (dayOutOfOrder && records.Count - dayStartIdx > 1)
+                        SortSlice(sortKeys, records, dayStartIdx, records.Count - dayStartIdx);
+
+                    if (pendingInRange != null)
+                    {
+                        bool anyPendingAppended = false;
+                        bool needFullSort = false;
+                        string tailDateStr = records.Count > 0 ? (sortKeys[records.Count - 1].DateText ?? string.Empty) : string.Empty;
+
+                        for (int i = 0; i < pendingInRange.Count; i++)
+                        {
+                            if (pendingMatched![i]) continue;
+                            var slice = pendingInRange[i];
+                            var key = slice.StorageKey;
+
+                            if (reportableCache != null)
+                            {
+                                if (!reportableCache.TryGetValue(key.Process, out bool rep))
+                                {
+                                    rep = DashboardUsage.GetReportableProcessName(key.Process) != null;
+                                    reportableCache[key.Process] = rep;
+                                }
+                                if (evidence != null) evidence.Observe(key, pending: true);
+                                if (checkFinalized && key == finalizedKey!.Value && slice.EndTime > slice.StartTime)
+                                    live!.MarkRepresented();
+                                if (!rep) continue;
+                            }
+                            else
+                            {
+                                if (evidence != null) evidence.Observe(key, pending: true);
+                                if (checkFinalized && key == finalizedKey!.Value && slice.EndTime > slice.StartTime)
+                                    live!.MarkRepresented();
+                            }
+
+                            var dbStartTime = slice.StartTime.LocalDateTime;
+                            var dbEndTime = slice.EndTime.LocalDateTime;
+                            (DateTimeOffset Start, DateTimeOffset End) captured = (slice.StartTime, slice.EndTime);
+                            var duration = ComputeVisitDuration(slice.Duration.TotalMilliseconds, slice.EndTime - slice.StartTime);
+
                             var record = new AppUsageRecord
                             {
-                                Id = reader.GetInt32(reader.GetOrdinal("id")),
-                                ProcessName = processName,
-                                ApplicationName = !reader.IsDBNull(reader.GetOrdinal("app_name")) ? reader.GetString(reader.GetOrdinal("app_name")) : processName,
+                                Id = -1,
+                                ProcessName = key.Process,
+                                ApplicationName = slice.ApplicationName,
                                 StartTime = dbStartTime,
                                 EndTime = dbEndTime,
                                 CapturedInterval = captured,
-                                _accumulatedDuration = ReadVisitDuration(reader, VisitSpan(captured, dbStartTime, dbEndTime)),
-                                IsFocused = endText == null && !reader.IsDBNull(reader.GetOrdinal("is_focused")) && reader.GetInt32(reader.GetOrdinal("is_focused")) == 1,
-                                LastUpdated = !reader.IsDBNull(reader.GetOrdinal("last_updated")) ? DateTime.Parse(reader.GetString(reader.GetOrdinal("last_updated")), CultureInfo.InvariantCulture) : (DateTime?)null,
-                                Date = DateTime.Parse(dateText, CultureInfo.InvariantCulture)
+                                _accumulatedDuration = duration,
+                                IsFocused = false,
+                                Date = slice.Date
                             };
-                            if (rowKey is { } key)
+                            if (evidence != null)
+                                record.PendingReportKeys = [key];
+
+                            int idx = records.Count;
+                            if (idx >= sortKeys.Length)
                             {
-                                if (key == finalizedKey && !record.IsFocused && record.HasPositiveInterval)
-                                    live!.MarkRepresented();
-                                if (ObserveReportRow(reader, evidence, pending, key))
-                                    record.PendingReportKeys = [key];
+                                var grown = ArrayPool<RowSortKey>.Shared.Rent(sortKeys.Length * 2);
+                                sortKeys.AsSpan(0, idx).CopyTo(grown);
+                                ArrayPool<RowSortKey>.Shared.Return(sortKeys, clearArray: true);
+                                sortKeys = grown;
                             }
+
+                            var offset = slice.StartTime.Offset;
+                            int offSign = offset < TimeSpan.Zero ? '-' : '+';
+                            var absOff = offset < TimeSpan.Zero ? -offset : offset;
+                            int offKey = (offSign << 16) | (absOff.Hours << 8) | absOff.Minutes;
+
+                            sortKeys[idx] = new RowSortKey
+                            {
+                                WallTicks = slice.StartTime.DateTime.Ticks,
+                                RawStartTime = key.Start,
+                                OffsetSortKey = offKey,
+                                ProcessName = key.Process,
+                                Id = -1,
+                                DateText = key.Date
+                            };
                             records.Add(record);
+
+                            if (!anyPendingAppended)
+                            {
+                                anyPendingAppended = true;
+                                if (records.Count > 1 && string.CompareOrdinal(key.Date, tailDateStr) < 0)
+                                    needFullSort = true;
+                                else if (records.Count > 1 && string.CompareOrdinal(key.Date, tailDateStr) > 0)
+                                    dayStartIdx = idx;
+                            }
+                            else if (string.CompareOrdinal(key.Date, sortKeys[idx - 1].DateText) != 0)
+                            {
+                                needFullSort = true;
+                            }
+                        }
+
+                        if (anyPendingAppended)
+                        {
+                            if (needFullSort)
+                            {
+                                sortKeys.AsSpan(0, records.Count).Sort(CollectionsMarshal.AsSpan(records), default(FullRowSortComparer));
+                            }
+                            else if (records.Count - dayStartIdx > 1)
+                            {
+                                SortSlice(sortKeys, records, dayStartIdx, records.Count - dayStartIdx);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    stmt.Dispose();
+                }
+
+                return records;
+            }
+            finally
+            {
+                ArrayPool<RowSortKey>.Shared.Return(sortKeys, clearArray: true);
+            }
+        }
+
+        private static void SortSlice(RowSortKey[] keys, List<AppUsageRecord> records, int start, int length)
+        {
+            keys.AsSpan(start, length).Sort(CollectionsMarshal.AsSpan(records).Slice(start, length), default(DayRowSortComparer));
+        }
+
+        private struct Utf8StringInterner
+        {
+            private struct Entry
+            {
+                public int Hash;
+                public byte[]? Bytes;
+                public string? Value;
+            }
+
+            private Entry[] _entries;
+            private int _count;
+
+            public Utf8StringInterner()
+            {
+                _entries = new Entry[128];
+                _count = 0;
+            }
+
+            public string Intern(ReadOnlySpan<byte> utf8)
+            {
+                if (utf8.IsEmpty) return string.Empty;
+
+                int hash = ComputeHash(utf8);
+                var entries = _entries;
+                int mask = entries.Length - 1;
+                int slot = hash & mask;
+
+                while (true)
+                {
+                    ref var entry = ref entries[slot];
+                    if (entry.Bytes == null)
+                    {
+                        var bytes = utf8.ToArray();
+                        var text = Encoding.UTF8.GetString(bytes);
+                        entry.Hash = hash;
+                        entry.Bytes = bytes;
+                        entry.Value = text;
+                        if (++_count * 2 >= entries.Length)
+                            Grow();
+                        return text;
+                    }
+
+                    if (entry.Hash == hash && utf8.SequenceEqual(entry.Bytes))
+                        return entry.Value!;
+
+                    slot = (slot + 1) & mask;
+                }
+            }
+
+            private void Grow()
+            {
+                var old = _entries;
+                var next = new Entry[old.Length * 2];
+                int mask = next.Length - 1;
+                for (int i = 0; i < old.Length; i++)
+                {
+                    if (old[i].Bytes == null) continue;
+                    int slot = old[i].Hash & mask;
+                    while (next[slot].Bytes != null) slot = (slot + 1) & mask;
+                    next[slot] = old[i];
+                }
+                _entries = next;
+            }
+
+            private static int ComputeHash(ReadOnlySpan<byte> data)
+            {
+                uint h = 2166136261u;
+                for (int i = 0; i < data.Length; i++)
+                    h = (h ^ data[i]) * 16777619u;
+                return (int)h;
+            }
+        }
+
+        private struct TimestampParseCache
+        {
+            private readonly TimeZoneInfo _zone;
+            private readonly bool _supportsDst;
+            private readonly long _baseOffsetTicks;
+            private int _lastYmd;
+            private long _lastDayTicks;
+            private long _cachedUtcHour;
+            private bool _cachedHourSafe;
+            private long _cachedHourOffsetTicks;
+
+            public TimestampParseCache()
+            {
+                _zone = TimeZoneInfo.Local;
+                _supportsDst = _zone.SupportsDaylightSavingTime;
+                _baseOffsetTicks = _zone.BaseUtcOffset.Ticks;
+                _lastYmd = -1;
+                _lastDayTicks = 0;
+                _cachedUtcHour = long.MinValue;
+                _cachedHourSafe = false;
+                _cachedHourOffsetTicks = 0;
+            }
+
+            public long GetDayTicks(int year, int month, int day)
+            {
+                int ymd = (year << 9) | (month << 5) | day;
+                if (ymd == _lastYmd) return _lastDayTicks;
+                long ticks = new DateTime(year, month, day).Ticks;
+                _lastYmd = ymd;
+                _lastDayTicks = ticks;
+                return ticks;
+            }
+
+            public DateTime ToLocalDateTime(DateTimeOffset dto)
+            {
+                if (!_supportsDst)
+                {
+                    long localTicks = dto.UtcTicks + _baseOffsetTicks;
+                    return (ulong)localTicks <= (ulong)DateTime.MaxValue.Ticks
+                        ? new DateTime(localTicks, DateTimeKind.Local)
+                        : dto.LocalDateTime;
+                }
+
+                long utcTicks = dto.UtcTicks;
+                long utcHour = utcTicks / TimeSpan.TicksPerHour;
+                if (utcHour != _cachedUtcHour)
+                {
+                    _cachedUtcHour = utcHour;
+                    long hourTicks = utcHour * TimeSpan.TicksPerHour;
+                    long prevTicks = hourTicks >= TimeSpan.TicksPerHour ? hourTicks - TimeSpan.TicksPerHour : 0;
+                    long nextTicks = hourTicks <= DateTime.MaxValue.Ticks - TimeSpan.TicksPerHour
+                        ? hourTicks + TimeSpan.TicksPerHour
+                        : DateTime.MaxValue.Ticks;
+                    var offPrev = _zone.GetUtcOffset(new DateTime(prevTicks, DateTimeKind.Utc));
+                    var offCur = _zone.GetUtcOffset(new DateTime(hourTicks, DateTimeKind.Utc));
+                    var offNext = _zone.GetUtcOffset(new DateTime(nextTicks, DateTimeKind.Utc));
+                    _cachedHourSafe = offPrev == offCur && offCur == offNext;
+                    _cachedHourOffsetTicks = offCur.Ticks;
+                }
+
+                if (_cachedHourSafe)
+                {
+                    long localTicks = utcTicks + _cachedHourOffsetTicks;
+                    if ((ulong)localTicks <= (ulong)DateTime.MaxValue.Ticks)
+                        return new DateTime(localTicks, DateTimeKind.Local);
+                }
+
+                return dto.LocalDateTime;
+            }
+        }
+
+        private static bool TryMakeDateKey10(ReadOnlySpan<byte> s, out long key)
+        {
+            if (s[4] == '-' && s[7] == '-')
+            {
+                key = ((long)s[0] << 56) | ((long)s[1] << 48) | ((long)s[2] << 40) | ((long)s[3] << 32)
+                    | ((long)s[5] << 24) | ((long)s[6] << 16) | ((long)s[8] << 8) | s[9];
+                return true;
+            }
+            key = -1;
+            return false;
+        }
+
+        private static DateTime ParseDate10OrFallback(ReadOnlySpan<byte> s, out string? rawText)
+        {
+            if (TryParseDigits4(s, 0, out int y) &&
+                TryParseDigits2(s, 5, out int m) &&
+                TryParseDigits2(s, 8, out int d) &&
+                y is >= 1 and <= 9999 &&
+                m is >= 1 and <= 12 &&
+                d >= 1 && d <= DateTime.DaysInMonth(y, m))
+            {
+                rawText = null;
+                return new DateTime(y, m, d);
+            }
+
+            rawText = Encoding.UTF8.GetString(s);
+            return DateTime.Parse(rawText, CultureInfo.InvariantCulture);
+        }
+
+        private static void ParseTimestampUtf8(
+            ReadOnlySpan<byte> s,
+            ref TimestampParseCache cache,
+            out DateTime parsedDateTime,
+            out DateTimeOffset? capturedOffset,
+            out long wallTicks,
+            out int offsetSortKey,
+            out string? rawText)
+        {
+            if (s.Length >= 19 &&
+                s[4] == '-' && s[7] == '-' &&
+                (s[10] == 'T' || s[10] == ' ') &&
+                s[13] == ':' && s[16] == ':' &&
+                TryParseDigits4(s, 0, out int y) &&
+                TryParseDigits2(s, 5, out int mo) &&
+                TryParseDigits2(s, 8, out int d) &&
+                TryParseDigits2(s, 11, out int h) &&
+                TryParseDigits2(s, 14, out int mi) &&
+                TryParseDigits2(s, 17, out int se) &&
+                y is >= 1 and <= 9999 &&
+                mo is >= 1 and <= 12 &&
+                d >= 1 && d <= DateTime.DaysInMonth(y, mo) &&
+                h <= 23 && mi <= 59 && se <= 59)
+            {
+                long fracTicks = 0;
+                int fracDigits = 0;
+                int idx = 19;
+                bool fracValid = true;
+                if (idx < s.Length && s[idx] == '.')
+                {
+                    idx++;
+                    int scale = 1_000_000;
+                    while (idx < s.Length)
+                    {
+                        uint digit = (uint)(s[idx] - '0');
+                        if (digit > 9) break;
+                        fracDigits++;
+                        if (fracDigits > 7)
+                        {
+                            fracValid = false;
+                            break;
+                        }
+                        fracTicks += digit * scale;
+                        scale /= 10;
+                        idx++;
+                    }
+                    if (fracDigits == 0) fracValid = false;
+                }
+
+                if (fracValid)
+                {
+                    long ticks = cache.GetDayTicks(y, mo, d)
+                        + h * TimeSpan.TicksPerHour
+                        + mi * TimeSpan.TicksPerMinute
+                        + se * TimeSpan.TicksPerSecond
+                        + fracTicks;
+
+                    if (idx == s.Length)
+                    {
+                        parsedDateTime = new DateTime(ticks, DateTimeKind.Unspecified);
+                        capturedOffset = null;
+                        wallTicks = ticks;
+                        offsetSortKey = 0;
+                        rawText = Encoding.UTF8.GetString(s);
+                        return;
+                    }
+
+                    byte tz = s[idx];
+                    if (tz == 'Z' && idx + 1 == s.Length)
+                    {
+                        var dto = new DateTimeOffset(ticks, TimeSpan.Zero);
+                        capturedOffset = dto;
+                        parsedDateTime = cache.ToLocalDateTime(dto);
+                        wallTicks = ticks;
+                        offsetSortKey = 'Z' << 16;
+                        rawText = (s[10] == 'T' && fracDigits == 7) ? null : Encoding.UTF8.GetString(s);
+                        return;
+                    }
+
+                    if ((tz == '+' || tz == '-') && idx + 6 == s.Length && s[idx + 3] == ':' &&
+                        TryParseDigits2(s, idx + 1, out int oh) &&
+                        TryParseDigits2(s, idx + 4, out int om) &&
+                        (oh < 14 || (oh == 14 && om == 0)) && om <= 59)
+                    {
+                        int sign = tz == '-' ? -1 : 1;
+                        long offTicks = sign * (oh * TimeSpan.TicksPerHour + om * TimeSpan.TicksPerMinute);
+                        long utcTicks = ticks - offTicks;
+                        if ((ulong)utcTicks <= (ulong)DateTime.MaxValue.Ticks)
+                        {
+                            var dto = new DateTimeOffset(ticks, new TimeSpan(offTicks));
+                            capturedOffset = dto;
+                            parsedDateTime = cache.ToLocalDateTime(dto);
+                            wallTicks = ticks;
+                            offsetSortKey = (tz << 16) | (oh << 8) | om;
+                            rawText = (s[10] == 'T' && fracDigits == 7) ? null : Encoding.UTF8.GetString(s);
+                            return;
                         }
                     }
                 }
             }
 
-            return records;
+            rawText = Encoding.UTF8.GetString(s);
+            parsedDateTime = DateTime.Parse(rawText, CultureInfo.InvariantCulture);
+            capturedOffset = parsedDateTime.Kind != DateTimeKind.Unspecified &&
+                DateTimeOffset.TryParse(rawText, CultureInfo.InvariantCulture, out var parsedDto)
+                ? parsedDto
+                : null;
+            wallTicks = long.MinValue;
+            offsetSortKey = 0;
+        }
+
+        private static bool TryParseDigits2(ReadOnlySpan<byte> s, int offset, out int value)
+        {
+            uint d0 = (uint)(s[offset] - '0');
+            uint d1 = (uint)(s[offset + 1] - '0');
+            if (d0 <= 9 && d1 <= 9)
+            {
+                value = (int)(d0 * 10 + d1);
+                return true;
+            }
+            value = 0;
+            return false;
+        }
+
+        private static bool TryParseDigits4(ReadOnlySpan<byte> s, int offset, out int value)
+        {
+            uint d0 = (uint)(s[offset] - '0');
+            uint d1 = (uint)(s[offset + 1] - '0');
+            uint d2 = (uint)(s[offset + 2] - '0');
+            uint d3 = (uint)(s[offset + 3] - '0');
+            if (d0 <= 9 && d1 <= 9 && d2 <= 9 && d3 <= 9)
+            {
+                value = (int)(d0 * 1000 + d1 * 100 + d2 * 10 + d3);
+                return true;
+            }
+            value = 0;
+            return false;
         }
 
         private static TimeSpan? VisitSpan((DateTimeOffset Start, DateTimeOffset End)? captured, DateTime start, DateTime? end)
@@ -677,69 +1536,14 @@ namespace ScreenTimeTracker.Services
                 : start.Kind == DateTimeKind.Unspecified && end is { Kind: DateTimeKind.Unspecified } wallEnd
                     ? wallEnd - start : null;
 
-        private static TimeSpan ReadVisitDuration(SqliteDataReader reader, TimeSpan? span)
+        private static TimeSpan ComputeVisitDuration(double milliseconds, TimeSpan? span)
         {
-            int ordinal = reader.GetOrdinal("duration");
-            double milliseconds = reader.IsDBNull(ordinal) ? 0 : reader.GetDouble(ordinal);
             if (milliseconds > AppUsageRecord.LegacyVisitLimit.TotalMilliseconds &&
                 !(milliseconds <= span?.TotalMilliseconds))
                 return AppUsageRecord.LegacyVisitLimit;
 
             return TimeSpan.FromTicks(checked((long)Math.Round(
                 Math.Min(milliseconds, UsageSlice.MaximumDuration.TotalMilliseconds) * TimeSpan.TicksPerMillisecond)));
-        }
-
-        private static (DateTimeOffset Start, DateTimeOffset End)? ReadCapturedInterval(
-            string startText, string endText, DateTime start, DateTime end)
-        {
-            return start.Kind != DateTimeKind.Unspecified && end.Kind != DateTimeKind.Unspecified &&
-                DateTimeOffset.TryParse(startText, CultureInfo.InvariantCulture, out var capturedStart) &&
-                DateTimeOffset.TryParse(endText, CultureInfo.InvariantCulture, out var capturedEnd)
-                ? (capturedStart, capturedEnd)
-                : null;
-        }
-
-        private static bool ObserveReportRow(SqliteDataReader reader, UsageReportEvidence? evidence, UsageSlice[]? pending, StoredUsageSliceKey key)
-        {
-            if (evidence == null) return false;
-            bool isPending = pending is { Length: > 0 } && reader.GetBoolean(reader.FieldCount - 1);
-            evidence.Observe(key, isPending);
-            return isPending;
-        }
-
-        private static void SetReportCommand(SqliteCommand command, string sql, UsageSlice[]? pending)
-        {
-            if (pending is not { Length: > 0 })
-            {
-                command.CommandText = sql;
-                return;
-            }
-
-            var rows = pending.DistinctBy(s => s.StorageKey)
-                .Select(s => new { date = s.StorageKey.Date, process = s.StorageKey.Process, app = s.ApplicationName,
-                    start = s.StorageKey.Start, end = s.StorageKey.End, duration = s.Duration.TotalMilliseconds });
-
-            command.Parameters.AddWithValue("$pendingRows", JsonSerializer.Serialize(rows));
-            command.CommandText = """
-                WITH pending AS (
-                    SELECT value ->> '$.date' AS date, value ->> '$.process' AS process_name,
-                        value ->> '$.app' AS app_name, value ->> '$.start' AS start_time,
-                        value ->> '$.end' AS end_time, value ->> '$.duration' AS duration
-                    FROM json_each($pendingRows)
-                ),
-                report_usage AS (
-                    SELECT id, date, process_name, app_name, start_time, end_time, duration, is_focused, last_updated, 0 AS report_pending
-                    FROM app_usage
-                    UNION ALL
-                    SELECT -1, p.date, p.process_name, p.app_name, p.start_time, p.end_time, p.duration, 0, NULL, 1
-                    FROM pending AS p
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM app_usage AS a
-                        WHERE a.date = p.date AND a.process_name = p.process_name
-                          AND a.start_time = p.start_time AND a.end_time = p.end_time AND a.end_time IS NOT NULL
-                    )
-                )
-                """ + sql.Replace("FROM app_usage", ", report_pending FROM report_usage", StringComparison.Ordinal);
         }
 
         public bool WipeDatabase()
@@ -786,7 +1590,7 @@ namespace ScreenTimeTracker.Services
             List<AppUsageRecord>? hourlyRecords = null, bool requireHistory = false, bool onlyListIfMissing = false)
         {
             var open = snapshot.Live?.UnrepresentedRecord;
-            var dbRecords = GetRecordsForDate(date, snapshot, hourlyRecords, requireHistory, out bool representedOnChart);
+            var aggregated = GetGroupedRecordsForDate(date, snapshot, hourlyRecords, requireHistory, out bool representedOnChart);
             if (onlyListIfMissing && snapshot.Evidence?.HasMissing != true)
             {
                 if (hourlyRecords != null && !representedOnChart && open != null)
@@ -796,26 +1600,78 @@ namespace ScreenTimeTracker.Services
 
             if (snapshot.Live?.UnrepresentedRecord is { } live && DashboardUsage.IsListed(live))
             {
-                dbRecords.Add(live);
+                var normalizedLive = DashboardUsage.GetReportableProcessName(live.ProcessName);
+                if (normalizedLive != null)
+                {
+                    if (!aggregated.TryGetValue(normalizedLive, out var app))
+                    {
+                        app = new AppUsageRecord
+                        {
+                            ProcessName = normalizedLive,
+                            IsAggregate = true,
+                            ApplicationName = live.ApplicationName,
+                            Date = live.Date != default ? live.Date : date,
+                            StartTime = live.StartTime
+                        };
+                        aggregated.Add(normalizedLive, app);
+                    }
+
+                    app._accumulatedDuration += live.Duration;
+                    if (live.PendingReportKeys is { } keys) (app.PendingReportKeys ??= []).AddRange(keys);
+                    if (live.StartTime < app.StartTime) app.StartTime = live.StartTime;
+                    if (live.EndTime.HasValue && (!app.EndTime.HasValue || live.EndTime > app.EndTime)) app.EndTime = live.EndTime;
+                    if (live.WindowHandle != IntPtr.Zero)
+                    {
+                        app.WindowHandle = live.WindowHandle;
+                        app.ProcessId = live.ProcessId;
+                    }
+                    if (!string.IsNullOrEmpty(live.WindowTitle)) app.WindowTitle = live.WindowTitle;
+                }
+
                 if (snapshot.Evidence is { } evidence)
                     evidence.ListedOpenVisit = (ApplicationNameNormalizer.NormalizeProcessName(live.ProcessName), live.StartTime);
             }
 
-            var aggregated = AggregateRecords(dbRecords, date);
             if (hourlyRecords != null && !representedOnChart && open != null)
                 AddHourlyLiveRecord(hourlyRecords, open);
-            return aggregated.Values.Where(DashboardUsage.IsListed)
-                .OrderByDescending(r => r.Duration).ThenBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase).ToList();
+
+            var result = new List<AppUsageRecord>(aggregated.Count);
+            foreach (var app in aggregated.Values)
+            {
+                if (app.Duration >= DashboardUsage.ShortestListedVisit)
+                    result.Add(app);
+            }
+
+            result.Sort(static (a, b) =>
+            {
+                int cmp = b.Duration.CompareTo(a.Duration);
+                return cmp != 0 ? cmp : StringComparer.OrdinalIgnoreCase.Compare(a.ProcessName, b.ProcessName);
+            });
+            return result;
         }
 
         internal List<AppUsageRecord>? GetDashboardRecordsWithLive(DateTime start, DateTime end, UsageReportSnapshot snapshot,
             bool includeAllStoredRows = false, bool onlyListIfMissing = false)
         {
-            var records = ReadRawRecordsForDateRange(start, end, snapshot.Pending, snapshot.Live, snapshot.Evidence);
+            var records = ReadRawRecordsForDateRange(
+                start, end, snapshot.Pending, snapshot.Live, snapshot.Evidence,
+                filterReportable: !includeAllStoredRows,
+                includeLastUpdated: false);
             if (records == null) return null;
-            if (!includeAllStoredRows || (onlyListIfMissing && snapshot.Evidence?.HasMissing != true))
-                records.RemoveAll(r => r.IsFocused || !r.HasPositiveInterval ||
-                    DashboardUsage.GetReportableProcessName(r.ProcessName) == null);
+            if (includeAllStoredRows && onlyListIfMissing && snapshot.Evidence?.HasMissing != true)
+            {
+                var reportableCache = new Dictionary<string, bool>(32, StringComparer.Ordinal);
+                records.RemoveAll(r =>
+                {
+                    if (r.IsFocused || !r.HasPositiveInterval) return true;
+                    if (!reportableCache.TryGetValue(r.ProcessName, out bool rep))
+                    {
+                        rep = DashboardUsage.GetReportableProcessName(r.ProcessName) != null;
+                        reportableCache[r.ProcessName] = rep;
+                    }
+                    return !rep;
+                });
+            }
 
             if (snapshot.Live?.UnrepresentedRecord is { } liveRecord)
                 AddHourlyLiveRecord(records, liveRecord);
@@ -832,52 +1688,7 @@ namespace ScreenTimeTracker.Services
             record.EndTime ??= record.StartTime + duration;
             records.Add(record);
         }
-
-        #region Helper Methods
-
-        /// <summary>
-        /// Aggregates records by process name, merging durations and handling duplicates
-        /// </summary>
-        private static Dictionary<string, AppUsageRecord> AggregateRecords(IEnumerable<AppUsageRecord> records, DateTime? fallbackDate = null)
-        {
-            var aggregated = new Dictionary<string, AppUsageRecord>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var record in records)
-            {
-                var duration = record.Duration;
-                if (duration <= TimeSpan.Zero || DashboardUsage.GetReportableProcessName(record.ProcessName) is not { } processName)
-                    continue;
-
-                if (!aggregated.TryGetValue(processName, out var app))
-                {
-                    app = new AppUsageRecord
-                    {
-                        ProcessName = processName,
-                        IsAggregate = true,
-                        ApplicationName = record.ApplicationName,
-                        Date = record.Date != default ? record.Date : (fallbackDate ?? DateTime.Today),
-                        StartTime = record.StartTime
-                    };
-                    aggregated.Add(processName, app);
-                }
-
-                app._accumulatedDuration += duration;
-                if (record.PendingReportKeys is { } keys) (app.PendingReportKeys ??= []).AddRange(keys);
-                if (record.StartTime < app.StartTime) app.StartTime = record.StartTime;
-                if (record.EndTime.HasValue && (!app.EndTime.HasValue || record.EndTime > app.EndTime)) app.EndTime = record.EndTime;
-                if (record.WindowHandle != IntPtr.Zero)
-                {
-                    app.WindowHandle = record.WindowHandle;
-                    app.ProcessId = record.ProcessId;
-                }
-                if (!string.IsNullOrEmpty(record.WindowTitle)) app.WindowTitle = record.WindowTitle;
-            }
-
-            return aggregated;
-        }
-
-        #endregion
 #endif
 
     }
-} 
+}
