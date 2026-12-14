@@ -12,16 +12,15 @@ internal static class UsageIntervals
         {
             if (record.CapturedInterval is { } captured)
             {
-                var start = TimeZoneInfo.ConvertTime(captured.Start, zone);
-                var end = TimeZoneInfo.ConvertTime(captured.End, zone);
-                if (!IsWithinDay(start.DateTime, end.DateTime)) continue;
+                if (!IsWithinCapturedDay(captured.Start, captured.End, zone)) continue;
 
-                for (var cursor = start.UtcDateTime; cursor < end.UtcDateTime;)
+                var endUtc = captured.End.UtcDateTime;
+                for (var cursor = captured.Start.UtcDateTime; cursor < endUtc;)
                 {
                     var local = TimeZoneInfo.ConvertTime(new DateTimeOffset(cursor), zone);
                     var wall = local.DateTime;
                     var until = cursor + (wall.Date.AddHours(wall.Hour + 1) - wall);
-                    if (until > end.UtcDateTime) until = end.UtcDateTime;
+                    if (until > endUtc) until = endUtc;
                     if (zone.GetUtcOffset(until) != local.Offset)
                         until = FindOffsetChange(cursor, until, local.Offset, zone);
 
@@ -58,6 +57,16 @@ internal static class UsageIntervals
                 bins[key] = intervals = [];
             intervals.Add((start, end));
         }
+    }
+
+    internal static bool IsWithinCapturedDay(DateTimeOffset start, DateTimeOffset end, TimeZoneInfo zone)
+    {
+        if (end <= start) return false;
+        if (zone.GetUtcOffset(start) == start.Offset && zone.GetUtcOffset(end) == end.Offset)
+            return start.Date == TimeZoneInfo.ConvertTime(end.AddTicks(-1), zone).Date;
+
+        return IsWithinDay(start.DateTime, end.DateTime) ||
+               end.Offset > start.Offset && IsWithinDay(start.DateTime, end.ToOffset(start.Offset).DateTime);
     }
 
     private static bool IsWithinDay(DateTime start, DateTime end) =>

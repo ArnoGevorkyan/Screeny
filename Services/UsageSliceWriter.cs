@@ -16,12 +16,15 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
 {
     private const int MaxPendingSlices = 1024;
     private const int MaxAccessRetries = 8;
+    private const long DrainWaitMilliseconds = 3_000;
     private readonly object _gate = new();
     private readonly Queue<UsageSlice> _pending = new();
     private static readonly object Refusal = new();
     private readonly ConditionalWeakTable<UsageSlice, object> _refused = new();
+    private readonly TaskCompletionSource _stoppedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _drain;
-    private bool _paused;
+    private TaskCompletionSource? _reset;
+    private bool _stopped;
     private PersistenceHealthStatus _health;
     private int _headAccessRetries;
 
@@ -40,6 +43,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
     {
         lock (_gate)
         {
+            if (_stopped) return;
             if (_pending.Count == MaxPendingSlices)
             {
                 SetHealth(PersistenceHealthStatus.HistoryIncomplete, refused: slice);
@@ -53,10 +57,38 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
 
     public bool Reset()
     {
-        PauseDrain();
+        TaskCompletionSource resetDone;
+        Task? drain;
+        while (true)
+        {
+            Task? activeReset;
+            lock (_gate)
+            {
+                if (_stopped) return false;
+                if (_reset != null)
+                {
+                    activeReset = _reset.Task;
+                }
+                else
+                {
+                    _reset = resetDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    drain = _drain;
+                    break;
+                }
+            }
+
+            Task.WhenAny(activeReset, _stoppedSignal.Task).GetAwaiter().GetResult();
+        }
+
         bool deleted = false;
         try
         {
+            drain?.GetAwaiter().GetResult();
+            lock (_gate)
+            {
+                if (_stopped) return false;
+            }
+
             deleted = database.WipeDatabase();
             return deleted;
         }
@@ -68,50 +100,76 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
                 {
                     _pending.Clear();
                     _headAccessRetries = 0;
-                    SetHealth(PersistenceHealthStatus.Healthy);
+                    if (_stopped)
+                        _health = PersistenceHealthStatus.Healthy;
+                    else
+                        SetHealth(PersistenceHealthStatus.Healthy);
                 }
 
-                _paused = false;
+                _reset = null;
                 StartDrain();
             }
+
+            resetDone.TrySetResult();
         }
     }
 
     public async Task<bool> WaitForDrainAsync()
     {
-        Task? drain;
-        lock (_gate) drain = _drain;
-        try
+        long deadline = Environment.TickCount64 + DrainWaitMilliseconds;
+        while (true)
         {
-            if (drain != null)
-                await drain.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+            Task waitTask;
+            bool waitingForReset = false;
+            lock (_gate)
+            {
+                if (_drain != null)
+                    waitTask = _drain;
+                else if (_stopped || _pending.Count == 0)
+                    return _pending.Count == 0;
+                else if (_reset != null)
+                {
+                    waitTask = _reset.Task;
+                    waitingForReset = true;
+                }
+                else
+                    return false;
+            }
+
+            long remainingMs = deadline - Environment.TickCount64;
+            if (remainingMs <= 0) break;
+
+            try
+            {
+                var target = waitingForReset ? Task.WhenAny(waitTask, _stoppedSignal.Task) : waitTask;
+                await target.WaitAsync(TimeSpan.FromMilliseconds(remainingMs)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                break;
+            }
         }
-        catch (TimeoutException) { }
 
         lock (_gate) return _pending.Count == 0;
     }
 
     public (int Pending, bool Lost) Stop()
     {
-        PauseDrain();
-        lock (_gate) return (_pending.Count, _health == PersistenceHealthStatus.HistoryIncomplete);
-    }
-
-    private void PauseDrain()
-    {
         Task? drain;
         lock (_gate)
         {
-            _paused = true;
+            _stopped = true;
             drain = _drain;
         }
 
+        _stoppedSignal.TrySetResult();
         drain?.GetAwaiter().GetResult();
+        lock (_gate) return (_pending.Count, _health == PersistenceHealthStatus.HistoryIncomplete);
     }
 
     private void StartDrain()
     {
-        if (!_paused && _drain == null && _pending.Count > 0)
+        if (!_stopped && _reset == null && _drain == null && _pending.Count > 0)
             _drain = Task.Run(DrainAsync);
     }
 
@@ -122,7 +180,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
             UsageSlice slice;
             lock (_gate)
             {
-                if (_paused || _pending.Count == 0)
+                if (_stopped || _reset != null || _pending.Count == 0)
                 {
                     _drain = null;
                     return;

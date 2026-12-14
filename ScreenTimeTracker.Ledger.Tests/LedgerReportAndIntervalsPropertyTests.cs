@@ -15,6 +15,9 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
     private static readonly TimeZoneInfo Berlin = TimeZoneInfo.FindSystemTimeZoneById("Europe/Berlin");
     private static readonly TimeZoneInfo Kolkata = TimeZoneInfo.FindSystemTimeZoneById("Asia/Kolkata");
     private static readonly TimeZoneInfo Chatham = TimeZoneInfo.FindSystemTimeZoneById("Pacific/Chatham");
+    private static readonly TimeZoneInfo Havana = TimeZoneInfo.FindSystemTimeZoneById("America/Havana");
+    private static readonly TimeZoneInfo Santiago = TimeZoneInfo.FindSystemTimeZoneById("America/Santiago");
+    private static readonly TimeZoneInfo Tokyo = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tokyo");
 
     private sealed record OverlayVisit(string Process, int OffsetSeconds, int DurationMs, bool InSaved, bool InPending, bool DuplicatedInPending);
 
@@ -557,6 +560,112 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                     "Hourly chart bins for non-overlapping visits must conserve exact UTC elapsed hours without filling gaps or dropping DST time.");
             },
             trials: 250);
+    }
+
+    private sealed record CrossZoneDstScenario(
+        TimeZoneInfo RecordZone,
+        TimeZoneInfo ViewZone,
+        DateTime LocalDay,
+        (int OffsetMinutes, int DurationMinutes)[] Visits)
+    {
+        public override string ToString() =>
+            $"Record={RecordZone.Id}, View={ViewZone.Id}, Day={LocalDay:yyyy-MM-dd}, Visits=[{string.Join(", ", Visits.Select(v => $"{v.OffsetMinutes}m+{v.DurationMinutes}m"))}]";
+    }
+
+    [TestMethod]
+    public void UsageIntervalsHourlyHours_MidnightDstAndCrossTimeZoneViewing_ConservesElapsedTime()
+    {
+        var recordDays = new (TimeZoneInfo Zone, DateTime Day)[]
+        {
+            (Havana, new DateTime(2026, 3, 7)),     // midnight spring-forward boundary on Mar 8 00:00 -> 01:00
+            (Havana, new DateTime(2026, 3, 8)),     // 23-hour day starting at 01:00
+            (Havana, new DateTime(2026, 11, 1)),    // 25-hour day with repeated 00:00 hour
+            (Santiago, new DateTime(2026, 9, 5)),   // midnight spring-forward boundary on Sep 6 00:00 -> 01:00
+            (Eastern, new DateTime(2026, 12, 10)),  // standard day viewed across time zones
+            (Kolkata, new DateTime(2026, 5, 20)),   // half-hour offset viewed across time zones
+        };
+        var viewZones = new[] { TimeZoneInfo.Utc, Eastern, Havana, Santiago, Kolkata, Tokyo };
+
+        PropertyCheck.ForAll(
+            generate: rng =>
+            {
+                var (recordZone, localDay) = rng.Pick(recordDays);
+                var viewZone = rng.NextBool(0.4) ? recordZone : rng.Pick(viewZones);
+                var dayStart = FirstInstantOfDay(localDay, recordZone);
+                var nextDayStart = FirstInstantOfDay(localDay.AddDays(1), recordZone);
+                int dayMinutes = (int)(nextDayStart - dayStart).TotalMinutes;
+                int maxEndMinute = recordZone.Equals(viewZone) ? dayMinutes : Math.Min(dayMinutes, 24 * 60);
+
+                var visits = new List<(int OffsetMin, int DurMin)>();
+                int count = rng.NextInt(1, 6);
+                int cursor = rng.EdgeOrRange(0, Math.Max(0, maxEndMinute - 15), [0, 30, maxEndMinute - 120, maxEndMinute - 15], 0.5);
+                for (int i = 0; i < count && cursor < maxEndMinute - 1; i++)
+                {
+                    int remaining = maxEndMinute - cursor;
+                    int maxDur = Math.Min(180, remaining);
+                    bool touchDayEnd = i == count - 1 && remaining <= 120 && rng.NextBool(0.5);
+                    int dur = touchDayEnd
+                        ? remaining
+                        : rng.EdgeOrRange(1, maxDur, [1, Math.Min(10, maxDur), Math.Min(30, maxDur), Math.Min(60, maxDur), maxDur], 0.5);
+                    visits.Add((cursor, dur));
+                    int gap = rng.EdgeOrRange(1, 180, [1, 15, 60], 0.4);
+                    cursor += dur + gap;
+                }
+                if (visits.Count == 0)
+                    visits.Add((Math.Max(0, maxEndMinute - 10), Math.Min(10, maxEndMinute)));
+                return new CrossZoneDstScenario(recordZone, viewZone, localDay, [.. visits]);
+            },
+            shrink: s => PropertyShrink.Array(s.Visits, minLength: 1).Select(v => s with { Visits = v }),
+            property: scenario =>
+            {
+                var dayStart = FirstInstantOfDay(scenario.LocalDay, scenario.RecordZone);
+                var records = new List<AppUsageRecord>(scenario.Visits.Length);
+                double expectedTotalHours = 0;
+
+                foreach (var (offsetMin, durMin) in scenario.Visits)
+                {
+                    var start = TimeZoneInfo.ConvertTime(dayStart.AddMinutes(offsetMin), scenario.RecordZone);
+                    var end = TimeZoneInfo.ConvertTime(start.AddMinutes(durMin), scenario.RecordZone);
+                    expectedTotalHours += durMin / 60.0;
+                    records.Add(new AppUsageRecord
+                    {
+                        Id = records.Count + 1,
+                        ProcessName = "fixture-editor",
+                        Date = scenario.LocalDay,
+                        StartTime = start.DateTime,
+                        EndTime = end.DateTime,
+                        CapturedInterval = (start, end),
+                        _accumulatedDuration = TimeSpan.FromMinutes(durMin),
+                    });
+                }
+
+                var bins = UsageIntervals.HourlyHours(records, scenario.ViewZone, scenario.LocalDay.AddDays(2));
+                foreach (var (key, value) in bins)
+                {
+                    Assert.IsGreaterThan(0.0, value, $"Bin {key} must be strictly positive.");
+                    Assert.IsLessThanOrEqualTo(1.0 + 1e-12, value, $"Bin {key} must never exceed 1 hour.");
+                }
+
+                Assert.AreEqual(expectedTotalHours, bins.Values.Sum(), 1e-9,
+                    "Hourly chart bins must conserve elapsed hours across midnight-DST boundaries and cross-timezone views.");
+            },
+            trials: 250);
+
+        static DateTimeOffset FirstInstantOfDay(DateTime localDay, TimeZoneInfo zone)
+        {
+            var probe = new DateTimeOffset(localDay, TimeSpan.Zero).AddHours(-16);
+            long lo = probe.UtcTicks;
+            long hi = probe.AddHours(32).UtcTicks;
+            while (hi - lo > 1)
+            {
+                long mid = lo + (hi - lo) / 2;
+                if (TimeZoneInfo.ConvertTime(new DateTimeOffset(mid, TimeSpan.Zero), zone).Date < localDay.Date)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
+        }
     }
 
     private string CreateTrialDbPath() => Path.Combine(Path.GetDirectoryName(DatabasePath)!, $"prop-{Guid.NewGuid():N}.db");
