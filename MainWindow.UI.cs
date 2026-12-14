@@ -10,6 +10,7 @@ using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using SkiaSharp;
+using Windows.UI;
 using Windows.UI.ViewManagement;
 
 namespace ScreenTimeTracker;
@@ -32,7 +33,7 @@ public sealed partial class MainWindow
     private DateTime _dateLabelsDay;
     private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
     private readonly UISettings _chartColors = new();
-    private ThemeSettings? _chartTheme;
+    private ThemeSettings? _windowTheme;
 
     private int InvalidateUsageView()
     {
@@ -125,32 +126,59 @@ public sealed partial class MainWindow
         }
     }
 
-    private void Chart_Loaded(object sender, RoutedEventArgs args)
+    private void InitializeWindowTheme()
     {
-        ((FrameworkElement)sender).ActualThemeChanged += Chart_ActualThemeChanged;
-        _chartTheme = ThemeSettings.CreateForWindowId(AppWindow.Id);
-        _chartTheme.Changed += ChartThemeChanged;
+        if (_windowTheme is not null) return;
+        _windowTheme = ThemeSettings.CreateForWindowId(AppWindow.Id);
+        _windowTheme.Changed += WindowTheme_Changed;
+        RefreshWindowTheme();
+    }
+
+    private void DisposeWindowTheme()
+    {
+        if (_windowTheme is not { } theme) return;
+        theme.Changed -= WindowTheme_Changed;
+        _windowTheme = null;
+    }
+
+    private void WindowTheme_Changed(ThemeSettings sender, object args) =>
+        DispatcherQueue.TryEnqueue(RefreshWindowTheme);
+
+    private void Window_ActualThemeChanged(FrameworkElement sender, object args) =>
+        RefreshWindowTheme();
+
+    private void RefreshWindowTheme()
+    {
+        RefreshTitleBarColors();
         RefreshChartLabelPaint();
     }
 
-    private void Chart_Unloaded(object sender, RoutedEventArgs args)
+    private void RefreshTitleBarColors()
     {
-        ((FrameworkElement)sender).ActualThemeChanged -= Chart_ActualThemeChanged;
-        if (_chartTheme is { } theme) theme.Changed -= ChartThemeChanged;
-        _chartTheme = null;
+        if (_disposed || _exitCommitted || Content is not FrameworkElement root) return;
+        var titleBar = AppWindow.TitleBar;
+        var palette = TitleBarCaptionPalette.ForTheme(
+            isDark: root.ActualTheme == ElementTheme.Dark,
+            highContrast: _windowTheme?.HighContrast == true);
+
+        titleBar.ButtonForegroundColor = ToWinUiColor(palette.Foreground);
+        titleBar.ButtonHoverForegroundColor = ToWinUiColor(palette.HoverForeground);
+        titleBar.ButtonHoverBackgroundColor = ToWinUiColor(palette.HoverBackground);
+        titleBar.ButtonPressedForegroundColor = ToWinUiColor(palette.PressedForeground);
+        titleBar.ButtonPressedBackgroundColor = ToWinUiColor(palette.PressedBackground);
+        titleBar.ButtonInactiveForegroundColor = ToWinUiColor(palette.InactiveForeground);
     }
 
-    private void ChartThemeChanged(ThemeSettings sender, object args) =>
-        DispatcherQueue.TryEnqueue(RefreshChartLabelPaint);
+    private static Color? ToWinUiColor(CaptionColor? color) =>
+        color is { } value ? Color.FromArgb(value.A, value.R, value.G, value.B) : null;
 
-    private void Chart_ActualThemeChanged(FrameworkElement sender, object args) =>
-        RefreshChartLabelPaint();
+    private void Chart_Loaded(object sender, RoutedEventArgs args) => RefreshChartLabelPaint();
 
     private void RefreshChartLabelPaint()
     {
-        if (_disposed || UsageChartLive is not { IsLoaded: true, XAxes: { } xAxes, YAxes: { } yAxes }) return;
+        if (_disposed || _exitCommitted || UsageChartLive is not { IsLoaded: true, XAxes: { } xAxes, YAxes: { } yAxes }) return;
         var ink = UsageChartLive.ActualTheme == ElementTheme.Dark ? SKColors.White : SKColors.Black;
-        if (_chartTheme?.HighContrast == true)
+        if (_windowTheme?.HighContrast == true)
         {
             var color = _chartColors.UIElementColor(UIElementType.WindowText);
             ink = new SKColor(color.R, color.G, color.B);
