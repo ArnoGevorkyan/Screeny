@@ -94,8 +94,10 @@ try {
         $createdProfile = $true
         if ($step -eq 'tracking') {
             & $probe @probeArgs
+            $probeExit = $LASTEXITCODE
         } elseif ($step -eq 'zone') {
             & $probe @probeArgs zone
+            $probeExit = $LASTEXITCODE
         } else {
             $utc = [datetime]::UtcNow
             $elapsed = [Diagnostics.Stopwatch]::StartNew()
@@ -116,10 +118,9 @@ try {
                 if ($drift -gt 3) { throw "Clock restore missed by $drift seconds." }
                 Write-Host "RESTORE stepMinutes=$step driftSeconds=$drift"
             }
-            $LASTEXITCODE = $probeExit
         }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "STOP stage=$stage expected=probe-exit-0 found=$LASTEXITCODE"
+        if ($probeExit -ne 0) {
+            Write-Host "STOP stage=$stage expected=probe-exit-0 found=$probeExit"
             $failed = $true
         }
         if (Get-Process Screeny, TrackerSmokeA, TrackerSmokeB -ErrorAction SilentlyContinue) {
