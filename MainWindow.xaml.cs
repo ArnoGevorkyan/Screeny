@@ -87,6 +87,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly DatePickerPopup _datePickerPopup;
     private readonly DispatcherTimer _updateTimer;
     private readonly IntPtr _hWnd;
+    private readonly Action? _onExitCommitted;
 
     private TrayIconHelper? _trayIconHelper;
     private WndProcDelegate? _newWndProcDelegate;
@@ -110,8 +111,9 @@ public sealed partial class MainWindow : Window, IDisposable
         LiveCharts.Configure(config => config.AddSkiaSharp().AddDefaultMappers());
     }
 
-    public MainWindow()
+    public MainWindow(Action? onExitCommitted = null)
     {
+        _onExitCommitted = onExitCommitted;
         InitializeComponent();
 
         if (Content is FrameworkElement root)
@@ -461,6 +463,16 @@ public sealed partial class MainWindow : Window, IDisposable
         UpdateDashboardVisibility();
     }
 
+    internal bool TryShowFromRelaunch()
+    {
+        if (_disposed || _exitCommitted ||
+            (_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.SessionEnding)) != 0)
+            return false;
+
+        ShowFromRelaunch();
+        return true;
+    }
+
     private void TrayIcon_ShowClicked(object? sender, EventArgs e)
     {
         DispatcherQueue?.TryEnqueue(() =>
@@ -495,6 +507,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 }
 
                 _exitCommitted = true;
+                _onExitCommitted?.Invoke();
                 Dispose();
                 Application.Current.Exit();
             }
@@ -540,7 +553,7 @@ public sealed partial class MainWindow : Window, IDisposable
             string message;
             try
             {
-                bool ok;
+                bool ok = false;
                 try
                 {
                     SetTrackingPauseReason(TrackingPauseReason.Resetting, true);
@@ -556,6 +569,9 @@ public sealed partial class MainWindow : Window, IDisposable
                 finally
                 {
                     SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
+                    if (!ok && !_disposed && !_viewModel.IsTracking &&
+                        (_historicalReport.IsDirty || _terminalReportSlices.Count > 0))
+                        DoChartRefresh();
                 }
 
                 title = ok ? "Current usage history deleted" : "Deletion failed";
@@ -620,6 +636,8 @@ public sealed partial class MainWindow : Window, IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        _exitCommitted = true;
+        _onExitCommitted?.Invoke();
 
         _trayIconHelper?.Dispose();
         UnregisterPowerNotification(ref _hConsoleDisplayState, "display state");
