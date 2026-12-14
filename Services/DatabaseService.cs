@@ -2154,7 +2154,7 @@ namespace ScreenTimeTracker.Services
             int rowsStepped = 0;
             bool failed = false;
 
-            using var dailyAcc = new ChartHelper.DailyIntervalAccumulator();
+            using var dailyAcc = new UsageIntervalEngine.DailyIntervalAccumulator();
             _dayScratch.Clear();
 
             long rangeStartTicks = missStart.Date.Ticks;
@@ -2358,8 +2358,8 @@ namespace ScreenTimeTracker.Services
             int rowsStepped = 0;
             bool failed = false;
 
-            using var dailyAcc = new ChartHelper.DailyIntervalAccumulator();
-            var hourlyAcc = hourlyZone != null ? new ChartHelper.HourlyIntervalAccumulator(hourlyZone) : default;
+            using var dailyAcc = new UsageIntervalEngine.DailyIntervalAccumulator();
+            var hourlyAcc = hourlyZone != null ? new UsageIntervalEngine.HourlyIntervalAccumulator(hourlyZone) : default;
             _dayScratch.Clear();
 
             long dayActiveTicks = 0;
@@ -3095,7 +3095,7 @@ namespace ScreenTimeTracker.Services
                         activeTicks = Math.Min(dur.Ticks, TimeSpan.TicksPerDay);
                         if (zone != null)
                         {
-                            using var acc = new ChartHelper.HourlyIntervalAccumulator(zone);
+                            using var acc = new UsageIntervalEngine.HourlyIntervalAccumulator(zone);
                             if (open.CapturedInterval is { } cap) acc.AddCaptured(cap.Start, cap.End);
                             else acc.AddWall(open.StartTime.Ticks, effectiveEnd.Ticks);
                             hourlyHours = acc.Finish(out hasHourlySlot);
