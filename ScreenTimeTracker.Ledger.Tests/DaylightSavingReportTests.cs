@@ -93,6 +93,140 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         Assert.AreEqual(10, plotted[(3, false)] * 60, 0.0001);
     }
 
+    [TestMethod]
+    [DataRow("America/Havana", 2026, 3, 7)]
+    [DataRow("America/Santiago", 2026, 9, 5)]
+    public void HourlyReport_MidnightDstSpringForward_BinsFinalizedSliceBeforeJump(
+        string zoneId, int year, int month, int dayOfMonth)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        var day = new DateTime(year, month, dayOfMonth);
+        var end = FirstInstantOfDay(day.AddDays(1), zone);
+        var start = TimeZoneInfo.ConvertTime(end.AddMinutes(-10), zone);
+        Assert.AreEqual(day, start.Date);
+        Assert.IsGreaterThan(TimeSpan.Zero, end.TimeOfDay, "Expected midnight spring-forward jump on Day+1.");
+        if (zoneId == "America/Havana")
+            Assert.AreEqual(TimeSpan.FromHours(1), end.TimeOfDay);
+
+        var slice = MakeSlice(start, end);
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
+        var rows = db.GetRawRecordsForDateRange(day, day);
+        var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
+        Assert.AreEqual(TimeSpan.FromMinutes(10), report.Total);
+
+        var inZone = UsageIntervals.HourlyHours(report.ActiveVisits, zone, day.AddDays(1));
+        Assert.HasCount(1, inZone);
+        Assert.AreEqual(10, inZone[(23, false)] * 60, 0.0001);
+
+        var inUtc = UsageIntervals.HourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
+        Assert.AreEqual(10, inUtc.Values.Sum() * 60, 0.0001);
+    }
+
+    [TestMethod]
+    public void HourlyReport_MidnightDstFallBack_SeparatesFirstAndRepeatedMidnightHour()
+    {
+        var midnightDst = TimeZoneInfo.CreateCustomTimeZone(
+            "Fixture-Midnight-DST",
+            TimeSpan.FromHours(-5),
+            "Fixture-Midnight-DST",
+            "Fixture-Midnight-DST",
+            "Fixture-Midnight-DST",
+            [
+                TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(
+                    new DateTime(2026, 1, 1),
+                    new DateTime(2026, 12, 31),
+                    TimeSpan.FromHours(1),
+                    TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 0, 0, 0), 3, 8),
+                    TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 1, 0, 0), 11, 1))
+            ]);
+        var start = new DateTimeOffset(2026, 11, 1, 0, 50, 0, TimeSpan.FromHours(-4));
+        var end = new DateTimeOffset(2026, 11, 1, 0, 10, 0, TimeSpan.FromHours(-5));
+        var day = start.Date;
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(start, end)));
+        var rows = db.GetRawRecordsForDateRange(day, day);
+        var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
+        var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, midnightDst, day.AddDays(1));
+
+        Assert.HasCount(2, plotted);
+        Assert.AreEqual(10, plotted[(0, false)] * 60, 0.0001);
+        Assert.AreEqual(10, plotted[(0, true)] * 60, 0.0001);
+    }
+
+    [TestMethod]
+    public void HourlyReport_CrossTimeZoneViewing_BinsSliceCrossingViewerMidnight()
+    {
+        var start = new DateTimeOffset(2026, 12, 10, 18, 0, 0, TimeSpan.FromHours(-5));
+        var end = new DateTimeOffset(2026, 12, 10, 20, 0, 0, TimeSpan.FromHours(-5));
+        var overlapStart = new DateTimeOffset(2026, 12, 10, 19, 15, 0, TimeSpan.FromHours(-5));
+        var overlapEnd = new DateTimeOffset(2026, 12, 10, 20, 30, 0, TimeSpan.FromHours(-5));
+        var day = start.Date;
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(start, end)));
+        var rows = db.GetRawRecordsForDateRange(day, day);
+        var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
+        Assert.AreEqual(TimeSpan.FromHours(2), report.Total);
+
+        var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
+        Assert.HasCount(2, plotted);
+        Assert.AreEqual(1.0, plotted[(23, false)], 0.0001);
+        Assert.AreEqual(1.0, plotted[(0, false)], 0.0001);
+
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(overlapStart, overlapEnd)));
+        var mergedReport = DashboardUsage.Calculate(db.GetRawRecordsForDateRange(day, day), day, day, day.AddDays(1));
+        var merged = UsageIntervals.HourlyHours(mergedReport.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
+        Assert.HasCount(3, merged);
+        Assert.AreEqual(1.0, merged[(23, false)], 0.0001);
+        Assert.AreEqual(1.0, merged[(0, false)], 0.0001);
+        Assert.AreEqual(0.5, merged[(1, false)], 0.0001);
+    }
+
+    [TestMethod]
+    [DataRow("America/Havana", "2026-03-07T23:50:00-05:00", "2026-03-08T01:05:00-04:00")]
+    [DataRow("America/New_York", "2026-03-08T00:00:00-05:00", "2026-03-09T01:00:00-04:00")]
+    [DataRow("UTC", "2026-05-20T01:00:00+00:00", "2026-05-21T04:00:00+00:00")]
+    [DataRow("America/New_York", "2026-05-20T01:00:00+00:00", "2026-05-21T04:00:00+00:00")]
+    [DataRow("UTC", "2026-05-20T10:00:00+00:00", "2026-05-20T10:00:00+00:00")]
+    public void HourlyReport_MultiDayOrNonPositiveCapturedInterval_RemainsExcluded(
+        string zoneId, string fromText, string untilText)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
+        var start = DateTimeOffset.Parse(fromText, CultureInfo.InvariantCulture);
+        var end = DateTimeOffset.Parse(untilText, CultureInfo.InvariantCulture);
+        var record = new AppUsageRecord
+        {
+            Id = 1,
+            ProcessName = "fixture-editor",
+            Date = start.Date,
+            StartTime = start.DateTime,
+            EndTime = end.DateTime,
+            CapturedInterval = (start, end),
+            _accumulatedDuration = end > start ? end - start : TimeSpan.Zero
+        };
+
+        var plotted = UsageIntervals.HourlyHours([record], zone, start.Date.AddDays(2));
+        Assert.IsEmpty(plotted);
+    }
+
+    private static DateTimeOffset FirstInstantOfDay(DateTime localDay, TimeZoneInfo zone)
+    {
+        var probe = new DateTimeOffset(localDay, TimeSpan.Zero).AddHours(-16);
+        long lo = probe.UtcTicks;
+        long hi = probe.AddHours(32).UtcTicks;
+        while (hi - lo > 1)
+        {
+            long mid = lo + (hi - lo) / 2;
+            if (TimeZoneInfo.ConvertTime(new DateTimeOffset(mid, TimeSpan.Zero), zone).Date < localDay.Date)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
+    }
+
     private static UsageSlice MakeSlice(DateTimeOffset from, DateTimeOffset until)
     {
         Assert.IsTrue(UsageSlice.TryCreate("fixture-editor", "Fixture editor", "", from, until, until - from, out var slice));

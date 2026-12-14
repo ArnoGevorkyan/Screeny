@@ -125,4 +125,28 @@ public sealed class DaylightSavingCaptureTests : LedgerFixture
         Assert.AreEqual(TimeSpan.FromMinutes(10), slices[0].Duration);
         Assert.AreEqual(end - start, slices[0].Duration + slices[1].Duration);
     }
+
+    [TestMethod]
+    public void StopTracking_MidnightDstSpringForward_SplitsAtFirstInstantOfNextDay()
+    {
+        var havana = TimeZoneInfo.FindSystemTimeZoneById("America/Havana");
+        var start = new DateTimeOffset(2026, 3, 7, 23, 50, 0, TimeSpan.FromHours(-5));
+        var now = start;
+        using var tracker = new WindowTrackingService { ClockForTest = () => new(now, now - start, havana) };
+        var slices = new List<UsageSlice>();
+        tracker.UsageSliceFinalized += (_, slice) => slices.Add(slice);
+
+        tracker.StartTracking();
+        tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Fixture document");
+        now = TimeZoneInfo.ConvertTime(start.AddMinutes(15), havana);
+        tracker.StopTracking();
+
+        Assert.HasCount(2, slices);
+        Assert.AreEqual(new DateTime(2026, 3, 7), slices[0].Date);
+        Assert.AreEqual(new DateTimeOffset(2026, 3, 8, 1, 0, 0, TimeSpan.FromHours(-4)), slices[0].EndTime);
+        Assert.AreEqual(TimeSpan.FromMinutes(10), slices[0].Duration);
+        Assert.AreEqual(new DateTime(2026, 3, 8), slices[1].Date);
+        Assert.AreEqual(slices[0].EndTime, slices[1].StartTime);
+        Assert.AreEqual(TimeSpan.FromMinutes(5), slices[1].Duration);
+    }
 }

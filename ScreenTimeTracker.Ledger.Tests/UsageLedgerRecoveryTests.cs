@@ -4,6 +4,7 @@ using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using SQLitePCL;
 using ScreenTimeTracker.Tests;
+using System.Diagnostics;
 using System.Threading.Channels;
 
 namespace ScreenTimeTracker.Ledger.Tests;
@@ -333,6 +334,228 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
         Assert.AreEqual(tenMinutes, range.Single().Duration);
         Assert.IsFalse(range.Single().IsFocused);
         CollectionAssert.AreEqual(stored, ReadRows());
+    }
+
+    [TestMethod]
+    public async Task Reset_StoppedWhileBlocked_WaitsForDrainDuringResetAndNeverRestartsAfterStop()
+    {
+        var db = OpenDatabase();
+        var healthEvents = 0;
+        var writer = new UsageSliceWriter(db, (_, _, _) => Interlocked.Increment(ref healthEvents));
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-seed", Start, 10)));
+        InstallDeleteAbortTrigger(DatabasePath);
+
+        using var blocker = OpenWriteLock(DatabasePath, out var lockTx);
+        try
+        {
+            var resetTask = StartResetAsync(writer);
+            await Task.Delay(150);
+
+            writer.Enqueue(CreateSlice("fixture-after-reset-start", Start.AddMinutes(1), 60));
+
+            var sw = Stopwatch.StartNew();
+            bool drained = await writer.WaitForDrainAsync();
+            sw.Stop();
+            Assert.IsFalse(drained);
+            Assert.IsGreaterThanOrEqualTo(2500L, sw.ElapsedMilliseconds,
+                $"WaitForDrainAsync must wait across a paused Reset instead of returning in {sw.ElapsedMilliseconds}ms.");
+
+            var (unsavedAtStop, _) = writer.Stop();
+            Assert.AreEqual(1, unsavedAtStop);
+            db.Dispose();
+
+            lockTx.Rollback();
+            blocker.Close();
+
+            bool resetOk = await resetTask.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsFalse(resetOk);
+            await Task.Delay(300);
+
+            Assert.HasCount(1, writer.SnapshotPending(Start.Date, Start.Date),
+                "DrainAsync must not restart after Stop() and DatabaseService.Dispose().");
+            Assert.AreEqual(0, Volatile.Read(ref healthEvents),
+                "Stopped writer must not emit post-stop health callbacks.");
+            Assert.HasCount(1, ReadRows(), "Stopped writer must not write queued slices after Stop().");
+        }
+        finally
+        {
+            lockTx.Dispose();
+            writer.Stop();
+            db.Dispose();
+        }
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task WaitForDrainAsync_ResetCompletesWithinTimeout_WaitsForResetAndSubsequentDrain(bool resetSucceeds)
+    {
+        using var db = OpenDatabase();
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-seed", Start, 10)));
+        if (!resetSucceeds)
+            InstallDeleteAbortTrigger(DatabasePath);
+
+        using var blocker = OpenWriteLock(DatabasePath, out var lockTx);
+        try
+        {
+            var resetTask = StartResetAsync(writer);
+            await Task.Delay(150);
+
+            var queued = CreateSlice("fixture-during-reset", Start.AddMinutes(1), 25);
+            writer.Enqueue(queued);
+
+            var waitTask = writer.WaitForDrainAsync();
+            await Task.Delay(200);
+            Assert.IsFalse(waitTask.IsCompleted, "WaitForDrainAsync must stay pending while Reset holds the pause.");
+
+            lockTx.Rollback();
+            blocker.Close();
+
+            Assert.AreEqual(resetSucceeds, await resetTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsTrue(await waitTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsEmpty(writer.SnapshotPending(Start.Date, Start.Date));
+
+            var rows = ReadRows();
+            if (resetSucceeds)
+            {
+                Assert.IsEmpty(rows);
+            }
+            else
+            {
+                Assert.HasCount(2, rows);
+                Assert.AreEqual(VisitFields(queued), rows[1].Visit);
+            }
+        }
+        finally
+        {
+            lockTx.Dispose();
+            writer.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task Stop_DuringBlockedReset_WakesWaitForDrainAndBlocksLaterResetAndEnqueue()
+    {
+        using var db = OpenDatabase();
+        var healthEvents = 0;
+        var writer = new UsageSliceWriter(db, (_, _, _) => Interlocked.Increment(ref healthEvents));
+        var seed = CreateSlice("fixture-seed", Start, 10);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(seed));
+        InstallDeleteAbortTrigger(DatabasePath);
+
+        using var blocker = OpenWriteLock(DatabasePath, out var lockTx);
+        try
+        {
+            var resetTask = StartResetAsync(writer);
+            await Task.Delay(150);
+
+            writer.Enqueue(CreateSlice("fixture-queued", Start.AddMinutes(1), 15));
+            var waitTask = writer.WaitForDrainAsync();
+            await Task.Delay(150);
+
+            var sw = Stopwatch.StartNew();
+            var firstStop = writer.Stop();
+            bool drained = await waitTask.WaitAsync(TimeSpan.FromSeconds(2));
+            sw.Stop();
+
+            Assert.AreEqual((1, false), firstStop);
+            Assert.IsFalse(drained);
+            Assert.IsLessThan(1500L, sw.ElapsedMilliseconds, "Stop() should wake WaitForDrainAsync promptly.");
+            Assert.AreEqual(firstStop, writer.Stop(), "Stop() must be idempotent.");
+            Assert.IsFalse(writer.Reset(), "Reset() after Stop() must refuse without wiping.");
+
+            writer.Enqueue(CreateSlice("fixture-after-stop", Start.AddMinutes(2), 15));
+            Assert.HasCount(1, writer.SnapshotPending(Start.Date, Start.Date));
+
+            lockTx.Rollback();
+            blocker.Close();
+            Assert.IsFalse(await resetTask.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(0, Volatile.Read(ref healthEvents));
+            Assert.HasCount(1, ReadRows());
+        }
+        finally
+        {
+            lockTx.Dispose();
+            writer.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task Reset_ConcurrentCalls_SerializeWithoutDeadlockAndResumeDraining()
+    {
+        using var db = OpenDatabase();
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(CreateSlice("fixture-seed", Start, 10)));
+
+        using var blocker = OpenWriteLock(DatabasePath, out var lockTx);
+        try
+        {
+            var firstReset = StartResetAsync(writer);
+            await Task.Delay(150);
+            var secondReset = StartResetAsync(writer);
+            await Task.Delay(100);
+
+            lockTx.Rollback();
+            blocker.Close();
+
+            Assert.IsTrue(await firstReset.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsTrue(await secondReset.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.IsEmpty(ReadRows());
+
+            var after = CreateSlice("fixture-after-concurrent-reset", Start.AddMinutes(3), 20);
+            writer.Enqueue(after);
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+            Assert.HasCount(1, ReadRows());
+            Assert.AreEqual(VisitFields(after), ReadRows()[0].Visit);
+        }
+        finally
+        {
+            lockTx.Dispose();
+            writer.Stop();
+        }
+    }
+
+    private static Task<bool> StartResetAsync(UsageSliceWriter writer)
+    {
+        using var started = new ManualResetEventSlim();
+        var task = Task.Run(() =>
+        {
+            started.Set();
+            return writer.Reset();
+        });
+        started.Wait();
+        return task;
+    }
+
+    private static SqliteConnection OpenWriteLock(string dbPath, out SqliteTransaction transaction)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        connection.Open();
+        transaction = connection.BeginTransaction(deferred: false);
+        return connection;
+    }
+
+    private static void InstallDeleteAbortTrigger(string dbPath)
+    {
+        using var control = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Mode = SqliteOpenMode.ReadWrite,
+            Pooling = false
+        }.ToString());
+        control.Open();
+        using var cmd = control.CreateCommand();
+        cmd.CommandText = """
+            CREATE TRIGGER abort_reset_delete BEFORE DELETE ON app_usage
+            BEGIN SELECT RAISE(ABORT, 'fixture reset failure'); END;
+            """;
+        cmd.ExecuteNonQuery();
     }
 
     private static int ReadOnly(string connectionString)

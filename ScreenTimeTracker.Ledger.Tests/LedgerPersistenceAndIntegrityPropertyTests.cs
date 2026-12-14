@@ -605,6 +605,157 @@ public sealed class LedgerPersistenceAndIntegrityPropertyTests : LedgerFixture
         }
     }
 
+    private sealed record ResetLifecycleSpec(
+        int InitialSlices,
+        int SlicesDuringReset,
+        bool FailReset,
+        bool StopBeforeUnlock,
+        bool SecondConcurrentReset);
+
+    [TestMethod]
+    public async Task UsageSliceWriter_ConcurrentResetWaitAndStop_NeverWritesAfterStopOrDeadlocks()
+    {
+        await PropertyCheck.ForAllAsync(
+            generate: rng => new ResetLifecycleSpec(
+                InitialSlices: rng.NextInt(1, 4),
+                SlicesDuringReset: rng.NextInt(1, 4),
+                FailReset: rng.NextBool(0.5),
+                StopBeforeUnlock: rng.NextBool(0.5),
+                SecondConcurrentReset: rng.NextBool(0.35)),
+            property: async spec =>
+            {
+                string dbPath = CreateTrialDbPath();
+                try
+                {
+                    var db = OpenDatabaseAt(dbPath);
+                    int postStopHealthEvents = 0;
+                    int stoppedFlag = 0;
+                    var writer = new UsageSliceWriter(db, (_, _, _) =>
+                    {
+                        if (Volatile.Read(ref stoppedFlag) != 0)
+                            Interlocked.Increment(ref postStopHealthEvents);
+                    });
+
+                    for (int i = 0; i < spec.InitialSlices; i++)
+                        Assert.AreEqual(PersistenceResult.Saved,
+                            db.SaveSliceWithResult(CreateSlice($"fixture-init-{i}", Start.AddMinutes(i), 10 + i)));
+
+                    if (spec.FailReset)
+                    {
+                        using var control = new SqliteConnection(new SqliteConnectionStringBuilder
+                        {
+                            DataSource = dbPath,
+                            Mode = SqliteOpenMode.ReadWrite,
+                            Pooling = false
+                        }.ToString());
+                        control.Open();
+                        using var cmd = control.CreateCommand();
+                        cmd.CommandText = """
+                            CREATE TRIGGER abort_prop_delete BEFORE DELETE ON app_usage
+                            BEGIN SELECT RAISE(ABORT, 'fixture prop reset failure'); END;
+                            """;
+                        cmd.ExecuteNonQuery();
+                    }
+
+                    SqliteConnection? locker = null;
+                    SqliteTransaction? lockTx = null;
+                    try
+                    {
+                        locker = new SqliteConnection(new SqliteConnectionStringBuilder
+                        {
+                            DataSource = dbPath,
+                            Mode = SqliteOpenMode.ReadWrite,
+                            Pooling = false
+                        }.ToString());
+                        locker.Open();
+                        lockTx = locker.BeginTransaction(deferred: false);
+
+                        using var reset1Started = new ManualResetEventSlim();
+                        var reset1 = Task.Run(() => { reset1Started.Set(); return writer.Reset(); });
+                        reset1Started.Wait();
+                        await Task.Delay(100);
+                        Task<bool>? reset2 = null;
+                        if (spec.SecondConcurrentReset)
+                        {
+                            using var reset2Started = new ManualResetEventSlim();
+                            reset2 = Task.Run(() => { reset2Started.Set(); return writer.Reset(); });
+                            reset2Started.Wait();
+                        }
+
+                        for (int i = 0; i < spec.SlicesDuringReset; i++)
+                            writer.Enqueue(CreateSlice($"fixture-during-{i}", Start.AddMinutes(20 + i), 12 + i));
+
+                        var waitTask = writer.WaitForDrainAsync();
+                        await Task.Delay(80);
+                        Assert.IsFalse(waitTask.IsCompleted, "WaitForDrainAsync must not return immediately during a paused Reset.");
+
+                        if (spec.StopBeforeUnlock)
+                        {
+                            var (pendingAtStop, _) = writer.Stop();
+                            Volatile.Write(ref stoppedFlag, 1);
+                            Assert.AreEqual(spec.SlicesDuringReset, pendingAtStop);
+                            Assert.IsFalse(await waitTask.WaitAsync(TimeSpan.FromSeconds(2)));
+                            if (reset2 != null)
+                                Assert.IsFalse(await reset2.WaitAsync(TimeSpan.FromSeconds(2)),
+                                    "Queued second Reset must wake immediately and return false after Stop().");
+                            db.Dispose();
+
+                            lockTx.Rollback();
+                            lockTx.Dispose();
+                            lockTx = null;
+                            locker.Close();
+                            locker.Dispose();
+                            locker = null;
+                            bool r1 = await reset1.WaitAsync(TimeSpan.FromSeconds(5));
+                            if (spec.FailReset) Assert.IsFalse(r1);
+
+                            await Task.Delay(150);
+                            Assert.AreEqual(0, Volatile.Read(ref postStopHealthEvents),
+                                "No health callback may fire after Stop().");
+                            if (!r1)
+                            {
+                                Assert.HasCount(spec.SlicesDuringReset, writer.SnapshotPending(Start.Date, Start.Date),
+                                    "Stopped writer must never restart draining after a failed Reset.");
+                            }
+                        }
+                        else
+                        {
+                            lockTx.Rollback();
+                            lockTx.Dispose();
+                            lockTx = null;
+                            locker.Close();
+                            locker.Dispose();
+                            locker = null;
+
+                            Assert.AreEqual(!spec.FailReset, await reset1.WaitAsync(TimeSpan.FromSeconds(5)));
+                            if (reset2 != null)
+                                Assert.AreEqual(!spec.FailReset, await reset2.WaitAsync(TimeSpan.FromSeconds(5)));
+
+                            Assert.IsTrue(await waitTask.WaitAsync(TimeSpan.FromSeconds(5)),
+                                "WaitForDrainAsync must wait across Reset and drain remaining slices.");
+                            Assert.IsEmpty(writer.SnapshotPending(Start.Date, Start.Date));
+
+                            var rows = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
+                            int expectedRows = spec.FailReset ? spec.InitialSlices + spec.SlicesDuringReset : 0;
+                            Assert.HasCount(expectedRows, rows);
+                        }
+                    }
+                    finally
+                    {
+                        lockTx?.Dispose();
+                        locker?.Dispose();
+                        writer.Stop();
+                        db.Dispose();
+                    }
+                }
+                finally
+                {
+                    CleanupTrialDb(dbPath);
+                }
+            },
+            trials: 12);
+    }
+
     private string CreateTrialDbPath() => Path.Combine(Path.GetDirectoryName(DatabasePath)!, $"prop-{Guid.NewGuid():N}.db");
 
     private static DatabaseService OpenDatabaseAt(string path)
