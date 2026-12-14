@@ -648,6 +648,15 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
 
                 Assert.AreEqual(expectedTotalHours, bins.Values.Sum(), 1e-9,
                     "Hourly chart bins must conserve elapsed hours across midnight-DST boundaries and cross-timezone views.");
+
+                var chartHours = ChartHelper.CalculateHourlyHours(records, scenario.ViewZone, scenario.LocalDay.AddDays(2), out var hasSlot);
+                for (int idx = 0; idx < 48; idx++)
+                {
+                    var key = (idx >> 1, (idx & 1) == 1);
+                    bool expectedPresent = bins.TryGetValue(key, out double expectedBin);
+                    Assert.AreEqual(expectedPresent, hasSlot[idx], $"ChartHelper presence mismatch at slot {key}.");
+                    Assert.AreEqual(expectedPresent ? expectedBin : 0.0, chartHours[idx], 1e-12, $"ChartHelper hours mismatch at slot {key}.");
+                }
             },
             trials: 250);
 
@@ -665,6 +674,156 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                     hi = mid;
             }
             return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
+        }
+    }
+
+    private sealed record DailyChartVisit(int DayOffset, int OffsetMinutes, int DurationMinutes, bool Captured);
+
+    private sealed record DailyChartScenario(
+        TimeZoneInfo SourceZone,
+        TimeZoneInfo ViewerZone,
+        DateTime RangeStart,
+        int Days,
+        DailyChartVisit[] Visits,
+        ulong ShuffleSeed)
+    {
+        public override string ToString() =>
+            $"Source={SourceZone.Id}, Viewer={ViewerZone.Id}, Start={RangeStart:yyyy-MM-dd}+{Days}d, Visits={Visits.Length}";
+    }
+
+    [TestMethod]
+    public void ChartHelperDailyHours_ConservesUtcMergedHoursAcrossDstViewerZonesAndShuffles()
+    {
+        var rangeConfigs = new (TimeZoneInfo Zone, DateTime RangeStart, int Days)[]
+        {
+            (Eastern, new DateTime(2026, 3, 7), 3),   // includes US spring-forward
+            (Eastern, new DateTime(2026, 10, 31), 3), // includes US fall-back
+            (Eastern, new DateTime(2026, 6, 14), 3),  // normal summer days
+            (Berlin, new DateTime(2026, 3, 28), 3),   // includes EU spring-forward
+            (Berlin, new DateTime(2026, 10, 24), 3),  // includes EU fall-back
+            (Kolkata, new DateTime(2026, 5, 19), 3),  // +05:30 fixed offset
+            (Chatham, new DateTime(2026, 4, 4), 3),   // +13:45 -> +12:45 fall-back
+        };
+        var viewerZones = new[] { TimeZoneInfo.Utc, Eastern, Berlin, Kolkata, Chatham };
+
+        PropertyCheck.ForAll(
+            generate: rng =>
+            {
+                var (sourceZone, rangeStart, days) = rng.Pick(rangeConfigs);
+                var viewerZone = rng.Pick(viewerZones);
+                int count = rng.NextInt(1, 18);
+                var visits = new DailyChartVisit[count];
+                for (int i = 0; i < count; i++)
+                {
+                    int dayOffset = rng.NextInt(0, days - 1);
+                    var localDay = rangeStart.AddDays(dayOffset);
+                    var dayStart = new DateTimeOffset(localDay, sourceZone.GetUtcOffset(localDay));
+                    var nextDayStart = new DateTimeOffset(localDay.AddDays(1), sourceZone.GetUtcOffset(localDay.AddDays(1)));
+                    int dayMinutes = (int)(nextDayStart - dayStart).TotalMinutes;
+
+                    // Concentrate samples around DST transition hours (0..240m) as well as across the full day.
+                    int offsetMin = rng.EdgeOrRange(0, dayMinutes - 2, [0, 50, 60, 70, 90, 110, 120, 130, 170, 180, dayMinutes - 30], 0.5);
+                    int maxDur = Math.Min(180, dayMinutes - offsetMin);
+                    int durMin = rng.EdgeOrRange(1, maxDur, [1, 10, 20, 45, 60, Math.Min(120, maxDur)], 0.5);
+                    bool captured = rng.NextBool(0.85);
+                    visits[i] = new DailyChartVisit(dayOffset, offsetMin, durMin, captured);
+                }
+                return new DailyChartScenario(sourceZone, viewerZone, rangeStart, days, visits, rng.NextUInt64());
+            },
+            shrink: s => PropertyShrink.Array(s.Visits, minLength: 1).Select(v => s with { Visits = v }),
+            property: scenario =>
+            {
+                var records = new List<AppUsageRecord>(scenario.Visits.Length);
+                var expectedCaptured = Enumerable.Range(0, scenario.Days).Select(_ => new List<(long Start, long End)>()).ToArray();
+                var expectedWall = Enumerable.Range(0, scenario.Days).Select(_ => new List<(long Start, long End)>()).ToArray();
+
+                foreach (var v in scenario.Visits)
+                {
+                    var localDay = scenario.RangeStart.AddDays(v.DayOffset);
+                    var dayStart = new DateTimeOffset(localDay, scenario.SourceZone.GetUtcOffset(localDay));
+                    var start = TimeZoneInfo.ConvertTime(dayStart.AddMinutes(v.OffsetMinutes), scenario.SourceZone);
+                    var end = TimeZoneInfo.ConvertTime(start.AddMinutes(v.DurationMinutes), scenario.SourceZone);
+                    var dur = TimeSpan.FromMinutes(v.DurationMinutes);
+
+                    if (v.Captured)
+                    {
+                        var viewedStart = TimeZoneInfo.ConvertTime(start, scenario.ViewerZone);
+                        var viewedEnd = TimeZoneInfo.ConvertTime(end, scenario.ViewerZone);
+                        records.Add(new AppUsageRecord
+                        {
+                            Id = records.Count + 1,
+                            ProcessName = "fixture-editor",
+                            Date = localDay,
+                            StartTime = viewedStart.DateTime,
+                            EndTime = viewedEnd.DateTime,
+                            CapturedInterval = (start, end),
+                            _accumulatedDuration = dur
+                        });
+                        expectedCaptured[v.DayOffset].Add((start.UtcTicks, end.UtcTicks));
+                    }
+                    else
+                    {
+                        records.Add(new AppUsageRecord
+                        {
+                            Id = records.Count + 1,
+                            ProcessName = "fixture-editor",
+                            Date = localDay,
+                            StartTime = start.DateTime,
+                            EndTime = end.DateTime,
+                            CapturedInterval = null,
+                            _accumulatedDuration = dur
+                        });
+                        expectedWall[v.DayOffset].Add((start.DateTime.Ticks, start.DateTime.Ticks + dur.Ticks));
+                    }
+                }
+
+                var expected = new double[scenario.Days];
+                for (int d = 0; d < scenario.Days; d++)
+                {
+                    long ticks = ReferenceMergeTicks(expectedCaptured[d]) + ReferenceMergeTicks(expectedWall[d]);
+                    expected[d] = Math.Min(24.0, ticks / (double)TimeSpan.TicksPerHour);
+                }
+
+                var now = scenario.RangeStart.AddDays(scenario.Days + 1);
+                var fromList = ChartHelper.CalculateDailyHours(records, scenario.RangeStart, scenario.Days, now);
+                var fromArray = ChartHelper.CalculateDailyHours(records.ToArray(), scenario.RangeStart, scenario.Days, now);
+                var fromEnumerable = ChartHelper.CalculateDailyHours(records.Select(r => r), scenario.RangeStart, scenario.Days, now);
+
+                var shuffled = records.ToList();
+                new PropertyRandom(scenario.ShuffleSeed).Shuffle(shuffled);
+                var fromShuffled = ChartHelper.CalculateDailyHours(shuffled, scenario.RangeStart, scenario.Days, now);
+
+                for (int d = 0; d < scenario.Days; d++)
+                {
+                    Assert.AreEqual(expected[d], fromList[d], 1e-12, $"Day {d} mismatch on List path.");
+                    Assert.AreEqual(fromList[d], fromArray[d], 0.0, $"Day {d} mismatch on Array path.");
+                    Assert.AreEqual(fromList[d], fromEnumerable[d], 0.0, $"Day {d} mismatch on IEnumerable path.");
+                    Assert.AreEqual(fromList[d], fromShuffled[d], 1e-12, $"Day {d} permutation-invariance mismatch.");
+                }
+            },
+            trials: 250);
+
+        static long ReferenceMergeTicks(List<(long Start, long End)> intervals)
+        {
+            if (intervals.Count == 0) return 0;
+            intervals.Sort((a, b) => a.Start.CompareTo(b.Start));
+            long curS = intervals[0].Start;
+            long curE = intervals[0].End;
+            long total = 0;
+            for (int i = 1; i < intervals.Count; i++)
+            {
+                if (intervals[i].Start <= curE)
+                {
+                    if (intervals[i].End > curE) curE = intervals[i].End;
+                }
+                else
+                {
+                    total += curE - curS;
+                    curS = intervals[i].Start;
+                    curE = intervals[i].End;
+                }
+            }
+            return total + (curE - curS);
         }
     }
 
