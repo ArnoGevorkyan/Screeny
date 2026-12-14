@@ -213,6 +213,134 @@ public sealed class WindowTrackingLifecycleTests
         Assert.IsEmpty(_tracker.GetRecords());
     }
 
+    [TestMethod]
+    public void StopTracking_AfterTimeZoneChange_EmitsEndedUsageRecordUpdatedWithoutDuplicateSlice()
+    {
+        var est = TimeZoneInfo.CreateCustomTimeZone("Test-05", TimeSpan.FromHours(-5), "Test-05", "Test-05");
+        var edt = TimeZoneInfo.CreateCustomTimeZone("Test-04", TimeSpan.FromHours(-4), "Test-04", "Test-04");
+        var zone = est;
+        var wall = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.FromHours(-5));
+        var monotonic = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(wall, monotonic, zone);
+
+        var updates = new List<AppUsageRecord>();
+        _tracker.UsageRecordUpdated += (_, record) => updates.Add(record);
+
+        ObserveWindow(1, "fixture-editor");
+        updates.Clear();
+
+        monotonic = TimeSpan.FromSeconds(15);
+        zone = edt;
+        wall = TimeZoneInfo.ConvertTime(wall + monotonic, edt);
+        _tracker.StopTracking();
+
+        Assert.HasCount(1, _finalized);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), _finalized[0].Duration);
+        Assert.HasCount(1, updates);
+        Assert.AreEqual("fixture-editor", updates[0].ProcessName);
+        Assert.AreEqual(new DateTime(2026, 12, 10, 10, 0, 0), updates[0].StartTime);
+        Assert.AreEqual(new DateTime(2026, 12, 10, 10, 0, 15), updates[0].EndTime);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), updates[0].Duration);
+        Assert.IsFalse(updates[0].IsFocused);
+        Assert.AreEqual(_finalized[0], updates[0].FinalizedForReport);
+    }
+
+    [TestMethod]
+    public void StopTracking_AtExactMidnight_EmitsEndedUsageRecordUpdatedWithoutDuplicateSlice()
+    {
+        var wall = new DateTimeOffset(2026, 12, 10, 23, 59, 45, TimeSpan.Zero);
+        var monotonic = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(wall, monotonic, TimeZoneInfo.Utc);
+
+        var updates = new List<AppUsageRecord>();
+        _tracker.UsageRecordUpdated += (_, record) => updates.Add(record);
+
+        ObserveWindow(1, "fixture-editor");
+        updates.Clear();
+
+        monotonic = TimeSpan.FromSeconds(15);
+        wall = wall + monotonic;
+        _tracker.StopTracking();
+
+        Assert.HasCount(1, _finalized);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), _finalized[0].Duration);
+        Assert.HasCount(1, updates);
+        Assert.AreEqual("fixture-editor", updates[0].ProcessName);
+        Assert.AreEqual(new DateTime(2026, 12, 10, 23, 59, 45), updates[0].StartTime);
+        Assert.AreEqual(new DateTime(2026, 12, 11, 0, 0, 0), updates[0].EndTime);
+        Assert.AreEqual(new DateTime(2026, 12, 10), updates[0].Date);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), updates[0].Duration);
+        Assert.IsFalse(updates[0].IsFocused);
+        Assert.AreEqual(_finalized[0], updates[0].FinalizedForReport);
+    }
+
+    [TestMethod]
+    public void StopTracking_AtExactMidnightWithTimeZoneChange_EmitsEndedUsageRecordUpdatedForFinalizedDay()
+    {
+        var est = TimeZoneInfo.CreateCustomTimeZone("Test-05", TimeSpan.FromHours(-5), "Test-05", "Test-05");
+        var edt = TimeZoneInfo.CreateCustomTimeZone("Test-04", TimeSpan.FromHours(-4), "Test-04", "Test-04");
+        var zone = est;
+        var wall = new DateTimeOffset(2026, 12, 10, 23, 59, 45, TimeSpan.FromHours(-5));
+        var monotonic = TimeSpan.Zero;
+        _tracker.ClockForTest = () => new(wall, monotonic, zone);
+
+        var updates = new List<AppUsageRecord>();
+        _tracker.UsageRecordUpdated += (_, record) => updates.Add(record);
+
+        ObserveWindow(1, "fixture-editor");
+        updates.Clear();
+
+        monotonic = TimeSpan.FromSeconds(15);
+        zone = edt;
+        wall = TimeZoneInfo.ConvertTime(wall + monotonic, edt);
+        _tracker.StopTracking();
+
+        Assert.HasCount(1, _finalized);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), _finalized[0].Duration);
+        Assert.HasCount(1, updates);
+        Assert.AreEqual(new DateTime(2026, 12, 10, 23, 59, 45), updates[0].StartTime);
+        Assert.AreEqual(new DateTime(2026, 12, 11, 0, 0, 0), updates[0].EndTime);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), updates[0].Duration);
+        Assert.IsFalse(updates[0].IsFocused);
+        Assert.AreEqual(_finalized[0], updates[0].FinalizedForReport);
+    }
+
+    [TestMethod]
+    [DataRow(0)]
+    [DataRow(7)]
+    public void StopTracking_AfterUnobservedGap_EmitsEndedUsageRecordUpdated(int observedSeconds)
+    {
+        var updates = new List<AppUsageRecord>();
+        _tracker.UsageRecordUpdated += (_, record) => updates.Add(record);
+
+        ObserveWindow(1, "fixture-editor");
+        if (observedSeconds > 0)
+        {
+            _now = Start.AddSeconds(observedSeconds);
+            ObserveWindow(1, "fixture-editor");
+        }
+        updates.Clear();
+
+        _now = Start.AddSeconds(observedSeconds).AddHours(25);
+        _tracker.StopTracking();
+
+        Assert.HasCount(1, updates);
+        Assert.AreEqual(Start, updates[0].StartTime);
+        Assert.AreEqual(Start.AddSeconds(observedSeconds), updates[0].EndTime);
+        Assert.AreEqual(TimeSpan.FromSeconds(observedSeconds), updates[0].Duration);
+        Assert.IsFalse(updates[0].IsFocused);
+        if (observedSeconds > 0)
+        {
+            Assert.HasCount(1, _finalized);
+            Assert.AreEqual(_finalized[0], updates[0].FinalizedForReport);
+        }
+        else
+        {
+            Assert.IsEmpty(_finalized);
+            Assert.IsNull(updates[0].FinalizedForReport);
+        }
+    }
+
     private void ObserveWindow(int handle, string processName) =>
         _tracker.ProcessWindowChangeForTest((IntPtr)handle, 0, processName, "Fixture document");
 

@@ -412,6 +412,197 @@ public sealed class TrackingClockAndMidnightPropertyTests
             trials: 150);
     }
 
+    private enum FinalizeBoundaryKind
+    {
+        ExactMidnight,
+        TwoMidnightsExact,
+        SameDayPositive,
+        ZeroDuration,
+        CrossesMidnightMidDay
+    }
+
+    private enum CloseTrigger
+    {
+        StopTracking,
+        SwitchWindow,
+        StopWhileIdle,
+        ExitIdle
+    }
+
+    private sealed record FinalizeNotificationScenario(
+        DateTimeOffset StartWall,
+        TimeZoneInfo FirstZone,
+        TimeZoneInfo SecondZone,
+        bool ChangeZone,
+        bool UnobservedGap,
+        int ObservedSeconds,
+        FinalizeBoundaryKind BoundaryKind,
+        CloseTrigger Trigger)
+    {
+        public override string ToString() =>
+            $"Start={StartWall:o}, {FirstZone.Id}->{(ChangeZone ? SecondZone.Id : FirstZone.Id)}, Gap={UnobservedGap} (obs={ObservedSeconds}s), Kind={BoundaryKind}, Trigger={Trigger}";
+    }
+
+    [TestMethod]
+    public void FinalizeRecord_OnZoneChangeExactMidnightOrGap_AlwaysNotifiesEndedRecordWithoutDuplicateSlices()
+    {
+        PropertyCheck.ForAll(
+            generate: rng =>
+            {
+                var firstZone = rng.Pick(TestZones);
+                var secondZone = rng.Pick(TestZones);
+                while (secondZone.Equals(firstZone))
+                    secondZone = rng.Pick(TestZones);
+
+                var kind = rng.Pick<FinalizeBoundaryKind>(Enum.GetValues<FinalizeBoundaryKind>());
+                bool changeZone = rng.NextBool(0.5);
+                bool gap = rng.NextBool(0.3);
+                int observed = rng.EdgeOrRange(0, 3600, [0, 1, 15, 600], 0.5);
+                var trigger = rng.Pick<CloseTrigger>(Enum.GetValues<CloseTrigger>());
+
+                var baseDay = rng.Pick(AnchorDates).Date;
+                var localStart = kind is FinalizeBoundaryKind.ExactMidnight or FinalizeBoundaryKind.TwoMidnightsExact or FinalizeBoundaryKind.CrossesMidnightMidDay
+                    ? baseDay.AddHours(23).AddMinutes(rng.NextInt(40, 59)).AddSeconds(rng.NextInt(0, 59))
+                    : baseDay.AddHours(rng.NextInt(1, 20)).AddMinutes(rng.NextInt(0, 59));
+                var startWall = ToZoneOffset(localStart, firstZone);
+                return new FinalizeNotificationScenario(startWall, firstZone, secondZone, changeZone, gap, observed, kind, trigger);
+            },
+            property: scenario =>
+            {
+                var zone = scenario.FirstZone;
+                var monotonic = TimeSpan.Zero;
+                var wall = scenario.StartWall;
+                var finalized = new List<UsageSlice>();
+                var updates = new List<AppUsageRecord>();
+
+                using var tracker = new WindowTrackingService
+                {
+                    ClockForTest = () => new(wall, monotonic, zone)
+                };
+                tracker.UsageSliceFinalized += (_, slice) => finalized.Add(slice);
+                tracker.UsageRecordUpdated += (_, record) => updates.Add(record);
+                tracker.StartTracking();
+
+                bool isIdleVisit = scenario.Trigger is CloseTrigger.StopWhileIdle or CloseTrigger.ExitIdle;
+                string expectedProcess = isIdleVisit ? AppUsageRecord.IdleProcessName : "fixture-editor";
+                if (isIdleVisit)
+                    tracker.ApplyIdleStateForTest(true);
+                else
+                    tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Doc");
+
+                TimeSpan expectedTotal;
+                if (scenario.UnobservedGap)
+                {
+                    if (scenario.ObservedSeconds > 0)
+                    {
+                        monotonic = TimeSpan.FromSeconds(scenario.ObservedSeconds);
+                        wall = TimeZoneInfo.ConvertTime(scenario.StartWall + monotonic, zone);
+                        if (isIdleVisit)
+                            tracker.ApplyIdleStateForTest(true);
+                        else
+                            tracker.UpdateFocusedRecordForTest();
+                    }
+                    expectedTotal = TimeSpan.FromSeconds(scenario.ObservedSeconds);
+                    monotonic += TimeSpan.FromHours(25);
+                }
+                else
+                {
+                    expectedTotal = scenario.BoundaryKind switch
+                    {
+                        FinalizeBoundaryKind.ZeroDuration => TimeSpan.Zero,
+                        FinalizeBoundaryKind.SameDayPositive => TimeSpan.FromSeconds(15),
+                        FinalizeBoundaryKind.ExactMidnight =>
+                            ToZoneOffset(scenario.StartWall.Date.AddDays(1), scenario.FirstZone) - scenario.StartWall,
+                        FinalizeBoundaryKind.TwoMidnightsExact =>
+                            ToZoneOffset(scenario.StartWall.Date.AddDays(2), scenario.FirstZone) - scenario.StartWall,
+                        FinalizeBoundaryKind.CrossesMidnightMidDay =>
+                            (ToZoneOffset(scenario.StartWall.Date.AddDays(1), scenario.FirstZone) - scenario.StartWall) + TimeSpan.FromSeconds(30),
+                        _ => TimeSpan.FromSeconds(15),
+                    };
+                    if (expectedTotal > TimeSpan.FromHours(24))
+                    {
+                        monotonic = TimeSpan.FromHours(12);
+                        wall = TimeZoneInfo.ConvertTime(scenario.StartWall + monotonic, zone);
+                        if (isIdleVisit)
+                            tracker.ApplyIdleStateForTest(true);
+                        else
+                            tracker.UpdateFocusedRecordForTest();
+                    }
+                    monotonic = expectedTotal;
+                }
+
+                if (scenario.ChangeZone)
+                    zone = scenario.SecondZone;
+                wall = TimeZoneInfo.ConvertTime(scenario.StartWall + monotonic, zone);
+
+                int slicesBeforeClose = finalized.Count;
+                updates.Clear();
+
+                switch (scenario.Trigger)
+                {
+                    case CloseTrigger.StopTracking:
+                    case CloseTrigger.StopWhileIdle:
+                        tracker.StopTracking();
+                        break;
+                    case CloseTrigger.SwitchWindow:
+                        tracker.ProcessWindowChangeForTest((IntPtr)2, 0, "fixture-browser", "Browser");
+                        break;
+                    case CloseTrigger.ExitIdle:
+                        tracker.ApplyIdleStateForTest(false);
+                        break;
+                }
+
+                var endedUpdates = updates.Where(u => u.EndTime.HasValue && !u.IsFocused).ToList();
+                Assert.HasCount(1, endedUpdates, "Every FinalizeRecord must emit exactly one ended UsageRecordUpdated notification.");
+                var ended = endedUpdates[0];
+                Assert.AreEqual(expectedProcess, ended.ProcessName);
+                Assert.IsFalse(ended.IsFocused);
+                Assert.IsNotNull(ended.EndTime);
+
+                if (scenario.Trigger == CloseTrigger.SwitchWindow)
+                {
+                    Assert.HasCount(2, updates, "Window switch should emit ended update for old visit and open update for new visit.");
+                    Assert.IsTrue(updates[1].IsFocused && !updates[1].EndTime.HasValue && updates[1].ProcessName == "fixture-browser");
+                }
+                else
+                {
+                    Assert.HasCount(1, updates, "Closing without opening a new visit must emit exactly one ended update.");
+                }
+
+                var newSlices = finalized.Skip(slicesBeforeClose).ToList();
+                if (newSlices.Count > 0)
+                {
+                    var lastSlice = newSlices[^1];
+                    Assert.AreEqual(lastSlice, ended.FinalizedForReport,
+                        "Ended notification must carry the last finalized slice for report reconciliation.");
+                    Assert.AreEqual(lastSlice.StartTime.DateTime, ended.StartTime);
+                    Assert.AreEqual(lastSlice.EndTime.DateTime, ended.EndTime);
+                    Assert.AreEqual(lastSlice.Date, ended.Date);
+                    Assert.AreEqual(lastSlice.Duration, ended.Duration);
+                }
+                else
+                {
+                    Assert.IsNull(ended.FinalizedForReport);
+                    Assert.AreEqual(TimeSpan.Zero, ended.Duration);
+                }
+
+                // Verify total finalized time across the visit conserves elapsed time without duplicate writes.
+                long actualTicks = 0;
+                foreach (var slice in finalized)
+                {
+                    var span = slice.EndTime - slice.StartTime;
+                    Assert.AreEqual(span > UsageSlice.MaximumDuration ? UsageSlice.MaximumDuration : span, slice.Duration);
+                    actualTicks += slice.Duration.Ticks;
+                }
+                if (finalized.All(s => s.EndTime - s.StartTime <= UsageSlice.MaximumDuration))
+                {
+                    Assert.AreEqual(expectedTotal.Ticks, actualTicks,
+                        "Finalized slices must conserve exact expected elapsed time without duplicates.");
+                }
+            },
+            trials: 200);
+    }
+
     private static DateTimeOffset ToZoneOffset(DateTime localTime, TimeZoneInfo zone)
     {
         var unspecified = DateTime.SpecifyKind(localTime, DateTimeKind.Unspecified);

@@ -527,6 +527,182 @@ public sealed class TrackingIdleAndMediaPropertyTests
             trials: 200);
     }
 
+    private enum PostMidnightResolution
+    {
+        Idle,
+        DisplayOff,
+        ActiveInputThenStop,
+        DirectStop
+    }
+
+    private sealed record FailedInputMidnightScenario(
+        int PreMidnightSeconds,
+        int LastInputOffsetSeconds,
+        int[] FailedPollAfterMidnightSeconds,
+        int? PlaybackAtSeconds,
+        PostMidnightResolution Resolution)
+    {
+        public override string ToString() =>
+            $"Pre={PreMidnightSeconds}s, LastIn={LastInputOffsetSeconds}s, FailedAt=[{string.Join(",", FailedPollAfterMidnightSeconds)}], Playback={PlaybackAtSeconds?.ToString() ?? "none"}, Res={Resolution}";
+    }
+
+    [TestMethod]
+    public void FailedInputReadsAfterMidnight_NeverCommitUnconfirmedAwayTimeAsActive()
+    {
+        PropertyCheck.ForAll(
+            generate: rng =>
+            {
+                int preMidnight = rng.EdgeOrRange(10, 295, [10, 30, 120, 240, 295], 0.45);
+                int lastInput = rng.EdgeOrRange(0, preMidnight - 1, [0, 1, preMidnight / 2, preMidnight - 1], 0.45);
+                int failCount = rng.NextInt(1, 4);
+                var failOffsets = new int[failCount];
+                int cur = 0;
+                for (int i = 0; i < failCount; i++)
+                {
+                    cur += rng.EdgeOrRange(1, 60, [1, 5, 10, 30], 0.5);
+                    failOffsets[i] = cur;
+                }
+                int? playbackAt = rng.NextInt(0, 2) switch
+                {
+                    0 => null,
+                    1 => rng.EdgeOrRange(Math.Min(lastInput + 5, preMidnight - 1), preMidnight - 1, [preMidnight - 1, Math.Max(5, preMidnight - 10)], 0.5),
+                    _ => preMidnight + failOffsets[0],
+                };
+                var resolution = rng.Pick<PostMidnightResolution>(Enum.GetValues<PostMidnightResolution>());
+                return new FailedInputMidnightScenario(preMidnight, lastInput, failOffsets, playbackAt, resolution);
+            },
+            property: scenario =>
+            {
+                var midnight = new DateTimeOffset(2026, 5, 21, 0, 0, 0, TimeSpan.Zero);
+                var start = midnight.AddSeconds(-scenario.PreMidnightSeconds);
+                var monotonic = TimeSpan.Zero;
+                var wall = start;
+                int tick = 1_000_000;
+                (bool Success, uint Tick) input = (true, (uint)tick);
+                var fgWindow = (IntPtr)1;
+                MediaSession[] sessions = [];
+
+                var finalized = new List<UsageSlice>();
+                using var tracker = new WindowTrackingService
+                {
+                    ClockForTest = () => new(wall, monotonic, TimeZoneInfo.Utc),
+                    TickCountForTest = () => tick,
+                    ReadLastInputForTest = () => input,
+                    ForegroundWindowForTest = fgWindow,
+                    ReadWindowOwnerForTest = h => h == fgWindow ? (100u, CurrentPid) : (0u, 0u),
+                    ReadMediaIdentityForTest = (_, _) => ("App.Player", null),
+                    RequestMediaManagerForTest = () => Task.FromResult(new GlobalSystemMediaTransportControlsSessionManager(sessions)),
+                };
+                tracker.UsageSliceFinalized += (_, slice) => finalized.Add(slice);
+                tracker.StartTracking();
+                tracker.ProcessWindowChangeForTest(fgWindow, (int)CurrentPid, "fixture-player", "Video");
+
+                int confirmedThrough = scenario.LastInputOffsetSeconds;
+                if (scenario.PlaybackAtSeconds is { } pb && pb < scenario.PreMidnightSeconds && pb - scenario.LastInputOffsetSeconds >= 5)
+                {
+                    monotonic = TimeSpan.FromSeconds(pb);
+                    wall = start + monotonic;
+                    tick = 1_000_000 + pb * 1000;
+                    input = (true, (uint)(1_000_000 + scenario.LastInputOffsetSeconds * 1000));
+                    sessions = [new MediaSession("App.Player", GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)];
+                    tracker.PollForTest();
+                    confirmedThrough = Math.Max(confirmedThrough, pb);
+                    sessions = [];
+                }
+
+                bool playbackPassedMidnight = false;
+                foreach (int afterMid in scenario.FailedPollAfterMidnightSeconds)
+                {
+                    int sec = scenario.PreMidnightSeconds + afterMid;
+                    monotonic = TimeSpan.FromSeconds(sec);
+                    wall = start + monotonic;
+                    tick = 1_000_000 + sec * 1000;
+                    input = (false, 0u);
+                    bool playingNow = scenario.PlaybackAtSeconds == sec;
+                    sessions = playingNow
+                        ? [new MediaSession("App.Player", GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)]
+                        : [];
+
+                    tracker.PollForTest();
+
+                    if (playingNow)
+                    {
+                        playbackPassedMidnight = true;
+                        confirmedThrough = Math.Max(confirmedThrough, sec);
+                        Assert.IsNotEmpty(finalized,
+                            "Confirmed post-midnight foreground playback must still split the completed pre-midnight day.");
+                    }
+                    else if (!playbackPassedMidnight)
+                    {
+                        Assert.IsEmpty(finalized,
+                            "Failed input read after midnight without post-midnight playback must defer midnight split.");
+                    }
+                }
+
+                sessions = [];
+                int lastFailedSec = scenario.PreMidnightSeconds + scenario.FailedPollAfterMidnightSeconds[^1];
+                switch (scenario.Resolution)
+                {
+                    case PostMidnightResolution.Idle:
+                    {
+                        int idleSec = Math.Max(lastFailedSec + 1, scenario.LastInputOffsetSeconds + 305);
+                        monotonic = TimeSpan.FromSeconds(idleSec);
+                        wall = start + monotonic;
+                        tick = 1_000_000 + idleSec * 1000;
+                        input = (true, (uint)(1_000_000 + scenario.LastInputOffsetSeconds * 1000));
+                        tracker.PollForTest();
+
+                        monotonic = TimeSpan.FromSeconds(idleSec + 10);
+                        wall = start + monotonic;
+                        tracker.StopTracking();
+
+                        var expectedApp = TimeSpan.FromSeconds(confirmedThrough);
+                        AssertPartition(finalized, start, monotonic, expectedApp, monotonic - expectedApp);
+                        break;
+                    }
+                    case PostMidnightResolution.DisplayOff:
+                    {
+                        int offSec = lastFailedSec + 5;
+                        monotonic = TimeSpan.FromSeconds(offSec);
+                        wall = start + monotonic;
+                        tick = 1_000_000 + offSec * 1000;
+                        input = (true, (uint)(1_000_000 + scenario.LastInputOffsetSeconds * 1000));
+                        tracker.StopTracking(displayOff: true);
+
+                        var expectedApp = TimeSpan.FromSeconds(confirmedThrough);
+                        AssertPartition(finalized, start, monotonic, expectedApp, monotonic - expectedApp);
+                        break;
+                    }
+                    case PostMidnightResolution.ActiveInputThenStop:
+                    {
+                        int activeSec = lastFailedSec + 5;
+                        monotonic = TimeSpan.FromSeconds(activeSec);
+                        wall = start + monotonic;
+                        tick = 1_000_000 + activeSec * 1000;
+                        input = (true, (uint)tick);
+                        tracker.PollForTest();
+                        Assert.IsTrue(finalized.Any(s => s.Date == start.Date && s.ProcessName == "fixture-player"),
+                            "Confirmed post-midnight input must commit the deferred pre-midnight slice.");
+
+                        monotonic = TimeSpan.FromSeconds(activeSec + 10);
+                        wall = start + monotonic;
+                        tracker.StopTracking();
+                        AssertPartition(finalized, start, monotonic, monotonic, TimeSpan.Zero);
+                        break;
+                    }
+                    case PostMidnightResolution.DirectStop:
+                    {
+                        monotonic = TimeSpan.FromSeconds(lastFailedSec + 5);
+                        wall = start + monotonic;
+                        tracker.StopTracking();
+                        AssertPartition(finalized, start, monotonic, monotonic, TimeSpan.Zero);
+                        break;
+                    }
+                }
+            },
+            trials: 200);
+    }
+
     private static void AssertPartition(
         List<UsageSlice> finalized,
         DateTimeOffset start,
