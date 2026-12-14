@@ -17,9 +17,10 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
     private const int MaxPendingSlices = 1024;
     private const int MaxAccessRetries = 8;
     private const long DrainWaitMilliseconds = 3_000;
+    private static readonly object Refusal = new();
+
     private readonly object _gate = new();
     private readonly Queue<UsageSlice> _pending = new();
-    private static readonly object Refusal = new();
     private readonly ConditionalWeakTable<UsageSlice, object> _refused = new();
     private readonly TaskCompletionSource _stoppedSignal = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? _drain;
@@ -31,10 +32,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
     public UsageSlice[] SnapshotPending(DateTime start, DateTime end)
     {
         lock (_gate)
-        {
-            if (_pending.Count == 0) return [];
-            return _pending.Where(slice => slice.Date >= start && slice.Date <= end).ToArray();
-        }
+            return _pending.Count == 0 ? [] : _pending.Where(s => s.Date >= start && s.Date <= end).ToArray();
     }
 
     public bool WasTerminallyRefused(UsageSlice slice) => _refused.TryGetValue(slice, out _);
@@ -61,20 +59,17 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
         Task? drain;
         while (true)
         {
-            Task? activeReset;
+            Task activeReset;
             lock (_gate)
             {
                 if (_stopped) return false;
-                if (_reset != null)
-                {
-                    activeReset = _reset.Task;
-                }
-                else
+                if (_reset == null)
                 {
                     _reset = resetDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                     drain = _drain;
                     break;
                 }
+                activeReset = _reset.Task;
             }
 
             Task.WhenAny(activeReset, _stoppedSignal.Task).GetAwaiter().GetResult();
@@ -88,7 +83,6 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
             {
                 if (_stopped) return false;
             }
-
             deleted = database.WipeDatabase();
             return deleted;
         }
@@ -120,7 +114,6 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
         while (true)
         {
             Task waitTask;
-            bool waitingForReset = false;
             lock (_gate)
             {
                 if (_drain != null)
@@ -128,10 +121,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
                 else if (_stopped || _pending.Count == 0)
                     return _pending.Count == 0;
                 else if (_reset != null)
-                {
-                    waitTask = _reset.Task;
-                    waitingForReset = true;
-                }
+                    waitTask = Task.WhenAny(_reset.Task, _stoppedSignal.Task);
                 else
                     return false;
             }
@@ -141,8 +131,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
 
             try
             {
-                var target = waitingForReset ? Task.WhenAny(waitTask, _stoppedSignal.Task) : waitTask;
-                await target.WaitAsync(TimeSpan.FromMilliseconds(remainingMs)).ConfigureAwait(false);
+                await waitTask.WaitAsync(TimeSpan.FromMilliseconds(remainingMs)).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -185,7 +174,6 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
                     _drain = null;
                     return;
                 }
-
                 slice = _pending.Peek();
             }
 

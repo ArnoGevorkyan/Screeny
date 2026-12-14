@@ -139,7 +139,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 _trackingPauseReasons |= TrackingPauseReason.SessionEnding;
                 _trackingService.StopTracking();
                 _updateTimer.Stop();
-                StopMaintenanceTimer();
+                SetMaintenanceTimer(false);
                 _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
             }
 
@@ -199,13 +199,6 @@ public sealed partial class MainWindow : Window, IDisposable
             var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "screeny icon.ico");
             if (File.Exists(iconPath))
                 AppWindow.SetIcon(iconPath);
-
-            if (AppWindow.Presenter is OverlappedPresenter presenter)
-            {
-                presenter.IsResizable = true;
-                presenter.IsMaximizable = true;
-                presenter.IsMinimizable = true;
-            }
 
             var scale = Content?.XamlRoot?.RasterizationScale ?? 1.0;
             AppWindow.Resize(new SizeInt32 { Width = (int)(1000 * scale), Height = (int)(600 * scale) });
@@ -611,7 +604,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
         _trackingService.StopTracking();
         _updateTimer.Stop();
-        StopMaintenanceTimer();
+        SetMaintenanceTimer(false);
         _maintenanceTimer.Dispose();
         if ((_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.SessionEnding)) == 0)
             _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
