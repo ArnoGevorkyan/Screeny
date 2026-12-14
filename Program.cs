@@ -9,6 +9,7 @@ using System.Text;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.Win32.SafeHandles;
+using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Services;
 using Windows.ApplicationModel.Activation;
 
@@ -18,7 +19,6 @@ internal static class Program
 {
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int NoPackage = 15700;
-    private const byte ShowWindow = 1;
 
     [STAThread]
     private static int Main(string[] args)
@@ -39,14 +39,22 @@ internal static class Program
 
             string databasePath = Path.GetFullPath(DatabaseService.DefaultDatabasePath);
             Directory.CreateDirectory(Path.GetDirectoryName(databasePath)!);
-            using var profileLease = OpenProfileLease(databasePath);
             using var process = Process.GetCurrentProcess();
             string identity = $"{process.SessionId}|{family}|{databasePath.ToUpperInvariant()}";
             string pipeName = "Screeny.Activate." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));
 
+            var leaseOutcome = SingleInstanceActivation.AcquireOrActivate(
+                startupRequested,
+                () => OpenProfileLease(databasePath),
+                (connectTimeout, ioTimeout) => TryActivateOwner(pipeName, connectTimeout, ioTimeout),
+                SingleInstanceActivation.DefaultActivationTimeout,
+                SingleInstanceActivation.DefaultConnectSlice,
+                SingleInstanceActivation.DefaultRetryDelay);
+
+            using var profileLease = leaseOutcome.Lease;
             if (profileLease is null)
             {
-                return startupRequested || TryActivateOwner(pipeName)
+                return startupRequested || leaseOutcome.ActivatedOwner
                     ? 0
                     : ReportLaunchFailure("Screeny launch failed: activation owner lookup failed.", reportToUser);
             }
@@ -57,9 +65,15 @@ internal static class Program
             security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
                 PipeAccessRights.FullControl, AccessControlType.Deny));
             security.AddAccessRule(new PipeAccessRule(user.User!, PipeAccessRights.FullControl, AccessControlType.Allow));
-            using var server = NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.In, 1,
+            using var server = NamedPipeServerStreamAcl.Create(pipeName, PipeDirection.InOut, 1,
                 PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 0, 0, security);
+            using var exiting = new CancellationTokenSource();
             using var stopping = new CancellationTokenSource();
+            void MarkExiting()
+            {
+                try { exiting.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
             try
             {
                 Application.Start(initialization =>
@@ -67,12 +81,13 @@ internal static class Program
                     var dispatcher = DispatcherQueue.GetForCurrentThread();
                     SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
                     reportToUser = false;
-                    var app = new App(startupRequested);
-                    _ = Task.Run(() => ListenAsync(server, dispatcher, app, stopping.Token));
+                    var app = new App(startupRequested, MarkExiting);
+                    _ = Task.Run(() => ListenAsync(server, dispatcher, app, exiting.Token, stopping.Token));
                 });
             }
             finally
             {
+                MarkExiting();
                 stopping.Cancel();
             }
             return 0;
@@ -95,17 +110,29 @@ internal static class Program
         }
     }
 
-    private static bool TryActivateOwner(string pipeName)
+    private static ActivationAttemptResult TryActivateOwner(string pipeName, TimeSpan connectTimeout, TimeSpan ioTimeout)
     {
-        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.Out,
-            PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Anonymous);
-        client.Connect(5000);
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+            PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous, TokenImpersonationLevel.Anonymous);
+        try
+        {
+            int connectMs = Math.Max(1, (int)Math.Ceiling(connectTimeout.TotalMilliseconds));
+            client.Connect(connectMs);
+        }
+        catch (TimeoutException)
+        {
+            return ActivationAttemptResult.RetryLater;
+        }
+        catch (IOException)
+        {
+            return ActivationAttemptResult.Rejected;
+        }
+
         if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint ownerPid))
-            return false;
+            return ActivationAttemptResult.OwnerLookupFailed;
 
         AllowSetForegroundWindow(ownerPid);
-        client.WriteByte(ShowWindow);
-        return true;
+        return SingleInstanceActivation.ExchangeClient(client, ioTimeout);
     }
 
     private static int ReportLaunchFailure(string diagnostic, bool reportToUser)
@@ -116,31 +143,51 @@ internal static class Program
     }
 
     private static async Task ListenAsync(NamedPipeServerStream server, DispatcherQueue dispatcher,
-        App app, CancellationToken stopping)
+        App app, CancellationToken exiting, CancellationToken stopping)
     {
-        var command = new byte[1];
         try
         {
             while (!stopping.IsCancellationRequested)
             {
                 await server.WaitForConnectionAsync(stopping);
-                using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(stopping);
-                readDeadline.CancelAfter(TimeSpan.FromSeconds(2));
                 try
                 {
-                    if (await server.ReadAsync(command, readDeadline.Token) == 1 && command[0] == ShowWindow)
-                        dispatcher.TryEnqueue(app.ShowExistingWindow);
+                    await SingleInstanceActivation.HandleServerConnectionAsync(
+                        server,
+                        ct => TryAcceptOnUiThreadAsync(dispatcher, app, ct),
+                        exiting,
+                        stopping,
+                        SingleInstanceActivation.DefaultServerIoTimeout);
                 }
-                catch (OperationCanceledException) when (readDeadline.IsCancellationRequested) { }
-                catch (IOException) { }
-                finally { server.Disconnect(); }
+                finally
+                {
+                    try { server.Disconnect(); }
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException) { }
+                }
             }
         }
-        catch (Exception ex) when (stopping.IsCancellationRequested || ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (stopping.IsCancellationRequested || ex is IOException or UnauthorizedAccessException or ObjectDisposedException)
         {
             if (!stopping.IsCancellationRequested)
                 App.WriteToLog($"Screeny activation listener stopped: 0x{ex.HResult:X8}.");
         }
+    }
+
+    private static Task<bool> TryAcceptOnUiThreadAsync(DispatcherQueue dispatcher, App app, CancellationToken cancellationToken)
+    {
+        var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!dispatcher.TryEnqueue(() =>
+        {
+            try { accepted.TrySetResult(app.TryAcceptRelaunch()); }
+            catch (Exception ex)
+            {
+                App.LogException("Activating the existing Screeny window failed", ex);
+                accepted.TrySetResult(false);
+            }
+        }))
+            return Task.FromResult(false);
+
+        return accepted.Task.WaitAsync(cancellationToken);
     }
 
     private static string GetPackageFamily()

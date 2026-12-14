@@ -23,7 +23,7 @@ public sealed partial class MainWindow
     private int _chartRevision;
     private bool _chartRefreshPending;
     private bool _chartRefreshRequested;
-    private bool _historicalReportDirty;
+    private readonly HistoricalReportRefreshState _historicalReport = new();
     private bool _reconcilingReport;
     private readonly HashSet<StoredUsageSliceKey> _unconfirmedReportSlices = [];
     private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
@@ -37,7 +37,7 @@ public sealed partial class MainWindow
     private int InvalidateUsageView()
     {
         _loadedDashboardVisits = null;
-        _historicalReportDirty = false;
+        _historicalReport.Reset();
         _unconfirmedReportSlices.Clear();
         _terminalReportSlices.Clear();
         _listedOpenVisit = null;
@@ -75,7 +75,7 @@ public sealed partial class MainWindow
         _dashboardVisible = visible;
         ++_usageViewRevision;
         _chartRefreshRequested = false;
-        _historicalReportDirty = false;
+        _historicalReport.Reset();
         _isChartDirty = false;
         UpdateDashboardTimer();
         if (!visible) return;
@@ -349,6 +349,7 @@ public sealed partial class MainWindow
             for (var attempt = 0; ; attempt++)
             {
                 var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
+                var historicalVersion = _historicalReport.CaptureVersion();
                 var evidence = new UsageReportEvidence();
                 var report = await Task.Run(() => ReadSelectedReport(start, end, isRange, includeLive, evidence))
                     ?? throw new InvalidOperationException("History storage is unavailable.");
@@ -365,7 +366,8 @@ public sealed partial class MainWindow
                 if (hasPreviousView) UpdateUsageChart(report.Visits);
                 else UpdateChartViewMode(report.Visits);
                 ShowHistory(HistoryState.Ready);
-                if (_historicalReportDirty) DoChartRefresh();
+                _historicalReport.MarkClean(historicalVersion);
+                if (_historicalReport.IsDirty && CanRefreshAfterDrain) DoChartRefresh();
                 return;
             }
         }
@@ -458,7 +460,8 @@ public sealed partial class MainWindow
                 var refused = _terminalReportSlices.ToArray();
                 var isRange = _viewModel.IsDateRangeSelected;
                 var refreshDay = !isRange && start == DateTime.Today;
-                var refreshHistory = _historicalReportDirty;
+                var historicalVersion = _historicalReport.CaptureVersion();
+                var refreshHistory = _historicalReport.IsDirty;
                 var refreshRows = refreshDay || refreshHistory;
                 var evidence = refreshRows || _unconfirmedReportSlices.Count > 0
                     ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
@@ -492,13 +495,17 @@ public sealed partial class MainWindow
                     _chartRefreshRequested = true;
                     return;
                 }
-                _historicalReportDirty = false;
                 _terminalReportSlices.ExceptWith(refused);
                 if (report.Rows != null)
+                {
                     PublishReportRows(report.Rows, evidence!, isRange, preserveDayRows: !isRange && refreshRows);
+                    _historicalReport.MarkClean(historicalVersion);
+                }
                 else if (evidence != null)
                     _unconfirmedReportSlices.ExceptWith(evidence.Committed);
                 UpdateUsageChart(report.Visits);
+                if (_historicalReport.IsDirty && CanRefreshAfterDrain)
+                    _chartRefreshRequested = true;
             }
             catch (Exception ex)
             {
@@ -674,12 +681,11 @@ public sealed partial class MainWindow
         var revision = _usageViewRevision;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!IsCurrentUsageView(revision) || !_dashboardVisible || !CanRefreshAfterDrain) return;
+            if (!IsCurrentUsageView(revision) || !_dashboardVisible) return;
             var (start, end) = GetCurrentViewDateRange();
-            if (slice.Date < start || slice.Date > end || slice.Date == DateTime.Today) return;
-
-            _historicalReportDirty = true;
-            DoChartRefresh();
+            if (_historicalReport.RecordFinalizedSlice(
+                    slice.Date, start, end, DateTime.Today, _dashboardVisible, CanRefreshAfterDrain))
+                DoChartRefresh();
         });
     }
 

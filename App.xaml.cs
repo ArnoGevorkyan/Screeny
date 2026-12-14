@@ -20,11 +20,13 @@ public partial class App : Application
 
     private Window? m_window;
     private bool _showOnRelaunch;
+    private readonly Action? _onExitCommitted;
 
     public static bool StartedFromWindowsStartup { get; private set; }
 
-    internal App(bool startupRequested)
+    internal App(bool startupRequested, Action? onExitCommitted = null)
     {
+        _onExitCommitted = onExitCommitted;
         StartedFromWindowsStartup = startupRequested;
         WriteToLog($"Application starting (startup={startupRequested})");
 
@@ -48,12 +50,13 @@ public partial class App : Application
         }
     }
 
-    internal void ShowExistingWindow()
+    internal bool TryAcceptRelaunch()
     {
         if (m_window is MainWindow window)
-            window.ShowFromRelaunch();
-        else
-            _showOnRelaunch = true;
+            return window.TryShowFromRelaunch();
+
+        _showOnRelaunch = true;
+        return true;
     }
 
     private static bool IsFirstRun()
@@ -85,7 +88,7 @@ public partial class App : Application
         {
             TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
 
-            var mainWindow = new MainWindow();
+            var mainWindow = new MainWindow(_onExitCommitted);
             m_window = mainWindow;
             mainWindow.EnsureStartupInitialized();
 
