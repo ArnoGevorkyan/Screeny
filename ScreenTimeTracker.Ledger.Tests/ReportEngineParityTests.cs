@@ -682,6 +682,16 @@ public sealed class ReportEngineParityTests : LedgerFixture
         var followUp = freshDb.GetRangeReportWithLive(new DateTime(2025, 1, 1), new DateTime(2025, 12, 31), emptySnap, today)!;
         Assert.AreEqual(TimeSpan.FromHours(2), followUp.Summary.Total);
         Assert.HasCount(1, followUp.ListedApps);
+
+        // The first days of a cold range longer than the cache cap leave the cache while the range streams.
+        Assert.AreEqual(
+            PersistenceResult.Saved,
+            freshDb.SaveSliceWithResult(MakeSlice("slack", "Slack", rangeStart.AddHours(9), 3600, TimeSpan.Zero)));
+        using var coldDb = OpenDatabaseAt(DatabasePath);
+        var withFirstDay = coldDb.GetRangeReportWithLive(rangeStart, rangeEnd, emptySnap, today)!;
+        Assert.AreEqual(TimeSpan.FromHours(6), withFirstDay.Summary.Total);
+        Assert.HasCount(3, withFirstDay.ListedApps);
+        Assert.AreEqual(1.0, withFirstDay.DailyHours![0], 1e-12);
     }
 
     [TestMethod]
