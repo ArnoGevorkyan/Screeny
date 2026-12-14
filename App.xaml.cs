@@ -111,19 +111,13 @@ public partial class App : Application
 
     internal static void ShowLaunchError() =>
         MessageBox(IntPtr.Zero,
-            "Screeny couldn't open. Try opening it again.
-
-If it's already running, select the Screeny icon in the notification area.",
+            "Screeny couldn't open. Try opening it again.\n\nIf it's already running, select the Screeny icon in the notification area.",
             "Screeny", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 
     private static void ShowErrorAndExit(string eventName, string message, Exception ex)
     {
         bool logged = LogException(eventName, ex);
-        MessageBox(IntPtr.Zero, $"{message}
-
-Error code: 0x{ex.HResult:X8}
-
-{LogStatus(logged)}",
+        MessageBox(IntPtr.Zero, $"{message}\n\nError code: 0x{ex.HResult:X8}\n\n{LogStatus(logged)}",
             "Critical Application Error", MB_OK | MB_ICONERROR);
         Environment.Exit(1);
     }
@@ -132,9 +126,7 @@ Error code: 0x{ex.HResult:X8}
     {
         bool logged = LogException("Unhandled UI exception", e.Exception);
         e.Handled = true;
-        MessageBox(IntPtr.Zero, $"A critical error occurred.
-
-{LogStatus(logged)}",
+        MessageBox(IntPtr.Zero, $"A critical error occurred.\n\n{LogStatus(logged)}",
             "Application Error", MB_OK | MB_ICONERROR);
     }
 
@@ -145,8 +137,7 @@ Error code: 0x{ex.HResult:X8}
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (string.IsNullOrEmpty(localAppData)) return false;
 
-            string logEntry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}
-";
+            string logEntry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}\n";
             Debug.WriteLine(logEntry);
             byte[] entry = Encoding.UTF8.GetBytes(logEntry);
 

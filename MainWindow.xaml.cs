@@ -340,9 +340,7 @@ public sealed partial class MainWindow : Window, IDisposable
             try
             {
                 await ShowDialogAsync("Application Load Error",
-                    $"The application encountered a critical error during startup and may not function correctly.
-
-Details: {ex.Message}",
+                    $"The application encountered a critical error during startup and may not function correctly.\n\nDetails: {ex.Message}",
                     xamlRoot: xamlRoot);
             }
             catch (Exception dialogEx)
