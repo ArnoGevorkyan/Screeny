@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.UI.Xaml;
+using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using SQLitePCL;
 
@@ -9,12 +9,6 @@ namespace ScreenTimeTracker;
 
 public partial class App : Application
 {
-    [DllImport("user32.dll", CharSet = CharSet.Auto)]
-    private static extern int MessageBox(IntPtr hWnd, string text, string caption, uint type);
-
-    private const uint MB_ICONERROR = 0x00000010;
-    private const uint MB_OK = 0x00000000;
-    private const uint MB_SETFOREGROUND = 0x00010000;
     private const int MaxLogBytes = 1024 * 1024;
     private const string LogFileName = "app_log.txt";
 
@@ -114,15 +108,15 @@ public partial class App : Application
         logged ? $"See {LogFileName} in local app data for details." : "No diagnostic entry was saved.";
 
     internal static void ShowLaunchError() =>
-        MessageBox(IntPtr.Zero,
+        Win32Interop.ShowErrorMessageBox(
             "Screeny couldn't open. Try opening it again.\n\nIf it's already running, select the Screeny icon in the notification area.",
-            "Screeny", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+            "Screeny", setForeground: true);
 
     private static void ShowErrorAndExit(string eventName, string message, Exception ex)
     {
         bool logged = LogException(eventName, ex);
-        MessageBox(IntPtr.Zero, $"{message}\n\nError code: 0x{ex.HResult:X8}\n\n{LogStatus(logged)}",
-            "Critical Application Error", MB_OK | MB_ICONERROR);
+        Win32Interop.ShowErrorMessageBox($"{message}\n\nError code: 0x{ex.HResult:X8}\n\n{LogStatus(logged)}",
+            "Critical Application Error");
         Environment.Exit(1);
     }
 
@@ -130,8 +124,8 @@ public partial class App : Application
     {
         bool logged = LogException("Unhandled UI exception", e.Exception);
         e.Handled = true;
-        MessageBox(IntPtr.Zero, $"A critical error occurred.\n\n{LogStatus(logged)}",
-            "Application Error", MB_OK | MB_ICONERROR);
+        Win32Interop.ShowErrorMessageBox($"A critical error occurred.\n\n{LogStatus(logged)}",
+            "Application Error");
     }
 
     internal static bool WriteToLog(string message)

@@ -12,62 +12,12 @@ using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using Windows.Graphics;
 using WinRT.Interop;
+using static ScreenTimeTracker.Helpers.Win32Interop;
 
 namespace ScreenTimeTracker;
 
 public sealed partial class MainWindow : Window, IDisposable
 {
-    private const int WM_ENDSESSION = 0x0016;
-    private const int WM_GETMINMAXINFO = 0x0024;
-    private const int WM_POWERBROADCAST = 0x0218;
-    private const int PBT_APMSUSPEND = 0x0004;
-    private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
-    private const int PBT_POWERSETTINGCHANGE = 0x8013;
-    private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
-    private const int GWLP_WNDPROC = -4;
-
-    private static readonly Guid GuidConsoleDisplayState = new(0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
-    private static readonly Guid GuidSystemAwayMode = new(0x98a7f580, 0x01f7, 0x48aa, 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0);
-
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
-    private struct POWERBROADCAST_SETTING
-    {
-        public Guid PowerSetting;
-        public uint DataLength;
-        public byte Data;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MINMAXINFO
-    {
-        public Helpers.Win32Interop.POINT ptReserved;
-        public Helpers.Win32Interop.POINT ptMaxSize;
-        public Helpers.Win32Interop.POINT ptMaxPosition;
-        public Helpers.Win32Interop.POINT ptMinTrackSize;
-        public Helpers.Win32Interop.POINT ptMaxTrackSize;
-    }
-
-    private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true, EntryPoint = "RegisterPowerSettingNotification", CharSet = CharSet.Unicode)]
-    private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
-
-    [DllImport("user32.dll", SetLastError = true, EntryPoint = "UnregisterPowerSettingNotification", CharSet = CharSet.Unicode)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
-
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-    [DllImport("user32.dll", CharSet = CharSet.Auto)]
-    private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern uint GetDpiForWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(IntPtr hWnd);
-
     [Flags]
     private enum TrackingPauseReason
     {
@@ -100,7 +50,6 @@ public sealed partial class MainWindow : Window, IDisposable
     private bool _startupInitialized;
     private bool _trackingRequested;
     private TrackingPauseReason _trackingPauseReasons;
-    private bool _isChartDirty;
     private bool _isReloading;
     private bool _resetInProgress;
     private int _tickCount;
@@ -434,6 +383,7 @@ public sealed partial class MainWindow : Window, IDisposable
             _viewModel.SelectedEndDate = end;
             RangeListMode.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
             _viewModel.ShowAppTotals = end.HasValue && RangeListMode.SelectedIndex == 0;
+            _viewModel.Records.Clear();
             _viewModel.RankedApps.Clear();
             AveragePanel.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
 
@@ -563,7 +513,7 @@ public sealed partial class MainWindow : Window, IDisposable
                     {
                         InvalidateUsageView();
                         _viewModel.Records.Clear();
-                        UpdateChartViewMode([]);
+                        UpdateUsageChart([]);
                         ShowHistory(HistoryState.Ready);
                     }
                 }
