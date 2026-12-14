@@ -601,6 +601,231 @@ public sealed class ReportEngineParityTests : LedgerFixture
         Assert.AreEqual(finalized.StorageKey, clone.FinalizedKey);
     }
 
+    [TestMethod]
+    public void GetRangeReportWithLive_PreWarmedCacheOverflow365DayQuery_PreservesEarlyDaysAndWarmHits()
+    {
+        var today = new DateTime(2026, 12, 14, 12, 0, 0);
+        var start2025 = new DateTime(2025, 1, 1);
+        var end2025 = new DateTime(2025, 12, 31);
+        var emptySnap = new UsageReportSnapshot([], null, null);
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(
+            PersistenceResult.Saved,
+            db.SaveSliceWithResult(MakeSlice("code", "VS Code", new DateTime(2025, 1, 10, 10, 0, 0), 7200, TimeSpan.Zero)));
+
+        var legacyRows = db.GetDashboardRecordsWithLive(start2025, end2025, emptySnap)!;
+        var legacyUsage = DashboardUsage.Calculate(legacyRows, start2025, end2025, today);
+        var legacyListed = DashboardUsage.ListedApps(legacyUsage.Visits).ToArray();
+        var legacyMost = DashboardUsage.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
+        var legacyDaily = ChartHelper.CalculateDailyHours(legacyUsage.ActiveVisits, start2025, 365, today);
+
+        // Warm 800 days so a subsequent 365-day query crosses the 1,096-day cache cap mid-stream.
+        _ = db.GetRangeReportWithLive(new DateTime(2020, 1, 1), new DateTime(2022, 3, 10), emptySnap, today);
+
+        for (int pass = 0; pass < 3; pass++)
+        {
+            var report = db.GetRangeReportWithLive(start2025, end2025, emptySnap, today)!;
+            AssertRangeParity(legacyUsage, legacyListed, legacyMost, legacyDaily, report);
+            Assert.AreEqual(TimeSpan.FromHours(2), report.Summary.Total);
+            Assert.HasCount(1, report.ListedApps);
+            Assert.AreEqual(2.0, report.DailyHours![9], 1e-12);
+        }
+
+        // Partial-hit + eviction: seed early 2025 hits first, fill the rest of the cache to capacity, then query all of 2025.
+        using var dbPartial = OpenDatabaseAt(DatabasePath);
+        _ = dbPartial.GetRangeReportWithLive(start2025, new DateTime(2025, 1, 10), emptySnap, today);
+        _ = dbPartial.GetRangeReportWithLive(new DateTime(2019, 1, 1), new DateTime(2021, 12, 21), emptySnap, today);
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var partialReport = dbPartial.GetRangeReportWithLive(start2025, end2025, emptySnap, today)!;
+            AssertRangeParity(legacyUsage, legacyListed, legacyMost, legacyDaily, partialReport);
+        }
+    }
+
+    [TestMethod]
+    public void GetRangeReportWithLive_SingleRangeExceedingCacheCapacity_PreservesAllDays()
+    {
+        var today = new DateTime(2026, 12, 14, 12, 0, 0);
+        var rangeStart = new DateTime(2023, 1, 1);
+        var rangeEnd = new DateTime(2026, 1, 4); // 1,100 days (> MaxCachedDays = 1,096)
+        var emptySnap = new UsageReportSnapshot([], null, null);
+
+        using (var seedDb = OpenDatabase())
+        {
+            Assert.AreEqual(
+                PersistenceResult.Saved,
+                seedDb.SaveSliceWithResult(MakeSlice("firefox", "Firefox", new DateTime(2023, 1, 10, 10, 0, 0), 10800, TimeSpan.Zero)));
+            Assert.AreEqual(
+                PersistenceResult.Saved,
+                seedDb.SaveSliceWithResult(MakeSlice("code", "VS Code", new DateTime(2025, 1, 10, 10, 0, 0), 7200, TimeSpan.Zero)));
+        }
+
+        using var freshDb = OpenDatabaseAt(DatabasePath);
+        var report = freshDb.GetRangeReportWithLive(rangeStart, rangeEnd, emptySnap, today)!;
+
+        var legacyRows = freshDb.GetDashboardRecordsWithLive(rangeStart, rangeEnd, emptySnap)!;
+        var legacyUsage = DashboardUsage.Calculate(legacyRows, rangeStart, rangeEnd, today);
+        var legacyListed = DashboardUsage.ListedApps(legacyUsage.Visits).ToArray();
+        var legacyMost = DashboardUsage.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
+        var legacyDaily = ChartHelper.CalculateDailyHours(legacyUsage.ActiveVisits, rangeStart, 1100, today);
+
+        AssertRangeParity(legacyUsage, legacyListed, legacyMost, legacyDaily, report);
+        Assert.AreEqual(TimeSpan.FromHours(5), report.Summary.Total);
+        Assert.HasCount(2, report.ListedApps);
+        Assert.AreEqual("firefox", report.MostUsed.ProcessName);
+        Assert.AreEqual(3.0, report.DailyHours![9], 1e-12);
+        Assert.AreEqual(2.0, report.DailyHours![(new DateTime(2025, 1, 10) - rangeStart).Days], 1e-12);
+
+        // Warm 365-day follow-up inside the tail of the 1,100-day query must remain intact.
+        var followUp = freshDb.GetRangeReportWithLive(new DateTime(2025, 1, 1), new DateTime(2025, 12, 31), emptySnap, today)!;
+        Assert.AreEqual(TimeSpan.FromHours(2), followUp.Summary.Total);
+        Assert.HasCount(1, followUp.ListedApps);
+    }
+
+    [TestMethod]
+    public void GetDailyReportWithLive_IncludeHourlyFalse_FoldsEligibleOpenLiveVisitAndSkipsRepresented()
+    {
+        var today = new DateTime(2026, 12, 14, 12, 0, 0);
+        var day = today.Date;
+
+        using var db = OpenDatabase();
+
+        UsageReportSnapshot MakeLiveSnap(string process, string appName, TimeSpan duration, Task<UsageSlice?>? finalizeTask = null) =>
+            new(
+                [],
+                new UsageReportSnapshot.LiveVisit(
+                    new AppUsageRecord
+                    {
+                        ProcessName = process,
+                        ApplicationName = appName,
+                        WindowTitle = "Editor Tab",
+                        WindowHandle = (IntPtr)77,
+                        ProcessId = 2048,
+                        Date = day,
+                        StartTime = day.AddHours(11),
+                        IsFocused = true,
+                        _accumulatedDuration = duration
+                    },
+                    finalizeTask ?? new TaskCompletionSource<UsageSlice?>().Task),
+                null);
+
+        // Live-only on initialized empty DB with includeHourly: false must match includeHourly: true on Summary/ListedApps/MostUsed/DetailRows.
+        var noHourly = db.GetDailyReportWithLive(day, MakeLiveSnap("code", "VS Code", TimeSpan.FromMinutes(10)), today, includeHourly: false)!;
+        var withHourly = db.GetDailyReportWithLive(day, MakeLiveSnap("code", "VS Code", TimeSpan.FromMinutes(10)), today, TimeZoneInfo.Utc, includeHourly: true)!;
+
+        Assert.IsNull(noHourly.HourlyHours);
+        Assert.IsNull(noHourly.HasHourlySlot);
+        Assert.AreEqual(TimeSpan.FromMinutes(10), noHourly.Summary.Total);
+        Assert.AreEqual(withHourly.Summary.Total, noHourly.Summary.Total);
+        Assert.AreEqual("code", noHourly.MostUsed.ProcessName);
+        Assert.AreEqual(TimeSpan.FromMinutes(10), noHourly.MostUsed.Duration);
+        Assert.AreEqual((IntPtr)77, noHourly.MostUsed.Record.WindowHandle);
+        Assert.AreEqual(2048, noHourly.MostUsed.Record.ProcessId);
+        Assert.AreEqual("Editor Tab", noHourly.MostUsed.Record.WindowTitle);
+        Assert.HasCount(1, noHourly.ListedApps);
+        Assert.AreEqual(TimeSpan.FromMinutes(10), noHourly.ListedApps[0].Duration);
+        Assert.IsNotNull(noHourly.DetailRows);
+        Assert.HasCount(1, noHourly.DetailRows);
+        Assert.AreEqual(TimeSpan.FromMinutes(10), noHourly.DetailRows[0].Duration);
+
+        // Saved + active open live visit combines cleanly without double-counting DetailRows.
+        var saved = MakeSlice("firefox", "Firefox", day.AddHours(9), 1200, TimeSpan.Zero);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(saved));
+
+        var combined = db.GetDailyReportWithLive(day, MakeLiveSnap("code", "VS Code", TimeSpan.FromMinutes(10)), today, includeHourly: false)!;
+        Assert.IsNull(combined.HourlyHours);
+        Assert.AreEqual(TimeSpan.FromMinutes(30), combined.Summary.Total);
+        Assert.AreEqual("firefox", combined.MostUsed.ProcessName);
+        Assert.HasCount(2, combined.ListedApps);
+        Assert.HasCount(2, combined.DetailRows!);
+
+        // Idle open live visit folds into IdleTotal without inflating active Total.
+        var idleReport = db.GetDailyReportWithLive(
+            day, MakeLiveSnap(AppUsageRecord.IdleProcessName, AppUsageRecord.IdleProcessName, TimeSpan.FromMinutes(5)), today, includeHourly: false)!;
+        Assert.AreEqual(TimeSpan.FromMinutes(20), idleReport.Summary.Total);
+        Assert.AreEqual(TimeSpan.FromMinutes(5), idleReport.Summary.IdleTotal);
+
+        // Already finalized and saved live visit is represented and must not be double-counted when includeHourly is false.
+        var finalizedSlice = MakeSlice("code", "VS Code", day.AddHours(11), 600, TimeSpan.Zero);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(finalizedSlice));
+        var represented = db.GetDailyReportWithLive(
+            day, MakeLiveSnap("code", "VS Code", TimeSpan.FromMinutes(10), Task.FromResult<UsageSlice?>(finalizedSlice)), today, includeHourly: false)!;
+        Assert.AreEqual(TimeSpan.FromMinutes(30), represented.Summary.Total);
+        Assert.HasCount(2, represented.ListedApps);
+    }
+
+    [TestMethod]
+    public void GetDailyReportWithLive_UninitializedDatabase_FallsBackToLiveOnlyAndHonorsRequireHistory()
+    {
+        var today = new DateTime(2026, 12, 14, 12, 0, 0);
+        var day = today.Date;
+        var corruptPath = CreateTrialDbPath();
+
+        try
+        {
+            File.WriteAllText(corruptPath, "not-a-valid-sqlite-database");
+            using var db = new DatabaseService(corruptPath);
+            Assert.IsFalse(db.IsDatabaseInitialized());
+
+            var liveRecord = new AppUsageRecord
+            {
+                ProcessName = "code",
+                ApplicationName = "VS Code",
+                WindowTitle = "Live Scratch",
+                WindowHandle = (IntPtr)55,
+                ProcessId = 3072,
+                Date = day,
+                StartTime = day.AddHours(11),
+                IsFocused = true,
+                _accumulatedDuration = TimeSpan.FromMinutes(10)
+            };
+            var liveSnap = new UsageReportSnapshot(
+                [],
+                new UsageReportSnapshot.LiveVisit(liveRecord, new TaskCompletionSource<UsageSlice?>().Task),
+                null);
+
+            Assert.ThrowsExactly<InvalidOperationException>(() =>
+                db.GetDailyReportWithLive(day, liveSnap, today, TimeZoneInfo.Utc, requireHistory: true));
+
+            var withHourly = db.GetDailyReportWithLive(day, liveSnap, today, TimeZoneInfo.Utc, requireHistory: false, includeHourly: true)!;
+            Assert.AreEqual(TimeSpan.FromMinutes(10), withHourly.Summary.Total);
+            Assert.AreEqual("code", withHourly.MostUsed.ProcessName);
+            Assert.AreEqual((IntPtr)55, withHourly.MostUsed.Record.WindowHandle);
+            Assert.AreEqual(3072, withHourly.MostUsed.Record.ProcessId);
+            Assert.HasCount(1, withHourly.ListedApps);
+            Assert.IsNotNull(withHourly.HourlyHours);
+            Assert.IsTrue(withHourly.HasHourlySlot![11 << 1]);
+            Assert.AreEqual(10.0 / 60.0, withHourly.HourlyHours[11 << 1], 1e-6);
+            Assert.IsNotNull(withHourly.DetailRows);
+            Assert.HasCount(1, withHourly.DetailRows);
+
+            var noHourly = db.GetDailyReportWithLive(day, liveSnap, today, chartZone: null, requireHistory: false, includeHourly: false)!;
+            Assert.IsNull(noHourly.HourlyHours);
+            Assert.IsNull(noHourly.HasHourlySlot);
+            Assert.AreEqual(TimeSpan.FromMinutes(10), noHourly.Summary.Total);
+            Assert.AreEqual("code", noHourly.MostUsed.ProcessName);
+            Assert.HasCount(1, noHourly.ListedApps);
+            Assert.HasCount(1, noHourly.DetailRows!);
+
+            var skipDetail = db.GetDailyReportWithLive(
+                day, liveSnap, today, chartZone: null, requireHistory: false, onlyListIfMissing: true, includeHourly: false)!;
+            Assert.AreEqual(TimeSpan.FromMinutes(10), skipDetail.Summary.Total);
+            Assert.IsNull(skipDetail.DetailRows);
+
+            var empty = db.GetDailyReportWithLive(day, new UsageReportSnapshot([], null, null), today, TimeZoneInfo.Utc, requireHistory: false)!;
+            Assert.AreEqual(TimeSpan.Zero, empty.Summary.Total);
+            Assert.IsEmpty(empty.ListedApps);
+            Assert.IsNotNull(empty.DetailRows);
+            Assert.IsEmpty(empty.DetailRows);
+        }
+        finally
+        {
+            CleanupTrialDb(corruptPath);
+        }
+    }
+
     private static UsageSlice MakeSlice(string process, string appName, DateTime startLocal, int seconds, TimeSpan offset)
     {
         var s = new DateTimeOffset(startLocal, offset);
