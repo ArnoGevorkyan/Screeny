@@ -1,169 +1,145 @@
-using System;
-using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 #if !UNIT_TEST
 using Microsoft.UI.Xaml.Media.Imaging;
-using Windows.Storage.Streams;
 #endif
-using System.Drawing;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using System.Threading;
 using ScreenTimeTracker.Helpers;
 
-namespace ScreenTimeTracker.Models
+namespace ScreenTimeTracker.Models;
+
+public class AppUsageRecord : INotifyPropertyChanged
 {
-    public class AppUsageRecord : ScreenyObservableObject
+    internal const string IdleProcessName = "Idle / Away";
+    internal static readonly TimeSpan LegacyVisitLimit = TimeSpan.FromHours(16);
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public int Id { get; set; }
+    public string ProcessName { get; set; } = string.Empty;
+    internal bool IsIdle => string.Equals(ProcessName, IdleProcessName, StringComparison.OrdinalIgnoreCase);
+    public int ProcessId { get; set; }
+    public string WindowTitle { get; set; } = string.Empty;
+    public IntPtr WindowHandle { get; set; }
+    public bool IsFocused { get; set; }
+    public string ApplicationName { get; set; } = string.Empty;
+    public string DisplayName => ApplicationProcessingHelper.FriendlyName(ApplicationName, null) ?? ProcessName;
+    public DateTime Date { get; set; }
+    public DateTime? LastUpdated { get; set; }
+    internal UsageSlice? FinalizedForReport { get; set; }
+    internal (DateTimeOffset Start, DateTimeOffset End)? CapturedInterval { get; init; }
+    internal bool HasPositiveInterval => CapturedInterval is { } interval
+        ? interval.End > interval.Start
+        : EndTime > StartTime;
+
+#if !UNIT_TEST
+    private BitmapImage? _appIcon;
+    private bool _loadingIcon;
+    private bool _hasResolvedIcon;
+
+    public BitmapImage? AppIcon
     {
-        internal const string IdleProcessName = "Idle / Away";
-
-        public int Id { get; set; }
-        public string ProcessName { get; set; } = string.Empty;
-        internal bool IsIdle => string.Equals(ProcessName, IdleProcessName, StringComparison.OrdinalIgnoreCase);
-        public int ProcessId { get; set; }
-        public string WindowTitle { get; set; } = string.Empty;
-        public IntPtr WindowHandle { get; set; }
-        public bool IsFocused { get; set; }
-        public string ApplicationName { get; set; } = string.Empty;
-        public string DisplayName => ApplicationProcessingHelper.FriendlyName(ApplicationName, null) ?? ProcessName;
-        public DateTime Date { get; set; }
-        public DateTime? LastUpdated { get; set; }
-        internal UsageSlice? FinalizedForReport { get; set; }
-        internal (DateTimeOffset Start, DateTimeOffset End)? CapturedInterval { get; init; }
-        internal bool HasPositiveInterval => CapturedInterval is { } interval
-            ? interval.End > interval.Start
-            : EndTime > StartTime;
-        
-#if !UNIT_TEST
-        private BitmapImage? _appIcon;
-        public BitmapImage? AppIcon
+        get => _appIcon;
+        private set
         {
-            get => _appIcon;
-            private set
-            {
-                if (_appIcon != value)
-                {
-                    _appIcon = value;
-                    NotifyPropertyChanged();
-                }
-            }
-        }
-#endif
-        
-        private DateTime _startTime;
-        public DateTime StartTime
-        {
-            get => _startTime;
-            set
-            {
-                if (_startTime != value)
-                {
-                    _startTime = value;
-                    NotifyPropertyChanged();
-                    NotifyPropertyChanged(nameof(Duration));
-                    NotifyPropertyChanged(nameof(FormattedDuration));
-                }
-            }
-        }
-
-        private DateTime? _endTime;
-        public DateTime? EndTime
-        {
-            get => _endTime;
-            set
-            {
-                if (_endTime != value)
-                {
-                    _endTime = value;
-                    NotifyPropertyChanged();
-                    NotifyPropertyChanged(nameof(Duration));
-                    NotifyPropertyChanged(nameof(FormattedDuration));
-                }
-            }
-        }
-
-        internal TimeSpan _accumulatedDuration = TimeSpan.Zero;
-        internal bool IsAggregate { get; init; }
-        internal List<StoredUsageSliceKey>? PendingReportKeys { get; set; }
-        internal static readonly TimeSpan LegacyVisitLimit = TimeSpan.FromHours(16);
-
-        public TimeSpan Duration
-        {
-            get
-            {
-                var limit = Id > 0 && EndTime == null ? LegacyVisitLimit : UsageSlice.MaximumDuration;
-                return IsAggregate || _accumulatedDuration <= limit ? _accumulatedDuration : limit;
-            }
-        }
-
-        public string FormattedDuration => TimeFormatter.FormatTimeSpan(Duration, useTotalHours: true);
-
-        public override string ToString() => $"{DisplayName}, {FormattedDuration}";
-
-        public bool IsFromDate(DateTime date)
-        {
-            return StartTime.Date == date.Date;
-        }
-
-
-        internal AppUsageRecord CreateSnapshot(TimeSpan? elapsed = null)
-        {
-            return new AppUsageRecord
-            {
-                Id = Id,
-                ProcessName = ProcessName,
-                ProcessId = ProcessId,
-                WindowTitle = WindowTitle,
-                WindowHandle = WindowHandle,
-                IsFocused = IsFocused,
-                ApplicationName = ApplicationName,
-                Date = Date,
-                LastUpdated = LastUpdated,
-                StartTime = StartTime,
-                EndTime = EndTime,
-                CapturedInterval = CapturedInterval,
-                _accumulatedDuration = elapsed ?? Duration,
-                IsAggregate = IsAggregate
-            };
-        }
-
-#if !UNIT_TEST
-        public async void LoadAppIconIfNeeded(AppUsageRecord? liveRecord = null)
-        {
-            if (_hasResolvedIcon || _loadingIcon) return;
-
-            _loadingIcon = true;
-            try
-            {
-                var loader = Services.IconLoader.Instance;
-                var icon = await loader.GetIconAsync(liveRecord ?? this);
-                _hasResolvedIcon = icon != null;
-                AppIcon = icon ?? AppIcon ?? await loader.GetFallbackIconAsync();
-            }
-            catch { /* ignore icon failures */ }
-            finally
-            {
-                _loadingIcon = false;
-            }
-        }
-
-        private bool _loadingIcon;
-        private bool _hasResolvedIcon;
-#else
-        public void LoadAppIconIfNeeded(AppUsageRecord? liveRecord = null)
-        {
-        }
-#endif
-
-        public void RaiseDurationChanged()
-        {
-            // Notify the UI that the duration-related properties have changed
-            NotifyPropertyChanged(nameof(Duration));
-            NotifyPropertyChanged(nameof(FormattedDuration));
+            if (_appIcon == value) return;
+            _appIcon = value;
+            NotifyPropertyChanged();
         }
     }
+#endif
+
+    private DateTime _startTime;
+    public DateTime StartTime
+    {
+        get => _startTime;
+        set
+        {
+            if (_startTime == value) return;
+            _startTime = value;
+            NotifyPropertyChanged();
+            RaiseDurationChanged();
+        }
+    }
+
+    private DateTime? _endTime;
+    public DateTime? EndTime
+    {
+        get => _endTime;
+        set
+        {
+            if (_endTime == value) return;
+            _endTime = value;
+            NotifyPropertyChanged();
+            RaiseDurationChanged();
+        }
+    }
+
+    internal TimeSpan _accumulatedDuration = TimeSpan.Zero;
+    internal bool IsAggregate { get; init; }
+    internal List<StoredUsageSliceKey>? PendingReportKeys { get; set; }
+
+    public TimeSpan Duration
+    {
+        get
+        {
+            var limit = Id > 0 && EndTime == null ? LegacyVisitLimit : UsageSlice.MaximumDuration;
+            return IsAggregate || _accumulatedDuration <= limit ? _accumulatedDuration : limit;
+        }
+    }
+
+    public string FormattedDuration => TimeFormatter.FormatTimeSpan(Duration, useTotalHours: true);
+
+    public override string ToString() => $"{DisplayName}, {FormattedDuration}";
+
+    public bool IsFromDate(DateTime date) => StartTime.Date == date.Date;
+
+    internal AppUsageRecord CreateSnapshot(TimeSpan? elapsed = null) => new()
+    {
+        Id = Id,
+        ProcessName = ProcessName,
+        ProcessId = ProcessId,
+        WindowTitle = WindowTitle,
+        WindowHandle = WindowHandle,
+        IsFocused = IsFocused,
+        ApplicationName = ApplicationName,
+        Date = Date,
+        LastUpdated = LastUpdated,
+        StartTime = StartTime,
+        EndTime = EndTime,
+        CapturedInterval = CapturedInterval,
+        _accumulatedDuration = elapsed ?? Duration,
+        IsAggregate = IsAggregate
+    };
+
+#if !UNIT_TEST
+    public async void LoadAppIconIfNeeded(AppUsageRecord? liveRecord = null)
+    {
+        if (_hasResolvedIcon || _loadingIcon) return;
+
+        _loadingIcon = true;
+        try
+        {
+            var loader = Services.IconLoader.Instance;
+            var icon = await loader.GetIconAsync(liveRecord ?? this);
+            _hasResolvedIcon = icon != null;
+            AppIcon = icon ?? AppIcon ?? await loader.GetFallbackIconAsync();
+        }
+        catch { /* ignore icon failures */ }
+        finally
+        {
+            _loadingIcon = false;
+        }
+    }
+#else
+    public void LoadAppIconIfNeeded(AppUsageRecord? liveRecord = null) { }
+#endif
+
+    public void RaiseDurationChanged()
+    {
+        NotifyPropertyChanged(nameof(Duration));
+        NotifyPropertyChanged(nameof(FormattedDuration));
+    }
+
+    private void NotifyPropertyChanged([CallerMemberName] string propertyName = "") =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }

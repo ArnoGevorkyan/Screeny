@@ -3,6 +3,15 @@ using ScreenTimeTracker.Models;
 
 namespace ScreenTimeTracker.Services;
 
+public enum PersistenceResult
+{
+    Saved,
+    DuplicateIgnored,
+    RetryableFailure,
+    FatalFailure,
+    AccessFailure
+}
+
 internal sealed class UsageSliceWriter(DatabaseService database, Action<PersistenceHealthStatus, bool, UsageSlice?> reportHealth)
 {
     private const int MaxPendingSlices = 1024;
@@ -77,9 +86,7 @@ internal sealed class UsageSliceWriter(DatabaseService database, Action<Persiste
             if (drain != null)
                 await drain.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
         }
-        catch (TimeoutException)
-        {
-        }
+        catch (TimeoutException) { }
 
         lock (_gate) return _pending.Count == 0;
     }

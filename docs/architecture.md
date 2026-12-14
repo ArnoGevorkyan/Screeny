@@ -2,7 +2,7 @@
 
 ## Startup and tracking
 
-[Program.cs](../Program.cs) recognizes startup from the packaged Windows startup task or an exact, case-insensitive `--startup`, `/startup`, or `-startup` argument. It uses the same decision whether or not another instance is running. [App.xaml.cs](../App.xaml.cs) initializes SQLite and shows the window on manual launches and on first run. A later startup launch can leave the window hidden, but [MainWindow.xaml.cs](../MainWindow.xaml.cs) still starts tracking and the notification area icon. [MainWindow.Logic.cs](../MainWindow.Logic.cs) combines the user's tracking choice with temporary pause reasons such as sleep and display off.
+[Program.cs](../Program.cs) recognizes startup from the packaged Windows startup task or an exact, case-insensitive `--startup`, `/startup`, or `-startup` argument. It uses the same decision whether or not another instance is running. [App.xaml.cs](../App.xaml.cs) initializes SQLite and shows the window on manual launches and on first run. A later startup launch can leave the window hidden, but [MainWindow.xaml.cs](../MainWindow.xaml.cs) still starts tracking, registers the notification area icon, and combines the user's tracking choice with temporary pause reasons such as sleep and display off.
 
 If a known interactive launch fails before `App` takes over, Screeny attempts a redacted local diagnostic and shows a Windows dialog with retry instructions. Startup tasks and explicit startup switches do not show this dialog. A failed request to reopen a running Screeny never starts another tracker.
 
@@ -32,7 +32,7 @@ The database path in code is `%LOCALAPPDATA%\ScreenTimeTracker\screentime.db`. W
 
 ## Dashboard
 
-[MainWindow.xaml](../MainWindow.xaml) defines the dashboard. [MainViewModel.cs](../MainViewModel.cs) holds the selected dates, tracking status, and commands. The [date picker](../Helpers/DatePickerPopup.cs) supplies a day or a preset range, and [ChartHelper](../Helpers/ChartHelper.cs) draws the charts. The window sets the date button and summary captions from the committed selection, not from a history read.
+[MainWindow.xaml](../MainWindow.xaml) defines the dashboard. [MainViewModel.cs](../MainViewModel.cs) holds the selected dates, tracking status, and displayed app lists. The [date picker](../Helpers/DatePickerPopup.cs) supplies a day or a preset range, and [ChartHelper](../Helpers/ChartHelper.cs) draws the charts. The window sets the date button and summary captions from the committed selection, not from a history read.
 
 Reports merge three sources at read time: SQLite rows, finalized slices still in the writer queue, and the open record. A row already in SQLite wins over its queued or open copy. The merge uses the same date, process, start, and end key as the writer. Reports never save usage.
 

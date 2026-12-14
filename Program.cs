@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -110,8 +111,7 @@ internal static class Program
     private static int ReportLaunchFailure(string diagnostic, bool reportToUser)
     {
         App.WriteToLog(diagnostic);
-        if (reportToUser)
-            App.ShowLaunchError();
+        if (reportToUser) App.ShowLaunchError();
         return 1;
     }
 
@@ -129,29 +129,17 @@ internal static class Program
                 try
                 {
                     if (await server.ReadAsync(command, readDeadline.Token) == 1 && command[0] == ShowWindow)
-                    {
                         dispatcher.TryEnqueue(app.ShowExistingWindow);
-                    }
                 }
-                catch (OperationCanceledException) when (readDeadline.IsCancellationRequested)
-                {
-                }
-                catch (IOException)
-                {
-                }
-                finally
-                {
-                    server.Disconnect();
-                }
+                catch (OperationCanceledException) when (readDeadline.IsCancellationRequested) { }
+                catch (IOException) { }
+                finally { server.Disconnect(); }
             }
         }
-        catch (Exception ex) when (stopping.IsCancellationRequested ||
-            ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (stopping.IsCancellationRequested || ex is IOException or UnauthorizedAccessException)
         {
             if (!stopping.IsCancellationRequested)
-            {
                 App.WriteToLog($"Screeny activation listener stopped: 0x{ex.HResult:X8}.");
-            }
         }
     }
 
@@ -163,7 +151,7 @@ internal static class Program
         {
             0 => family.ToString(),
             NoPackage => string.Empty,
-            int error => throw new System.ComponentModel.Win32Exception(error)
+            int error => throw new Win32Exception(error)
         };
     }
 
