@@ -120,6 +120,7 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             root.DataContext = _viewModel;
             root.Loaded += MainWindow_Loaded;
+            root.ActualThemeChanged += Window_ActualThemeChanged;
         }
 
         _hWnd = WindowNative.GetWindowHandle(this);
@@ -237,7 +238,6 @@ public sealed partial class MainWindow : Window, IDisposable
         {
             AppWindow.Title = "Screeny";
             AppWindow.TitleBar.ExtendsContentIntoTitleBar = true;
-            AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
             AppWindow.TitleBar.ButtonBackgroundColor = Colors.Transparent;
             AppWindow.TitleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
 
@@ -306,6 +306,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
         SetUpWindow();
         SetTitleBar(AppTitleBar);
+        InitializeWindowTheme();
 
         _viewModel.SelectedDate = DateTime.Today;
         UpdatePeriodCaptions();
@@ -644,6 +645,7 @@ public sealed partial class MainWindow : Window, IDisposable
         UnregisterPowerNotification(ref _hSystemAwayMode, "away mode");
         RestoreWindowProc();
 
+        DisposeWindowTheme();
         AppWindow.Closing -= AppWindow_Closing;
         AppWindow.Changed -= AppWindow_Changed;
 
@@ -667,7 +669,11 @@ public sealed partial class MainWindow : Window, IDisposable
         _trackingService.UsageSliceFinalized -= TrackingService_UsageSliceFinalized;
         _datePickerPopup.SingleDateSelected -= DatePickerPopup_SingleDateSelected;
         _datePickerPopup.DateRangeSelected -= DatePickerPopup_DateRangeSelected;
-        if (Content is FrameworkElement root) root.Loaded -= MainWindow_Loaded;
+        if (Content is FrameworkElement root)
+        {
+            root.Loaded -= MainWindow_Loaded;
+            root.ActualThemeChanged -= Window_ActualThemeChanged;
+        }
         if (_trayIconHelper != null)
         {
             _trayIconHelper.ShowClicked -= TrayIcon_ShowClicked;

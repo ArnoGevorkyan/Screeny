@@ -141,7 +141,6 @@
                             x:Name="UsageChartLive"
                             Height="160"
                             Loaded="Chart_Loaded"
-                            Unloaded="Chart_Unloaded"
                             TooltipPosition="Top"/>
                     </helpers:HourlyChartHost>
                 </Grid>
