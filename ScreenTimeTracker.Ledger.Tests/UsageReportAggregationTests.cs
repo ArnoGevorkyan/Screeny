@@ -4,6 +4,7 @@ using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
 using ScreenTimeTracker.Tests;
+using Windows.Media.Control;
 
 namespace ScreenTimeTracker.Ledger.Tests;
 
@@ -311,6 +312,163 @@ public sealed class UsageReportAggregationTests : LedgerFixture
 
         var stored = db.GetRawRecordsForDateRange(Start.Date, Start.Date).Single();
         Assert.IsNull(stored.EndTime);
+    }
+
+    [TestMethod]
+    public async Task Reports_BoundarySkewedLiveVisit_MatchesAppListUsageTimeAndCharts()
+    {
+        using var db = OpenDatabase();
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
+        var zone = TimeZoneInfo.Local;
+        var today = Start.Date;
+        var baseOffset = zone.GetUtcOffset(today.AddHours(10));
+        var t0 = new DateTimeOffset(today.AddHours(10), baseOffset);
+
+        var wall = t0;
+        var mono = TimeSpan.Zero;
+        using var tracker = new WindowTrackingService
+        {
+            ClockForTest = () => new WindowTrackingService.ClockReading(wall, mono, zone),
+            TickCountForTest = () => (int)mono.TotalMilliseconds,
+            ReadLastInputForTest = () => (true, (uint)mono.TotalMilliseconds),
+            RequestMediaManagerForTest = () => Task.FromResult(new GlobalSystemMediaTransportControlsSessionManager()),
+            ReadWindowOwnerForTest = h => ((uint)h, (uint)h)
+        };
+        tracker.UsageSliceFinalized += (_, s) => writer.Enqueue(s);
+
+        try
+        {
+            tracker.StartTracking();
+            tracker.ProcessWindowChangeForTest((IntPtr)1, 101, "AppA", "A");
+
+            // 10s monotonic elapsed while wall clock nudged backward 200ms (routine NTP drift <= 1s).
+            // StartSegment clamps AppB's StartTime forward to 10:00:10.000 so adjacent visits stay contiguous.
+            mono += TimeSpan.FromSeconds(10);
+            wall = t0 + TimeSpan.FromSeconds(9.8);
+            tracker.ProcessWindowChangeForTest((IntPtr)2, 102, "AppB", "B");
+
+            // 12s monotonic elapsed -> wall = 10:00:21.800, AppB EndTime = 10:00:22.000 > wall.
+            mono += TimeSpan.FromSeconds(12);
+            wall = t0 + TimeSpan.FromSeconds(21.8);
+            tracker.PollForTest();
+
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+
+            var live = tracker.CaptureLiveVisit(today);
+            var pending = writer.SnapshotPending(today, today);
+            var snapshot = new UsageReportSnapshot(pending, live, null);
+            var hourlyRecords = new List<AppUsageRecord>();
+            var listRows = db.GetDetailRecordsWithLive(today, snapshot, hourlyRecords, requireHistory: true)!;
+            var dashboard = DashboardUsage.Calculate(hourlyRecords, today, today, wall.DateTime);
+            var hourlyBins = ChartHelper.CalculateHourlyHours(dashboard.ActiveVisits, zone, wall.DateTime, out _);
+            var dailyBars = ChartHelper.CalculateDailyHours(dashboard.ActiveVisits, today, 1, wall.DateTime);
+
+            Assert.IsTrue(listRows.Any(r => r.ProcessName == "AppB"));
+            Assert.IsTrue(dashboard.Visits.Any(r => r.ProcessName == "AppB"));
+            Assert.AreEqual(22.0, listRows.Sum(r => r.Duration.TotalSeconds), 0.001);
+            Assert.AreEqual(22.0, dashboard.Total.TotalSeconds, 0.001);
+            Assert.AreEqual(22.0 / 3600.0, hourlyBins.Sum(), 1e-9);
+            Assert.AreEqual(22.0 / 3600.0, dailyBars[0], 1e-9);
+        }
+        finally
+        {
+            writer.Stop();
+        }
+    }
+
+    [TestMethod]
+    public async Task Reports_BackwardClockSteppedLiveVisit_IncludesActiveAndIdleWhileRejectingInvalidRows()
+    {
+        using var db = OpenDatabase();
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
+        var zone = TimeZoneInfo.Local;
+        var today = Start.Date;
+        var baseOffset = zone.GetUtcOffset(today.AddHours(10));
+        var t0 = new DateTimeOffset(today.AddHours(10), baseOffset);
+
+        var wall = t0;
+        var mono = TimeSpan.Zero;
+        uint lastInputMs = 0;
+        using var tracker = new WindowTrackingService
+        {
+            ClockForTest = () => new WindowTrackingService.ClockReading(wall, mono, zone),
+            TickCountForTest = () => (int)mono.TotalMilliseconds,
+            ReadLastInputForTest = () => (true, lastInputMs),
+            RequestMediaManagerForTest = () => Task.FromResult(new GlobalSystemMediaTransportControlsSessionManager()),
+            ReadWindowOwnerForTest = h => ((uint)h, (uint)h)
+        };
+        tracker.UsageSliceFinalized += (_, s) => writer.Enqueue(s);
+
+        try
+        {
+            tracker.StartTracking();
+            tracker.ProcessWindowChangeForTest((IntPtr)1, 101, "AppA", "A");
+
+            // Manual 5-minute backward clock step on Today during an open active visit.
+            mono += TimeSpan.FromSeconds(15);
+            lastInputMs = (uint)mono.TotalMilliseconds;
+            wall = t0 - TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(15);
+            tracker.PollForTest();
+
+            var activeSnap = new UsageReportSnapshot(writer.SnapshotPending(today, today), tracker.CaptureLiveVisit(today), null);
+            var activeHourly = new List<AppUsageRecord>();
+            var activeList = db.GetDetailRecordsWithLive(today, activeSnap, activeHourly, requireHistory: true)!;
+            var activeUsage = DashboardUsage.Calculate(activeHourly, today, today, wall.DateTime);
+            Assert.AreEqual(15.0, activeList.Sum(r => r.Duration.TotalSeconds), 0.001);
+            Assert.AreEqual(15.0, activeUsage.Total.TotalSeconds, 0.001);
+            Assert.AreEqual(15.0 / 3600.0, ChartHelper.CalculateHourlyHours(activeUsage.ActiveVisits, zone, wall.DateTime, out _).Sum(), 1e-9);
+            Assert.AreEqual(15.0 / 3600.0, ChartHelper.CalculateDailyHours(activeUsage.ActiveVisits, today, 1, wall.DateTime)[0], 1e-9);
+
+            // Enter Idle / Away (live _idleRecord has Id == 0 and IsFocused == false) while wall clock is still stepped back.
+            mono += TimeSpan.FromSeconds(305);
+            wall = t0 - TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(320);
+            tracker.PollForTest();
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+
+            var idleSnap = new UsageReportSnapshot(writer.SnapshotPending(today, today), tracker.CaptureLiveVisit(today), null);
+            var idleHourly = new List<AppUsageRecord>();
+            var idleList = db.GetDetailRecordsWithLive(today, idleSnap, idleHourly, requireHistory: true)!;
+            var idleUsage = DashboardUsage.Calculate(idleHourly, today, today, wall.DateTime);
+            Assert.IsTrue(idleList.Any(r => r.IsIdle && r.Duration >= TimeSpan.FromSeconds(300)));
+            Assert.AreEqual(idleList.Where(r => r.IsIdle).Sum(r => r.Duration.TotalSeconds), idleUsage.IdleTotal.TotalSeconds, 0.001);
+            Assert.AreEqual(15.0, idleUsage.Total.TotalSeconds, 0.001);
+
+            // Future-day, null-EndTime, focused-stored, and non-positive-interval records must still be excluded.
+            var invalid = new[]
+            {
+                new AppUsageRecord
+                {
+                    Id = 0, ProcessName = "FutureDay", Date = today.AddDays(1),
+                    StartTime = today.AddDays(1).AddHours(9), EndTime = today.AddDays(1).AddHours(10),
+                    _accumulatedDuration = TimeSpan.FromHours(1)
+                },
+                new AppUsageRecord
+                {
+                    Id = 0, ProcessName = "UnfinishedLive", Date = today,
+                    StartTime = today.AddHours(9), EndTime = null, IsFocused = true,
+                    _accumulatedDuration = TimeSpan.FromMinutes(10)
+                },
+                new AppUsageRecord
+                {
+                    Id = 99, ProcessName = "LegacyFocused", Date = today,
+                    StartTime = today.AddHours(9), EndTime = today.AddHours(10), IsFocused = true,
+                    _accumulatedDuration = TimeSpan.FromHours(1)
+                },
+                new AppUsageRecord
+                {
+                    Id = 0, ProcessName = "Inverted", Date = today,
+                    StartTime = today.AddHours(10), EndTime = today.AddHours(9),
+                    _accumulatedDuration = TimeSpan.FromHours(1)
+                }
+            };
+            var rejected = DashboardUsage.Calculate(invalid, today, today.AddDays(2), wall.DateTime);
+            Assert.AreEqual(TimeSpan.Zero, rejected.Total);
+            Assert.IsEmpty(rejected.Visits);
+        }
+        finally
+        {
+            writer.Stop();
+        }
     }
 
     private static void AssertReports(DatabaseService db, Func<UsageReportSnapshot> capture,

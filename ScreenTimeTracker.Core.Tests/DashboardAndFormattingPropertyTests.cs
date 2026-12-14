@@ -160,6 +160,123 @@ public sealed class DashboardAndFormattingPropertyTests
             trials: 250);
     }
 
+    private sealed record SkewedLiveCase(
+        int TodayHour,
+        int TodayMinute,
+        int SkewKind,
+        int SkewMs,
+        int LiveDurationMs,
+        bool LiveIsIdle,
+        int SavedCount,
+        int[] SavedDurationsMs);
+
+    [TestMethod]
+    public void DashboardUsage_BoundarySkewAndBackwardClockStepLiveVisits_PreserveParityAndRejectInvalidRows()
+    {
+        PropertyCheck.ForAll(
+            generate: rng =>
+            {
+                int savedCount = rng.NextInt(0, 6);
+                var savedDurs = new int[savedCount];
+                for (int i = 0; i < savedCount; i++)
+                    savedDurs[i] = rng.EdgeOrRange(1000, 600_000, [1000, 4999, 5000, 10_000, 60_000], 0.4);
+                return new SkewedLiveCase(
+                    TodayHour: rng.EdgeOrRange(1, 22, [1, 10, 12, 22], 0.4),
+                    TodayMinute: rng.NextInt(0, 59),
+                    SkewKind: rng.NextInt(0, 2), // 0 = normal, 1 = <=1s NTP clamp, 2 = backward clock step
+                    SkewMs: rng.EdgeOrRange(1, 14_400_000, [1, 200, 999, 1000, 120_000, 3_600_000], 0.5),
+                    LiveDurationMs: rng.EdgeOrRange(5000, 600_000, [5000, 12_000, 60_000, 300_000], 0.5),
+                    LiveIsIdle: rng.NextBool(0.25),
+                    SavedCount: savedCount,
+                    SavedDurationsMs: savedDurs);
+            },
+            property: c =>
+            {
+                var today = new DateTime(2026, 6, 15);
+                var now = today.AddHours(c.TodayHour).AddMinutes(c.TodayMinute);
+                var records = new List<AppUsageRecord>();
+                long expectedActiveTicks = 0;
+                long expectedIdleTicks = 0;
+
+                for (int i = 0; i < c.SavedCount; i++)
+                {
+                    var dur = TimeSpan.FromMilliseconds(c.SavedDurationsMs[i]);
+                    var s = today.AddHours(1).AddMinutes(i * 15);
+                    records.Add(new AppUsageRecord
+                    {
+                        Id = i + 1,
+                        ProcessName = "SavedApp",
+                        ApplicationName = "SavedApp",
+                        Date = today,
+                        StartTime = s,
+                        EndTime = s + dur,
+                        _accumulatedDuration = dur
+                    });
+                    expectedActiveTicks += dur.Ticks;
+                }
+
+                var liveDur = TimeSpan.FromMilliseconds(c.LiveDurationMs);
+                DateTime liveStart = c.SkewKind switch
+                {
+                    0 => now - liveDur,
+                    1 => now - liveDur + TimeSpan.FromMilliseconds(Math.Min(1000, c.SkewMs)),
+                    _ => now + TimeSpan.FromMilliseconds(Math.Min(c.SkewMs, (int)Math.Max(1000, (today.AddDays(1) - now - liveDur - TimeSpan.FromSeconds(1)).TotalMilliseconds)))
+                };
+                if (liveStart < today) liveStart = today;
+
+                var liveRecord = new AppUsageRecord
+                {
+                    Id = 0,
+                    ProcessName = c.LiveIsIdle ? AppUsageRecord.IdleProcessName : "LiveApp",
+                    ApplicationName = c.LiveIsIdle ? AppUsageRecord.IdleProcessName : "LiveApp",
+                    Date = today,
+                    StartTime = liveStart,
+                    EndTime = liveStart + liveDur,
+                    IsFocused = !c.LiveIsIdle,
+                    _accumulatedDuration = liveDur
+                };
+                records.Add(liveRecord);
+                if (c.LiveIsIdle) expectedIdleTicks += liveDur.Ticks;
+                else expectedActiveTicks += liveDur.Ticks;
+
+                // Add invalid records that must never be counted.
+                records.Add(new AppUsageRecord
+                {
+                    Id = 0, ProcessName = "FutureDay", Date = today.AddDays(1),
+                    StartTime = today.AddDays(1).AddHours(1), EndTime = today.AddDays(1).AddHours(2),
+                    _accumulatedDuration = TimeSpan.FromHours(1)
+                });
+                records.Add(new AppUsageRecord
+                {
+                    Id = 0, ProcessName = "NullEnd", Date = today,
+                    StartTime = today.AddHours(2), EndTime = null, IsFocused = true,
+                    _accumulatedDuration = TimeSpan.FromMinutes(10)
+                });
+                records.Add(new AppUsageRecord
+                {
+                    Id = 999, ProcessName = "StoredFocused", Date = today,
+                    StartTime = today.AddHours(3), EndTime = today.AddHours(4), IsFocused = true,
+                    _accumulatedDuration = TimeSpan.FromHours(1)
+                });
+                records.Add(new AppUsageRecord
+                {
+                    Id = 0, ProcessName = "Inverted", Date = today,
+                    StartTime = today.AddHours(5), EndTime = today.AddHours(4),
+                    _accumulatedDuration = TimeSpan.FromHours(1)
+                });
+
+                var report = DashboardUsage.Calculate(records, today, today.AddDays(2), now);
+                Assert.IsTrue(report.Visits.Contains(liveRecord), "Valid live visit on Today must never be dropped.");
+                Assert.AreEqual(TimeSpan.FromTicks(expectedActiveTicks), report.Total);
+                Assert.AreEqual(TimeSpan.FromTicks(expectedIdleTicks), report.IdleTotal);
+                Assert.HasCount(c.SavedCount + 1, report.Visits);
+
+                var listed = DashboardUsage.ListedApps(report.Visits).ToList();
+                Assert.IsTrue(listed.Any(x => x.ProcessName == liveRecord.ProcessName && x.Duration == liveDur));
+            },
+            trials: 250);
+    }
+
     [TestMethod]
     public void RankAppsAndListedApps_GroupBeforeThresholdAndSortDeterministically()
     {

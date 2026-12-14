@@ -218,8 +218,8 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
                 cachedDayEnd = dayTicks + TimeSpan.TicksPerDay;
             }
             if (dayTicks < startTicks || dayTicks > maxDayTicks ||
-                record.EndTime is not { } endTime || !record.HasPositiveInterval ||
-                (record.Id != 0 ? record.IsFocused : endTime > now))
+                !record.EndTime.HasValue || !record.HasPositiveInterval ||
+                (record.Id != 0 && record.IsFocused))
                 return;
 
             var rawProcess = record.ProcessName ?? string.Empty;
