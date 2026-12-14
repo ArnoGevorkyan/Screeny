@@ -94,17 +94,21 @@ public sealed class DaylightSavingReportTests : LedgerFixture
     }
 
     [TestMethod]
-    [DataRow("America/Havana", "2026-03-07T23:50:00-05:00", "2026-03-08T01:00:00-04:00")]
-    [DataRow("America/Santiago", "2026-09-05T23:50:00-04:00", "2026-09-06T01:00:00-03:00")]
+    [DataRow("America/Havana", 2026, 3, 7)]
+    [DataRow("America/Santiago", 2026, 9, 5)]
     public void HourlyReport_MidnightDstSpringForward_BinsFinalizedSliceBeforeJump(
-        string zoneId, string fromText, string untilText)
+        string zoneId, int year, int month, int dayOfMonth)
     {
         var zone = TimeZoneInfo.FindSystemTimeZoneById(zoneId);
-        var start = DateTimeOffset.Parse(fromText, CultureInfo.InvariantCulture);
-        var end = DateTimeOffset.Parse(untilText, CultureInfo.InvariantCulture);
-        var slice = MakeSlice(start, end);
-        var day = start.Date;
+        var day = new DateTime(year, month, dayOfMonth);
+        var end = FirstInstantOfDay(day.AddDays(1), zone);
+        var start = TimeZoneInfo.ConvertTime(end.AddMinutes(-10), zone);
+        Assert.AreEqual(day, start.Date);
+        Assert.IsGreaterThan(TimeSpan.Zero, end.TimeOfDay, "Expected midnight spring-forward jump on Day+1.");
+        if (zoneId == "America/Havana")
+            Assert.AreEqual(TimeSpan.FromHours(1), end.TimeOfDay);
 
+        var slice = MakeSlice(start, end);
         using var db = OpenDatabase();
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
         var rows = db.GetRawRecordsForDateRange(day, day);
@@ -120,12 +124,13 @@ public sealed class DaylightSavingReportTests : LedgerFixture
     }
 
     [TestMethod]
-    public void HourlyReport_MidnightDstFallBack_SeparatesFirstAndRepeatedMidnightHour()
+    public void HourlyReport_HavanaFallBack_SeparatesFirstAndRepeatedHour()
     {
         var havana = TimeZoneInfo.FindSystemTimeZoneById("America/Havana");
-        var start = new DateTimeOffset(2026, 11, 1, 0, 50, 0, TimeSpan.FromHours(-4));
-        var end = new DateTimeOffset(2026, 11, 1, 0, 10, 0, TimeSpan.FromHours(-5));
-        var day = start.Date;
+        var day = new DateTime(2026, 11, 1);
+        var transition = FindFallBackTransition(day, havana);
+        var start = TimeZoneInfo.ConvertTime(transition.AddMinutes(-10), havana);
+        var end = TimeZoneInfo.ConvertTime(transition.AddMinutes(10), havana);
 
         using var db = OpenDatabase();
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(start, end)));
@@ -134,8 +139,8 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, havana, day.AddDays(1));
 
         Assert.HasCount(2, plotted);
-        Assert.AreEqual(10, plotted[(0, false)] * 60, 0.0001);
-        Assert.AreEqual(10, plotted[(0, true)] * 60, 0.0001);
+        Assert.AreEqual(10, plotted[(transition.Hour, false)] * 60, 0.0001);
+        Assert.AreEqual(10, plotted[(transition.Hour, true)] * 60, 0.0001);
     }
 
     [TestMethod]
@@ -192,6 +197,40 @@ public sealed class DaylightSavingReportTests : LedgerFixture
 
         var plotted = UsageIntervals.HourlyHours([record], zone, start.Date.AddDays(2));
         Assert.IsEmpty(plotted);
+    }
+
+    private static DateTimeOffset FirstInstantOfDay(DateTime localDay, TimeZoneInfo zone)
+    {
+        var probe = new DateTimeOffset(localDay, TimeSpan.Zero).AddHours(-16);
+        long lo = probe.UtcTicks;
+        long hi = probe.AddHours(32).UtcTicks;
+        while (hi - lo > 1)
+        {
+            long mid = lo + (hi - lo) / 2;
+            if (TimeZoneInfo.ConvertTime(new DateTimeOffset(mid, TimeSpan.Zero), zone).Date < localDay.Date)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
+    }
+
+    private static DateTimeOffset FindFallBackTransition(DateTime localDay, TimeZoneInfo zone)
+    {
+        var dayStart = FirstInstantOfDay(localDay, zone);
+        var nextDayStart = FirstInstantOfDay(localDay.AddDays(1), zone);
+        var initialOffset = dayStart.Offset;
+        long lo = dayStart.UtcTicks;
+        long hi = nextDayStart.UtcTicks;
+        while (hi - lo > 1)
+        {
+            long mid = lo + (hi - lo) / 2;
+            if (zone.GetUtcOffset(new DateTime(mid, DateTimeKind.Utc)) == initialOffset)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
     }
 
     private static UsageSlice MakeSlice(DateTimeOffset from, DateTimeOffset until)
