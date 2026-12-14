@@ -128,6 +128,33 @@ def external_write(db):
     print(f"Externally inserted 2 historical rows into {db}")
 
 
+def seed_tray_race(db):
+    db.parent.mkdir(parents=True, exist_ok=True)
+    today = date.today()
+    rows = []
+    # Seed 25,000 short finalized rows across days 1..28 so ReadRangeVisitRows on Last 30 days takes ~50-100ms
+    # (realistic multi-week desktop ledger), plus 4 listed visits so UIA row verification is crisp.
+    for day_offset in range(1, 29):
+        d = today - timedelta(days=day_offset)
+        base = datetime.fromisoformat(f"{d}T08:00:00")
+        for i in range(900):
+            st = base + timedelta(seconds=i * 3)
+            et = st + timedelta(seconds=2)
+            rows.append((str(d), f"NoiseApp{i % 12}", f"Noise App {i % 12}", st.isoformat(), et.isoformat(), 2000, 0, et.isoformat()))
+    # Add 4 listed visits >= 5s
+    listed_specs = [
+        (1, "SeedEditor", "Seed Editor", "01:00", 60),
+        (2, "SeedBrowser", "Seed Browser", "01:00", 45),
+        (3, "SeedNotes", "Seed Notes", "01:00", 30),
+        (0, "SeedEditor", "Seed Editor", "01:00", 20),
+    ]
+    rows.extend(build_local_rows(today, listed_specs))
+    with closing(sqlite3.connect(db)) as conn, conn:
+        create_schema(conn)
+        insert_visits(conn, rows)
+    print(f"Seeded {len(rows)} rows for tray-restore-race on {today}")
+
+
 def seed_ui_edges(db):
     db.parent.mkdir(parents=True, exist_ok=True)
     today = date.today()
@@ -253,6 +280,8 @@ elif mode == "seed-cache-invalidation":
     seed_cache(path)
 elif mode == "seed-ui-a11y-edges":
     seed_ui_edges(path)
+elif mode == "seed-tray-restore-race":
+    seed_tray_race(path)
 elif mode == "external-write":
     external_write(path)
 elif mode == "oracle":

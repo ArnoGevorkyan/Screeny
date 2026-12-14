@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [rangelist-tray, cache-invalidation, ui-a11y-edges]
+        case: [tray-restore-race]
     env:
       SCENARIO: ${{ matrix.case }}
       PRODUCT_SHA: 3dc9dae443e7956c33d566a1a54fc774c0a47ba1

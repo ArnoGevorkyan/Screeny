@@ -39,7 +39,7 @@ try {
 
     python -I -B $fixture "seed-$Scenario" $db
     dotnet build $probeProj -c Release -o $probeOut --nologo
-    if ($Scenario -eq 'rangelist-tray' -or $Scenario -eq 'cache-invalidation') {
+    if ($Scenario -eq 'rangelist-tray' -or $Scenario -eq 'cache-invalidation' -or $Scenario -eq 'tray-restore-race') {
         dotnet build $probeProj -c Release -o (Join-Path $probeOut 'fixA') -p:AssemblyName=DogfoodFixtureA -p:Product="Dogfood Fixture A" --nologo
         dotnet build $probeProj -c Release -o (Join-Path $probeOut 'fixB') -p:AssemblyName=DogfoodFixtureB -p:Product="Dogfood Fixture B" --nologo
     }

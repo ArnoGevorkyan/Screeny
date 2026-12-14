@@ -82,6 +82,9 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
                 case "ui-a11y-edges":
                     probe.RunUiAndA11yEdges();
                     break;
+                case "tray-restore-race":
+                    probe.RunTrayRestoreRace();
+                    break;
                 default:
                     throw new InvalidOperationException($"Unknown scenario {scenario}");
             }
@@ -353,6 +356,81 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
             return Text(Id("TotalScreenTime")) == FormatDuration(rep.Seconds) ? "match" : $"{Text(Id("TotalScreenTime"))}/{FormatDuration(rep.Seconds)}";
         }, 12000);
         Console.WriteLine($"PASS tray-hide-show-historical: Yesterday stayed {FormatDuration(yestBefore.Seconds)}, Today caught up to {Text(Id("TotalScreenTime"))}");
+    }
+
+    // =========================================================================
+    // SCENARIO 4: Tray Hide/Show onto Last 30 days (Individual visits) with 25k-row DB
+    // Directly probes the #125 + #127 LoadCurrentSelectionAsync(restoring: true) race!
+    // =========================================================================
+    private void RunTrayRestoreRace()
+    {
+        var fixA = StartFixture("DogfoodFixtureA", "Race Fixture A", 60);
+        var fixB = StartFixture("DogfoodFixtureB", "Race Fixture B", 420);
+        FocusWindow(_window);
+
+        _stage = "race-select-last30-visits";
+        SelectPreset("Last 30 days");
+        WaitFor("Last 30 days selected", "Last 30 days", () => Text(Id("DatePickerButton")), 15000);
+        SelectRangeMode(VisitsMode);
+        WaitFor("Individual visits initial 4 seeded rows", "4", () => ReadRowsList().Count.ToString(CultureInfo.InvariantCulture), 15000);
+        Console.WriteLine($"PASS race-baseline: mode={ReadRangeMode()} rows=[{ReadRows()}]");
+
+        for (int round = 1; round <= 4; round++)
+        {
+            _stage = $"race-round-{round}";
+            int fixACountBefore = ReadOracle().Fixtures.Count(f => f.Process.Equals("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase) && f.End != null);
+            int fixBCountBefore = ReadOracle().Fixtures.Count(f => f.Process.Equals("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase) && f.End != null);
+
+            HideToTray();
+            HoldForeground(fixA.Window, 7000);
+            HoldForeground(fixB.Window, 7000);
+            WaitForFixtureSaved("DogfoodFixtureA", minCount: fixACountBefore + 1);
+
+            if (round % 2 == 1) RestoreFromTrayLeftClick();
+            else RestoreFromTrayRelaunch();
+
+            WaitForFixtureSaved("DogfoodFixtureB", minCount: fixBCountBefore + 1);
+
+            Thread.Sleep(2000);
+            var o2 = ReadOracle().Reports.Single(r => r.Label == "Last 30 days");
+            var r2 = ReadRowsList();
+            int expA = o2.Visits.Count(v => v.Process.Equals("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
+            int expB = o2.Visits.Count(v => v.Process.Equals("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase));
+            int gotA2 = r2.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
+            int gotB2 = r2.Count(r => r.Contains("Dogfood Fixture B", StringComparison.OrdinalIgnoreCase));
+            Console.WriteLine($"RACE round={round} at=2s totalUI={Text(Id("TotalScreenTime"))} totalDB={FormatDuration(o2.Seconds)} fixA={gotA2}/{expA} fixB={gotB2}/{expB}");
+
+            // Wait 12s more (past 10s DoChartRefresh tick)
+            Thread.Sleep(12000);
+            var o14 = ReadOracle().Reports.Single(r => r.Label == "Last 30 days");
+            var r14 = ReadRowsList();
+            expA = o14.Visits.Count(v => v.Process.Equals("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
+            expB = o14.Visits.Count(v => v.Process.Equals("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase));
+            int gotA14 = r14.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
+            int gotB14 = r14.Count(r => r.Contains("Dogfood Fixture B", StringComparison.OrdinalIgnoreCase));
+            string uiTot14 = Text(Id("TotalScreenTime"));
+            string dbTot14 = FormatDuration(o14.Seconds);
+            Console.WriteLine($"RACE round={round} at=14s totalUI={uiTot14} totalDB={dbTot14} fixA={gotA14}/{expA} fixB={gotB14}/{expB} rows=[{string.Join(" | ", r14)}]");
+
+            if (gotA14 < expA || gotB14 < expB)
+            {
+                CaptureWindow($"tray-race-stale-r{round}.png");
+                _bugs.Add($"Tray Hide/Show onto Last 30 days (Individual visits, 25k-row DB) round {round} left UsageListView permanently stale after 14s: UI has FixA={gotA14}/{expA}, FixB={gotB14}/{expB}, TotalUI={uiTot14}, TotalDB={dbTot14}");
+
+                // Now focus FixA for 7s while visible to prove _rangeVisitsLoaded is stuck false (live row updates dead!)
+                int preLiveA = ReadOracle().Fixtures.Count(f => f.Process.Equals("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase) && f.End != null);
+                HoldForeground(fixA.Window, 7000);
+                FocusWindow(_window);
+                WaitForFixtureSaved("DogfoodFixtureA", minCount: preLiveA + 1);
+                Thread.Sleep(2500);
+                var rLive = ReadRowsList();
+                int gotALive = rLive.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
+                Console.WriteLine($"RACE_LIVE_PROBE round={round} fixA_before={gotA14} fixA_after_live={gotALive} totalUI={Text(Id("TotalScreenTime"))}");
+                if (gotALive == gotA14)
+                    _bugs.Add($"After stale tray restore (round {round}), live updates to Individual visits stopped permanently (_rangeVisitsLoaded stuck false): FixA stayed {gotALive}/{expA + 1}");
+                break;
+            }
+        }
     }
 
     // =========================================================================
