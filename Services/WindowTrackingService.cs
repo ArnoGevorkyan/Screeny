@@ -778,8 +778,10 @@ namespace ScreenTimeTracker.Services
                 _timer.Dispose();
 
                 IsTracking = false;
+                _isIdle = false;
                 _pendingForegroundAfterIdle = false;
                 _currentRecord = null;
+                _idleRecord = null;
                 _disposed = true;
 
 #if !UNIT_TEST

@@ -337,6 +337,118 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
     }
 
     [TestMethod]
+    public void GetDetailRecordsWithLive_OnlyListIfMissing_ReturnsNullWhenSatisfiedAndBuildsListWhenMissing()
+    {
+        using var db = OpenDatabase();
+        var stored = CreateSlice("fixture-editor", Start, 30);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(stored));
+
+        var liveStart = Start.AddMinutes(5);
+        var liveDuration = TimeSpan.FromSeconds(15);
+        AppUsageRecord NewOpenLive() => CreateOpenLiveVisit(liveStart, liveDuration, 42, 420, "Live Doc");
+
+        var satisfiedEvidence = new UsageReportEvidence(shown: [stored.StorageKey], refused: [stored.StorageKey]);
+        var satisfiedHourly = new List<AppUsageRecord>();
+        var skipped = db.GetDetailRecordsWithLive(
+            Start.Date,
+            new UsageReportSnapshot([], new(NewOpenLive(), new TaskCompletionSource<UsageSlice?>().Task), satisfiedEvidence),
+            satisfiedHourly,
+            requireHistory: true,
+            onlyListIfMissing: true);
+
+        Assert.IsNull(skipped);
+        Assert.IsFalse(satisfiedEvidence.HasMissing);
+        Assert.IsTrue(satisfiedEvidence.Committed.Contains(stored.StorageKey));
+        Assert.IsNull(satisfiedEvidence.ListedOpenVisit);
+        Assert.HasCount(2, satisfiedHourly);
+        Assert.AreEqual(liveStart + liveDuration, satisfiedHourly.Single(r => r.ProcessName == "fixture-live").EndTime);
+
+        var noEvidenceHourly = new List<AppUsageRecord>();
+        var skippedWithoutEvidence = db.GetDetailRecordsWithLive(
+            Start.Date,
+            new UsageReportSnapshot([], new(NewOpenLive(), new TaskCompletionSource<UsageSlice?>().Task), null),
+            noEvidenceHourly,
+            requireHistory: true,
+            onlyListIfMissing: true);
+
+        Assert.IsNull(skippedWithoutEvidence);
+        Assert.HasCount(2, noEvidenceHourly);
+
+        var missing = CreateSlice("fixture-missing", Start.AddMinutes(1), 10);
+        var missingEvidence = new UsageReportEvidence(refused: [missing.StorageKey]);
+        var missingHourly = new List<AppUsageRecord>();
+        var rebuilt = db.GetDetailRecordsWithLive(
+            Start.Date,
+            new UsageReportSnapshot([], new(NewOpenLive(), new TaskCompletionSource<UsageSlice?>().Task), missingEvidence),
+            missingHourly,
+            requireHistory: true,
+            onlyListIfMissing: true);
+
+        Assert.IsNotNull(rebuilt);
+        Assert.IsTrue(missingEvidence.HasMissing);
+        Assert.AreEqual(("fixture-live", liveStart), missingEvidence.ListedOpenVisit);
+        CollectionAssert.AreEqual(new[] { "fixture-editor", "fixture-live" }, rebuilt.Select(r => r.ProcessName).ToArray());
+        var groupedLive = rebuilt.Single(r => r.ProcessName == "fixture-live");
+        Assert.AreEqual(liveDuration, groupedLive.Duration);
+        Assert.IsNull(groupedLive.EndTime);
+        Assert.AreEqual((IntPtr)42, groupedLive.WindowHandle);
+        Assert.AreEqual(420, groupedLive.ProcessId);
+        Assert.AreEqual("Live Doc", groupedLive.WindowTitle);
+        Assert.HasCount(2, missingHourly);
+        Assert.AreEqual(liveStart + liveDuration, missingHourly.Single(r => r.ProcessName == "fixture-live").EndTime);
+    }
+
+    [TestMethod]
+    public void GetDetailRecordsWithLive_UninitializedDatabase_FallsBackToLiveVisitWhenHistoryOptional()
+    {
+        File.WriteAllText(DatabasePath, "corrupt sqlite header");
+        using var db = new DatabaseService(DatabasePath);
+        Assert.IsFalse(db.IsDatabaseInitialized());
+        Assert.IsTrue(db.HasDamagedHistory);
+
+        var liveDuration = TimeSpan.FromSeconds(20);
+        AppUsageRecord NewOpenLive() => CreateOpenLiveVisit(Start, liveDuration, 77, 770, "Unsaved Work");
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => db.GetDetailRecordsWithLive(
+            Start.Date,
+            new UsageReportSnapshot([], new(NewOpenLive(), new TaskCompletionSource<UsageSlice?>().Task), null),
+            requireHistory: true));
+
+        var openWithoutHourly = NewOpenLive();
+        var appsOnly = db.GetDetailRecordsWithLive(
+            Start.Date,
+            new UsageReportSnapshot([], new(openWithoutHourly, new TaskCompletionSource<UsageSlice?>().Task), null),
+            hourlyRecords: null,
+            requireHistory: false);
+
+        Assert.IsNotNull(appsOnly);
+        var singleWithoutHourly = appsOnly.Single();
+        Assert.AreEqual("fixture-live", singleWithoutHourly.ProcessName);
+        Assert.AreEqual(liveDuration, singleWithoutHourly.Duration);
+        Assert.IsNull(singleWithoutHourly.EndTime);
+        Assert.IsNull(openWithoutHourly.EndTime);
+        Assert.AreEqual((IntPtr)77, singleWithoutHourly.WindowHandle);
+        Assert.AreEqual(770, singleWithoutHourly.ProcessId);
+        Assert.AreEqual("Unsaved Work", singleWithoutHourly.WindowTitle);
+
+        var hourly = new List<AppUsageRecord>();
+        var evidence = new UsageReportEvidence();
+        var appsWithHourly = db.GetDetailRecordsWithLive(
+            Start.Date,
+            new UsageReportSnapshot([], new(NewOpenLive(), new TaskCompletionSource<UsageSlice?>().Task), evidence),
+            hourly,
+            requireHistory: false);
+
+        Assert.IsNotNull(appsWithHourly);
+        var singleWithHourly = appsWithHourly.Single();
+        Assert.AreEqual("fixture-live", singleWithHourly.ProcessName);
+        Assert.AreEqual(liveDuration, singleWithHourly.Duration);
+        Assert.IsNull(singleWithHourly.EndTime);
+        Assert.AreEqual(("fixture-live", Start), evidence.ListedOpenVisit);
+        Assert.AreEqual(Start + liveDuration, hourly.Single().EndTime);
+    }
+
+    [TestMethod]
     public async Task Reset_StoppedWhileBlocked_WaitsForDrainDuringResetAndNeverRestartsAfterStop()
     {
         var db = OpenDatabase();
@@ -515,6 +627,19 @@ public sealed class UsageLedgerRecoveryTests : LedgerFixture
             writer.Stop();
         }
     }
+
+    private static AppUsageRecord CreateOpenLiveVisit(DateTime start, TimeSpan duration, int handle, int processId, string title) => new()
+    {
+        ProcessName = "fixture-live",
+        ApplicationName = "Fixture Live",
+        Date = start.Date,
+        StartTime = start,
+        IsFocused = true,
+        WindowHandle = (IntPtr)handle,
+        ProcessId = processId,
+        WindowTitle = title,
+        _accumulatedDuration = duration
+    };
 
     private static Task<bool> StartResetAsync(UsageSliceWriter writer)
     {

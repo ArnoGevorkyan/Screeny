@@ -587,11 +587,12 @@ namespace ScreenTimeTracker.Helpers
         {
             try
             {
-                if (Application.Current.Resources.TryGetValue("SystemAccentColor", out object? accentColorObj) &&
+                if (Application.Current?.Resources is { } resources &&
+                    resources.TryGetValue("SystemAccentColor", out object? accentColorObj) &&
                     accentColorObj is Windows.UI.Color accentColor)
                     return new SKColor(accentColor.R, accentColor.G, accentColor.B);
             }
-            catch { }
+            catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
             return SKColors.DodgerBlue;
         }
 
