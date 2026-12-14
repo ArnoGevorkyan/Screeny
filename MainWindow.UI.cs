@@ -41,16 +41,27 @@ public sealed partial class MainWindow
 
     private int InvalidateUsageView()
     {
-        _loadedDashboardReport = null;
-        _rangeVisitsLoaded = false;
-        _rangeVisitsRequestId++;
+        ClearLoadedReport();
         _hasShownHistory = false;
         _liveGate.ClearChartDirty();
         _historicalReport.Reset();
-        _unconfirmedReportSlices.Clear();
-        _terminalReportSlices.Clear();
-        _listedOpenVisit = null;
         return ++_usageViewRevision;
+    }
+
+    private void ClearLoadedReport()
+    {
+        _loadedDashboardReport = null;
+        _rangeVisitsLoaded = false;
+        _rangeVisitsRequestId++;
+        ResetReportSliceTracking(pendingKeys: null, listedOpenVisit: null);
+    }
+
+    private void UnloadRangeVisits()
+    {
+        if (!_viewModel.ShowAppTotals || !_rangeVisitsLoaded) return;
+        _rangeVisitsLoaded = false;
+        _rangeVisitsRequestId++;
+        _viewModel.Records.Clear();
     }
 
     private void SetLiveUpdatesSubscribed(bool subscribed)
@@ -109,12 +120,7 @@ public sealed partial class MainWindow
 
     private void TrimHiddenDashboardMemory()
     {
-        _loadedDashboardReport = null;
-        _rangeVisitsLoaded = false;
-        _rangeVisitsRequestId++;
-        _unconfirmedReportSlices.Clear();
-        _terminalReportSlices.Clear();
-        _listedOpenVisit = null;
+        ClearLoadedReport();
         if (_viewModel.IsDateRangeSelected && _viewModel.ShowAppTotals)
             _viewModel.Records.Clear();
         IconLoader.Instance.TrimTransientCaches();
@@ -206,12 +212,7 @@ public sealed partial class MainWindow
             ink = new SKColor(color.R, color.G, color.B);
         }
 
-        foreach (var axis in xAxes)
-        {
-            if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
-                axis.LabelsPaint = new SolidColorPaint(ink);
-        }
-        foreach (var axis in yAxes)
+        foreach (var axis in xAxes.Concat(yAxes))
         {
             if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
                 axis.LabelsPaint = new SolidColorPaint(ink);
@@ -325,22 +326,15 @@ public sealed partial class MainWindow
             else _updateTimer.Stop();
         }
 
-        bool shouldRunMaintenance = !_disposed && !_exitCommitted && _trackingService.IsTracking;
-        if (_maintenanceTimerEnabled != shouldRunMaintenance)
-        {
-            _maintenanceTimerEnabled = shouldRunMaintenance;
-            if (shouldRunMaintenance)
-                _maintenanceTimer.Change(DatabaseMaintenanceInterval, DatabaseMaintenanceInterval);
-            else
-                _maintenanceTimer.Change(Timeout.Infinite, Timeout.Infinite);
-        }
+        SetMaintenanceTimer(!_disposed && !_exitCommitted && _trackingService.IsTracking);
     }
 
-    private void StopMaintenanceTimer()
+    private void SetMaintenanceTimer(bool enabled)
     {
-        if (!_maintenanceTimerEnabled) return;
-        _maintenanceTimerEnabled = false;
-        _maintenanceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        if (_maintenanceTimerEnabled == enabled) return;
+        _maintenanceTimerEnabled = enabled;
+        var period = enabled ? DatabaseMaintenanceInterval : Timeout.InfiniteTimeSpan;
+        _maintenanceTimer.Change(period, period);
     }
 
     private void MaintenanceTimer_Elapsed(object? state)
@@ -430,25 +424,10 @@ public sealed partial class MainWindow
                     if (attempt == 0) continue;
                 }
 
-                if (!isRange)
-                {
-                    PublishDailyRows(loaded.Report.DetailRows!, evidence);
-                }
-                else if (loaded.RangeRows != null && !_viewModel.ShowAppTotals)
-                {
-                    PublishRangeRows(loaded.RangeRows, loaded.Report.PendingReportKeys, replaceTracking: true);
-                    _rangeVisitsLoaded = true;
-                    _rangeVisitsRequestId++;
-                }
-                else
+                if (!TryPublishRows(loaded, evidence, isRange))
                 {
                     ResetReportSliceTracking(loaded.Report.PendingReportKeys, listedOpenVisit: null);
-                    if (_viewModel.ShowAppTotals && _rangeVisitsLoaded)
-                    {
-                        _rangeVisitsLoaded = false;
-                        _rangeVisitsRequestId++;
-                        _viewModel.Records.Clear();
-                    }
+                    UnloadRangeVisits();
                 }
 
                 UpdateUsageChart(loaded.Report);
@@ -496,6 +475,18 @@ public sealed partial class MainWindow
         }
 
         return (report, rangeRows);
+    }
+
+    private bool TryPublishRows(
+        (DashboardReport Report, List<AppUsageRecord>? RangeRows) loaded, UsageReportEvidence? evidence, bool isRange)
+    {
+        if (!isRange && loaded.Report.DetailRows is { } dailyRows)
+            PublishDailyRows(dailyRows, evidence!);
+        else if (isRange && loaded.RangeRows is { } rangeRows && !_viewModel.ShowAppTotals)
+            PublishRangeRows(rangeRows, loaded.Report.PendingReportKeys, replaceTracking: true);
+        else
+            return false;
+        return true;
     }
 
     private List<AppUsageRecord>? ReadRangeVisitRows(
@@ -551,6 +542,9 @@ public sealed partial class MainWindow
                 _unconfirmedReportSlices.UnionWith(keys);
             row.PendingReportKeys = null;
         }
+
+        _rangeVisitsLoaded = true;
+        _rangeVisitsRequestId++;
     }
 
     private void ResetReportSliceTracking(
@@ -615,39 +609,22 @@ public sealed partial class MainWindow
                 if (!IsStillCurrent() || (reconcile && !CanRefreshAfterDrain) || report is not { } loaded)
                     return;
 
-                if (isRange && showAppTotals != _viewModel.ShowAppTotals && (refreshRows || reconcile))
+                if ((isRange && showAppTotals != _viewModel.ShowAppTotals && (refreshRows || reconcile)) ||
+                    (refreshDay && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision))
                 {
                     _chartRefreshRequested = true;
                     return;
                 }
 
-                if (refreshDay && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
-                {
-                    _chartRefreshRequested = true;
-                    return;
-                }
                 _terminalReportSlices.ExceptWith(refused);
-                if (!isRange && loaded.Report.DetailRows != null)
+                if (TryPublishRows(loaded, evidence, isRange))
                 {
-                    PublishDailyRows(loaded.Report.DetailRows, evidence!);
-                    _historicalReport.MarkClean(historicalVersion);
-                }
-                else if (isRange && loaded.RangeRows != null)
-                {
-                    PublishRangeRows(loaded.RangeRows, loaded.Report.PendingReportKeys, replaceTracking: true);
-                    _rangeVisitsLoaded = true;
-                    _rangeVisitsRequestId++;
                     _historicalReport.MarkClean(historicalVersion);
                 }
                 else if (isRange && showAppTotals && (refreshRows || evidence?.HasMissing == true))
                 {
                     ResetReportSliceTracking(loaded.Report.PendingReportKeys, listedOpenVisit: null);
-                    if (_rangeVisitsLoaded)
-                    {
-                        _rangeVisitsLoaded = false;
-                        _rangeVisitsRequestId++;
-                        _viewModel.Records.Clear();
-                    }
+                    UnloadRangeVisits();
                     _historicalReport.MarkClean(historicalVersion);
                 }
                 else
@@ -717,7 +694,6 @@ public sealed partial class MainWindow
                     continue;
 
                 PublishRangeRows(rows, reportPendingKeys: null, replaceTracking: false);
-                _rangeVisitsLoaded = true;
                 return;
             }
         }

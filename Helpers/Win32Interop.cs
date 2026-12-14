@@ -101,10 +101,10 @@ internal static class Win32Interop
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern int MessageBox(IntPtr hWnd, string text, string caption, uint type);
 
-    [DllImport("user32.dll", SetLastError = true, EntryPoint = "RegisterPowerSettingNotification", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", SetLastError = true)]
     internal static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
 
-    [DllImport("user32.dll", SetLastError = true, EntryPoint = "UnregisterPowerSettingNotification", CharSet = CharSet.Unicode)]
+    [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool UnregisterPowerSettingNotification(IntPtr handle);
 
@@ -126,7 +126,7 @@ internal static class Win32Interop
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     internal static extern uint RegisterWindowMessage(string lpString);
 
-    [DllImport("user32.dll", SetLastError = true)]
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern IntPtr LoadImage(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -214,39 +214,30 @@ internal static class Win32Interop
         finally { CloseHandle(process); }
     }
 
-    internal static bool TryQueryProcessIdentity<TState, TResult>(
+    internal static TResult? TryQueryProcessIdentity<TState, TResult>(
         int processId,
         TState state,
-        Func<TState, int, long, (bool Hit, TResult Value)> tryGetCached,
+        Func<TState, int, long, TResult?> tryGetCached,
         out long creationTime,
-        out bool fromCache,
-        out TResult cachedValue,
-        out string? executablePath)
+        out string? executablePath) where TResult : struct
     {
         creationTime = 0;
-        fromCache = false;
-        cachedValue = default!;
         executablePath = null;
-        if (processId <= 0) return false;
+        if (processId <= 0) return null;
 
         var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
-        if (process == IntPtr.Zero) return false;
+        if (process == IntPtr.Zero) return null;
         try
         {
             if (GetProcessTimes(process, out long created, out _, out _, out _) && created != 0)
             {
                 creationTime = created;
-                var cached = tryGetCached(state, processId, created);
-                if (cached.Hit)
-                {
-                    fromCache = true;
-                    cachedValue = cached.Value;
-                    return true;
-                }
+                if (tryGetCached(state, processId, created) is { } hit)
+                    return hit;
             }
 
             executablePath = QueryProcessImagePath(process);
-            return executablePath != null;
+            return null;
         }
         finally { CloseHandle(process); }
     }
@@ -254,27 +245,19 @@ internal static class Win32Interop
     private static string? QueryProcessImagePath(IntPtr process)
     {
         Span<char> stackBuffer = stackalloc char[512];
-        var stackRaw = MemoryMarshal.Cast<char, ushort>(stackBuffer);
         int length = stackBuffer.Length;
-        if (QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(stackRaw), ref length))
+        if (QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(MemoryMarshal.Cast<char, ushort>(stackBuffer)), ref length))
             return length > 0 ? new string(stackBuffer[..length]) : null;
-
-        if (Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER)
-            return null;
+        if (Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER) return null;
 
         char[] rented = ArrayPool<char>.Shared.Rent(32768);
         try
         {
-            var rentedRaw = MemoryMarshal.Cast<char, ushort>(rented.AsSpan());
             length = rented.Length;
-            return QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(rentedRaw), ref length) && length > 0
-                ? new string(rented, 0, length)
-                : null;
+            return QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(MemoryMarshal.Cast<char, ushort>(rented.AsSpan())), ref length) && length > 0
+                ? new string(rented, 0, length) : null;
         }
-        finally
-        {
-            ArrayPool<char>.Shared.Return(rented);
-        }
+        finally { ArrayPool<char>.Shared.Return(rented); }
     }
 
     internal static IntPtr GetWindowIcon(IntPtr window)
@@ -311,37 +294,36 @@ internal static class Win32Interop
         if (process == IntPtr.Zero) return default;
         try
         {
-            Span<char> appIdBuffer = stackalloc char[260];
-            var appIdRaw = MemoryMarshal.Cast<char, ushort>(appIdBuffer);
-            uint appIdLength = (uint)appIdBuffer.Length;
-            int status = GetApplicationUserModelId(process, ref appIdLength, ref MemoryMarshal.GetReference(appIdRaw));
-            if (status == 0 && appIdLength > 1)
-            {
-                var span = appIdBuffer[..Math.Min((int)appIdLength - 1, appIdBuffer.Length)];
-                int nul = span.IndexOf('\0');
-                if (nul >= 0) span = span[..nul];
-                if (span.Length > 0) return (new string(span), null);
-            }
-            else if (status == ERROR_INSUFFICIENT_BUFFER && appIdLength > 1 && appIdLength <= 4096)
-            {
-                char[] rented = ArrayPool<char>.Shared.Rent((int)appIdLength);
-                try
-                {
-                    var rentedRaw = MemoryMarshal.Cast<char, ushort>(rented.AsSpan());
-                    uint rentedLen = (uint)rented.Length;
-                    if (GetApplicationUserModelId(process, ref rentedLen, ref MemoryMarshal.GetReference(rentedRaw)) == 0 && rentedLen > 1)
-                    {
-                        var span = rented.AsSpan(0, Math.Min((int)rentedLen - 1, rented.Length));
-                        int nul = span.IndexOf('\0');
-                        if (nul >= 0) span = span[..nul];
-                        if (span.Length > 0) return (new string(span), null);
-                    }
-                }
-                finally { ArrayPool<char>.Shared.Return(rented); }
-            }
-
+            if (TryReadAppUserModelId(process) is { } appId) return (appId, null);
             return (null, QueryProcessImagePath(process));
         }
         finally { CloseHandle(process); }
+    }
+
+    private static string? TryReadAppUserModelId(IntPtr process)
+    {
+        Span<char> buffer = stackalloc char[260];
+        uint length = (uint)buffer.Length;
+        int status = GetApplicationUserModelId(process, ref length, ref MemoryMarshal.GetReference(MemoryMarshal.Cast<char, ushort>(buffer)));
+        if (status == 0) return TrimNulTerminated(buffer, length);
+        if (status != ERROR_INSUFFICIENT_BUFFER || length <= 1 || length > 4096) return null;
+
+        char[] rented = ArrayPool<char>.Shared.Rent((int)length);
+        try
+        {
+            uint rentedLen = (uint)rented.Length;
+            return GetApplicationUserModelId(process, ref rentedLen, ref MemoryMarshal.GetReference(MemoryMarshal.Cast<char, ushort>(rented.AsSpan()))) == 0
+                ? TrimNulTerminated(rented, rentedLen) : null;
+        }
+        finally { ArrayPool<char>.Shared.Return(rented); }
+    }
+
+    private static string? TrimNulTerminated(ReadOnlySpan<char> buffer, uint length)
+    {
+        if (length <= 1) return null;
+        var span = buffer[..Math.Min((int)length - 1, buffer.Length)];
+        int nul = span.IndexOf('\0');
+        if (nul >= 0) span = span[..nul];
+        return span.Length > 0 ? new string(span) : null;
     }
 }

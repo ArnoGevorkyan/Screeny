@@ -13,8 +13,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="../Helpers/ApplicationProcessingHelper.cs;../Helpers/BoundedIconCache.cs;../Helpers/DashboardLiveUpdateGate.cs;../Helpers/DashboardUsage.cs;../Helpers/DatePickerPopup.Period.cs;../Helpers/HistoricalReportRefreshState.cs;../Helpers/SingleInstanceActivation.cs;../Helpers/TimeFormatter.cs;../Helpers/TitleBarCaptionPalette.cs" LinkBase="Production" />
+    <Compile Include="../Program.cs" LinkBase="Production" />
+    <Compile Include="../Helpers/ApplicationProcessingHelper.cs;../Helpers/DashboardPolicies.cs;../Helpers/DashboardUsage.cs;../Helpers/DatePickerPopup.cs;../Helpers/TimeFormatter.cs" LinkBase="Production" />
     <Compile Include="../Models/AppUsageRecord.cs;../Models/ProcessFilter.cs;../Models/UsageSlice.cs" LinkBase="Production" />
-    <Compile Include="../Services/DatabaseService.cs;../Services/UsageReportSnapshot.cs;../Services/UsageSliceWriter.cs;../Services/WindowTrackingService.cs" LinkBase="Production" />
+    <Compile Include="../Services/DatabaseService.cs;../Services/IconLoader.cs;../Services/UsageReportSnapshot.cs;../Services/UsageSliceWriter.cs;../Services/WindowTrackingService.cs" LinkBase="Production" />
   </ItemGroup>
 </Project>

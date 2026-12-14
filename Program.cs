@@ -1,6 +1,7 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
+#if !UNIT_TEST
+using System.ComponentModel;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -10,13 +11,160 @@ using Microsoft.UI.Xaml;
 using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Services;
 using Windows.ApplicationModel.Activation;
+#endif
 
 namespace ScreenTimeTracker;
 
+internal enum ActivationAttemptResult
+{
+    Accepted,
+    Rejected,
+    RetryLater,
+    OwnerLookupFailed
+}
+
+internal readonly record struct SingleInstanceOutcome<TLease>(
+    TLease? Lease,
+    bool ActivatedOwner,
+    bool OwnerLookupFailed)
+    where TLease : class;
+
+internal static class SingleInstanceActivation
+{
+    internal const byte ShowWindowCommand = 1;
+    internal const byte ActivationAccepted = 1;
+    internal const byte ActivationRejected = 2;
+
+    internal static readonly TimeSpan DefaultActivationTimeout = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan DefaultConnectSlice = TimeSpan.FromMilliseconds(200);
+    internal static readonly TimeSpan DefaultRetryDelay = TimeSpan.FromMilliseconds(50);
+    internal static readonly TimeSpan DefaultServerIoTimeout = TimeSpan.FromSeconds(2);
+
+    internal static SingleInstanceOutcome<TLease> AcquireOrActivate<TLease>(
+        bool startupRequested,
+        Func<TLease?> tryAcquireLease,
+        Func<TimeSpan, TimeSpan, ActivationAttemptResult> tryActivateOwner,
+        TimeSpan timeout,
+        TimeSpan connectSlice,
+        TimeSpan retryDelay,
+        TimeSpan? serverIoTimeout = null,
+        Func<TimeSpan>? elapsed = null,
+        Action<TimeSpan>? sleep = null)
+        where TLease : class
+    {
+        var lease = tryAcquireLease();
+        if (lease is not null || startupRequested)
+            return new(lease, ActivatedOwner: false, OwnerLookupFailed: false);
+
+        var maxIo = serverIoTimeout ?? DefaultServerIoTimeout;
+        Stopwatch? timer = elapsed is null ? Stopwatch.StartNew() : null;
+        elapsed ??= () => timer!.Elapsed;
+        sleep ??= Thread.Sleep;
+
+        while (true)
+        {
+            var remaining = RemainingOrThrow(timeout, elapsed);
+            var attempt = tryActivateOwner(
+                remaining < connectSlice ? remaining : connectSlice,
+                remaining < maxIo ? remaining : maxIo);
+            if (attempt is ActivationAttemptResult.Accepted or ActivationAttemptResult.OwnerLookupFailed)
+            {
+                return new(null,
+                    ActivatedOwner: attempt == ActivationAttemptResult.Accepted,
+                    OwnerLookupFailed: attempt == ActivationAttemptResult.OwnerLookupFailed);
+            }
+
+            lease = tryAcquireLease();
+            remaining = lease is null ? RemainingOrThrow(timeout, elapsed) : TimeSpan.Zero;
+            if (lease is null && attempt == ActivationAttemptResult.Rejected)
+            {
+                sleep(remaining < retryDelay ? remaining : retryDelay);
+                lease = tryAcquireLease();
+            }
+
+            if (lease is not null)
+                return new(lease, ActivatedOwner: false, OwnerLookupFailed: false);
+        }
+    }
+
+    private static TimeSpan RemainingOrThrow(TimeSpan timeout, Func<TimeSpan> elapsed)
+    {
+        var remaining = timeout - elapsed();
+        return remaining > TimeSpan.Zero ? remaining : throw new TimeoutException();
+    }
+
+    internal static ActivationAttemptResult ExchangeClient(PipeStream client, TimeSpan ioTimeout)
+    {
+        using var cts = new CancellationTokenSource(ioTimeout > TimeSpan.Zero ? ioTimeout : TimeSpan.FromMilliseconds(1));
+        return ExchangeClientAsync(client, cts.Token).GetAwaiter().GetResult();
+    }
+
+    internal static async Task<ActivationAttemptResult> ExchangeClientAsync(
+        PipeStream client, CancellationToken cancellationToken)
+    {
+        var command = new byte[] { ShowWindowCommand };
+        var response = new byte[1];
+        try
+        {
+            await client.WriteAsync(command, cancellationToken);
+            int read = await client.ReadAsync(response, cancellationToken);
+            return read == 1 && response[0] == ActivationAccepted
+                ? ActivationAttemptResult.Accepted
+                : ActivationAttemptResult.Rejected;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return ActivationAttemptResult.RetryLater;
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+        {
+            return ActivationAttemptResult.Rejected;
+        }
+    }
+
+    internal static async Task HandleServerConnectionAsync(
+        PipeStream server,
+        Func<CancellationToken, Task<bool>> tryAcceptOnOwnerThread,
+        CancellationToken exiting,
+        CancellationToken stopping,
+        TimeSpan ioTimeout)
+    {
+        var command = new byte[1];
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+        deadline.CancelAfter(ioTimeout);
+        try
+        {
+            if (await server.ReadAsync(command, deadline.Token) != 1 || command[0] != ShowWindowCommand)
+                return;
+
+            bool accepted = false;
+            if (!exiting.IsCancellationRequested)
+            {
+                using var acceptCts = CancellationTokenSource.CreateLinkedTokenSource(exiting, deadline.Token);
+                try
+                {
+                    accepted = await tryAcceptOnOwnerThread(acceptCts.Token);
+                }
+                catch (OperationCanceledException) when (acceptCts.IsCancellationRequested)
+                {
+                    accepted = false;
+                }
+            }
+
+            await server.WriteAsync(new byte[] { accepted ? ActivationAccepted : ActivationRejected }, deadline.Token);
+            _ = await server.ReadAsync(command, deadline.Token);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException ||
+            (ex is OperationCanceledException && deadline.IsCancellationRequested)) { }
+    }
+}
+
+#if !UNIT_TEST
 internal static class Program
 {
     private const int SharingViolation = unchecked((int)0x80070020);
     private const int NoPackage = 15700;
+    private static readonly string[] StartupFlags = ["--startup", "/startup", "-startup"];
 
     [STAThread]
     private static int Main(string[] args)
@@ -28,10 +176,8 @@ internal static class Program
             WinRT.ComWrappersSupport.InitializeComWrappers();
             var activation = family.Length == 0 ? null :
                 Windows.ApplicationModel.AppInstance.GetActivatedEventArgs()?.Kind;
-            bool startupRequested = activation == ActivationKind.StartupTask || args.Any(arg =>
-                arg.Equals("--startup", StringComparison.OrdinalIgnoreCase) ||
-                arg.Equals("/startup", StringComparison.OrdinalIgnoreCase) ||
-                arg.Equals("-startup", StringComparison.OrdinalIgnoreCase));
+            bool startupRequested = activation == ActivationKind.StartupTask ||
+                args.Any(arg => StartupFlags.Contains(arg, StringComparer.OrdinalIgnoreCase));
             reportToUser = !startupRequested && Environment.UserInteractive &&
                 (family.Length == 0 || activation == ActivationKind.Launch);
 
@@ -200,3 +346,4 @@ internal static class Program
         };
     }
 }
+#endif

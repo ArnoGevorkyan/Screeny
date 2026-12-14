@@ -40,7 +40,9 @@ public static class ApplicationProcessingHelper
     public static void ProcessApplicationRecord(AppUsageRecord record)
         => ProcessApplicationRecord(record, GetModulePath, ReadVersionNames);
 
-    internal static void ProcessApplicationRecord(AppUsageRecord record, Func<int, string?> getModulePath,
+    internal static void ProcessApplicationRecord(
+        AppUsageRecord record,
+        Func<int, string?> getModulePath,
         Func<string, (string? ProductName, string? FileDescription)> readVersionNames,
         Func<string, DriveType>? readDriveType = null)
     {
@@ -49,23 +51,35 @@ public static class ApplicationProcessingHelper
         var stableProcessName = ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName);
         try
         {
-            if (record.ProcessId > 0)
-            {
-                var modulePath = getModulePath(record.ProcessId);
-                if (modulePath != null && ExecutableFilePath.GetDriveType(modulePath, readDriveType) is
-                    DriveType.Fixed or DriveType.Removable or DriveType.CDRom or DriveType.Ram)
-                {
-                    var info = readVersionNames(modulePath);
-                    if (FriendlyName(info.ProductName, info.FileDescription) is { } name)
-                        record.ApplicationName = name;
-                }
-            }
+            if (record.ProcessId > 0 && getModulePath(record.ProcessId) is { } modulePath &&
+                ResolveFriendlyName(modulePath, readVersionNames, readDriveType) is { } name)
+                record.ApplicationName = name;
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or FileNotFoundException) { }
 
         record.ProcessName = stableProcessName;
         if (string.IsNullOrWhiteSpace(record.ApplicationName))
             record.ApplicationName = stableProcessName;
+    }
+
+    internal static string? ResolveFriendlyName(
+        string executablePath,
+        Func<string, (string? ProductName, string? FileDescription)>? readVersionNames = null,
+        Func<string, DriveType>? readDriveType = null)
+    {
+        try
+        {
+            if (ExecutableFilePath.GetDriveType(executablePath, readDriveType) is not
+                (DriveType.Fixed or DriveType.Removable or DriveType.CDRom or DriveType.Ram))
+                return null;
+
+            var (productName, fileDescription) = (readVersionNames ?? ReadVersionNames)(executablePath);
+            return FriendlyName(productName, fileDescription);
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or FileNotFoundException)
+        {
+            return null;
+        }
     }
 
     private static string? GetModulePath(int processId)

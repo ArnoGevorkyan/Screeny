@@ -1,3 +1,5 @@
+using System.Globalization;
+#if !UNIT_TEST
 using Microsoft.UI.System;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -5,11 +7,25 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI.ViewManagement;
+#endif
 
 namespace ScreenTimeTracker.Helpers;
 
-public partial class DatePickerPopup(Window owner)
+public sealed class DatePickerPopup
 {
+    internal static string FormatPeriod(DateTime start, DateTime? end)
+    {
+        var culture = CultureInfo.CurrentCulture;
+        if (end is not DateTime last || last == start) return start.ToString("MMM d, yyyy", culture);
+
+        var calendar = culture.DateTimeFormat.Calendar;
+        bool sameYear = calendar.GetYear(start) == calendar.GetYear(last)
+            && calendar.GetEra(start) == calendar.GetEra(last);
+        var first = start.ToString(sameYear ? "MMM d" : "MMM d, yyyy", culture);
+        return $"{first} – {last.ToString("MMM d, yyyy", culture)}";
+    }
+
+#if !UNIT_TEST
     private const double PopupWidth = 510;
     private const double CalendarDayMinHeight = 46;
 
@@ -22,13 +38,15 @@ public partial class DatePickerPopup(Window owner)
         ("This month", today => new Selection(new DateTime(today.Year, today.Month, 1), today))
     ];
 
+    private readonly Window _owner;
     private readonly List<Button> _presetButtons = [];
     private (Popup Popup, CalendarView Calendar, TextBlock Caption, DateTime Today)? _view;
     private Selection _draft;
     private string? _draftPreset;
 
-    internal string? CommittedPreset { get; private set; }
+    public DatePickerPopup(Window owner) => _owner = owner;
 
+    internal string? CommittedPreset { get; private set; }
     public event EventHandler<DateTime>? SingleDateSelected;
     public event EventHandler<(DateTime Start, DateTime End)>? DateRangeSelected;
 
@@ -69,10 +87,10 @@ public partial class DatePickerPopup(Window owner)
         });
 
         RenderSelection(caption);
-        popup.XamlRoot = owner.Content.XamlRoot;
+        popup.XamlRoot = _owner.Content.XamlRoot;
         var belowAnchor = anchor.TransformToVisual(null)
             .TransformPoint(new Windows.Foundation.Point(0, anchor.ActualHeight));
-        popup.HorizontalOffset = Math.Min(belowAnchor.X, owner.Bounds.Width - PopupWidth - 20);
+        popup.HorizontalOffset = Math.Min(belowAnchor.X, _owner.Bounds.Width - PopupWidth - 20);
         popup.VerticalOffset = belowAnchor.Y + 12;
         ((ScrollViewer)popup.Child).MaxHeight = Math.Max(0, popup.XamlRoot.Size.Height - popup.VerticalOffset);
         popup.IsOpen = true;
@@ -162,7 +180,7 @@ public partial class DatePickerPopup(Window owner)
         Grid.SetColumnSpan(captionBorder, 2);
         root.Children.Add(captionBorder);
 
-        var theme = ThemeSettings.CreateForWindowId(owner.AppWindow.Id);
+        var theme = ThemeSettings.CreateForWindowId(_owner.AppWindow.Id);
         var colors = new UISettings();
         popup.Opened += (_, _) =>
         {
@@ -272,4 +290,5 @@ public partial class DatePickerPopup(Window owner)
 
         popup.IsOpen = false;
     }
+#endif
 }
