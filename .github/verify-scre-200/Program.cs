@@ -143,9 +143,9 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
         FocusWindow(_window);
         WaitForFixtureSaved("DogfoodFixtureA", minCount: 1);
 
-        // Wait up to 12s for 10s DoChartRefresh so Time by app includes FixA
-        WaitFor("Time by app catches up with DogfoodFixtureA", "present", () =>
-            ReadRows().Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase) ? "present" : ReadRows(), 15000);
+        // Wait up to 15s for 10s DoChartRefresh so Time by app includes FixA
+        WaitFor("Time by app catches up with Dogfood Fixture A", "present", () =>
+            ReadRows().Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase) ? "present" : ReadRows(), 15000);
         Console.WriteLine($"PASS rangelist-time-by-app-live: {ReadRows()}");
 
         // Toggle Time by app -> Individual visits
@@ -154,7 +154,7 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
         WaitFor("Individual visits populated", "ok", () =>
         {
             var rows = ReadRowsList();
-            return rows.Count >= 6 && rows.Any(r => r.Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase))
+            return rows.Count >= 6 && rows.Any(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase))
                 ? "ok" : $"count={rows.Count}: {string.Join(" | ", rows)}";
         }, 12000);
         var visitsInitial = ReadRowsList();
@@ -172,8 +172,8 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
         Thread.Sleep(1500);
         var visitsAfterFixB = ReadRowsList();
         Console.WriteLine($"INFO visits-after-fixB-live: {string.Join(" | ", visitsAfterFixB)}");
-        if (!visitsAfterFixB.Any(r => r.Contains("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase)))
-            _bugs.Add($"RangeListMode Individual visits missed live DogfoodFixtureB row: [{string.Join(" | ", visitsAfterFixB)}]");
+        if (!visitsAfterFixB.Any(r => r.Contains("Dogfood Fixture B", StringComparison.OrdinalIgnoreCase)))
+            _bugs.Add($"RangeListMode Individual visits missed live Dogfood Fixture B row: [{string.Join(" | ", visitsAfterFixB)}]");
         CheckDescendingOrder("Individual visits after live FixB (15s vs 12s SeedNotes)", visitsAfterFixB, recordBug: false);
 
         // Toggle Individual visits -> Time by app -> track FixA (14s) while in Time by app -> toggle back to Individual visits!
@@ -186,7 +186,7 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
         Thread.Sleep(1000);
         var visitsAfterRoundTrip = ReadRowsList();
         Console.WriteLine($"INFO visits-after-roundtrip: {string.Join(" | ", visitsAfterRoundTrip)}");
-        int fixARows = visitsAfterRoundTrip.Count(r => r.Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
+        int fixARows = visitsAfterRoundTrip.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
         if (fixARows < 2)
             _bugs.Add($"RangeListMode toggle roundtrip (Visits->Apps->live FixA->Visits) missed second FixA visit; saw {fixARows}: [{string.Join(" | ", visitsAfterRoundTrip)}]");
         CheckDescendingOrder("Individual visits after Visits->Apps->live FixA->Visits roundtrip", visitsAfterRoundTrip, recordBug: false);
@@ -248,8 +248,8 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
             var rows2s = ReadRowsList();
             int expectedFixBRows = l7.Visits.Count(v => v.Process.Equals("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase));
             int expectedFixARows = l7.Visits.Count(v => v.Process.Equals("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
-            int seenFixB2s = rows2s.Count(r => r.Contains("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase));
-            int seenFixA2s = rows2s.Count(r => r.Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
+            int seenFixB2s = rows2s.Count(r => r.Contains("Dogfood Fixture B", StringComparison.OrdinalIgnoreCase));
+            int seenFixA2s = rows2s.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
             Console.WriteLine($"TRAY_RESTORE_VISITS round={round} at=2s mode={ReadRangeMode()} totalUI={Text(Id("TotalScreenTime"))} totalDB={FormatDuration(l7.Seconds)} fixA={seenFixA2s}/{expectedFixARows} fixB={seenFixB2s}/{expectedFixBRows}");
 
             // Wait 12s more (past 10s DoChartRefresh tick) to see if it catches up or stays permanently stuck!
@@ -259,8 +259,8 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
             var rows14s = ReadRowsList();
             expectedFixBRows = l7.Visits.Count(v => v.Process.Equals("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase));
             expectedFixARows = l7.Visits.Count(v => v.Process.Equals("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
-            int seenFixB14s = rows14s.Count(r => r.Contains("DogfoodFixtureB", StringComparison.OrdinalIgnoreCase));
-            int seenFixA14s = rows14s.Count(r => r.Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
+            int seenFixB14s = rows14s.Count(r => r.Contains("Dogfood Fixture B", StringComparison.OrdinalIgnoreCase));
+            int seenFixA14s = rows14s.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
             string uiTotal14s = Text(Id("TotalScreenTime"));
             string dbTotal14s = FormatDuration(l7.Seconds);
             Console.WriteLine($"TRAY_RESTORE_VISITS round={round} at=14s mode={ReadRangeMode()} totalUI={uiTotal14s} totalDB={dbTotal14s} fixA={seenFixA14s}/{expectedFixARows} fixB={seenFixB14s}/{expectedFixBRows} rows=[{string.Join(" | ", rows14s)}]");
@@ -277,7 +277,7 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
                 WaitForFixtureSaved("DogfoodFixtureA", minCount: preProbeA + 1);
                 Thread.Sleep(2000);
                 var rowsAfterLive = ReadRowsList();
-                int seenFixAAfterLive = rowsAfterLive.Count(r => r.Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase));
+                int seenFixAAfterLive = rowsAfterLive.Count(r => r.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase));
                 Console.WriteLine($"TRAY_RESTORE_VISITS_LIVE_PROBE round={round} fixA_before={seenFixA14s} fixA_after_new_live={seenFixAAfterLive}");
                 if (seenFixAAfterLive == seenFixA14s)
                     _bugs.Add($"After stale tray restore (round {round}), new live visits ALSO stopped updating Individual visits (_rangeVisitsLoaded stuck false): FixA stayed at {seenFixAAfterLive}");
@@ -308,7 +308,7 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
             var uiTotal = Text(Id("TotalScreenTime"));
             var uiChart = Text(Id("ChartTimeValue"));
             var uiRows = ReadRows();
-            return uiTotal == expTotal && uiChart == expTotal && uiRows.Contains("DogfoodFixtureA", StringComparison.OrdinalIgnoreCase)
+            return uiTotal == expTotal && uiChart == expTotal && uiRows.Contains("Dogfood Fixture A", StringComparison.OrdinalIgnoreCase)
                 ? "match" : $"uiTotal={uiTotal}/{expTotal} uiChart={uiChart} rows={uiRows}";
         }, 15000);
         CaptureWindow("tray-restore-today.png");
@@ -738,9 +738,19 @@ internal sealed class DogfoodProbe(Process app, string appExe, string fixture, s
     // =========================================================================
     private (Process Proc, nint Window) StartFixture(string exeBaseName, string title, int left)
     {
-        string dst = Path.Combine(AppContext.BaseDirectory, exeBaseName + ".exe");
+        string subDir = exeBaseName switch
+        {
+            "DogfoodFixtureA" => "fixA",
+            "DogfoodFixtureB" => "fixB",
+            "DogfoodFixtureLong" => "fixLong",
+            _ => ""
+        };
+        string dst = Path.Combine(AppContext.BaseDirectory, subDir, exeBaseName + ".exe");
         if (!File.Exists(dst))
+        {
+            dst = Path.Combine(AppContext.BaseDirectory, exeBaseName + ".exe");
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Probe.exe"), dst, overwrite: true);
+        }
         var proc = Process.Start(new ProcessStartInfo(dst)
         {
             UseShellExecute = false,

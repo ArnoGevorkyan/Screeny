@@ -39,6 +39,13 @@ try {
 
     python -I -B $fixture "seed-$Scenario" $db
     dotnet build $probeProj -c Release -o $probeOut --nologo
+    if ($Scenario -eq 'rangelist-tray' -or $Scenario -eq 'cache-invalidation') {
+        dotnet build $probeProj -c Release -o (Join-Path $probeOut 'fixA') -p:AssemblyName=DogfoodFixtureA -p:Product="Dogfood Fixture A" --nologo
+        dotnet build $probeProj -c Release -o (Join-Path $probeOut 'fixB') -p:AssemblyName=DogfoodFixtureB -p:Product="Dogfood Fixture B" --nologo
+    }
+    if ($Scenario -eq 'ui-a11y-edges') {
+        dotnet build $probeProj -c Release -o (Join-Path $probeOut 'fixLong') -p:AssemblyName=DogfoodFixtureLong -p:Product="Dogfood Fixture Long" --nologo
+    }
     $probeExe = Join-Path $probeOut 'Probe.exe'
     $logFile = Join-Path $Output 'observer.log'
 
