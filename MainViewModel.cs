@@ -17,7 +17,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (_showAppTotals == value) return;
             _showAppTotals = value;
-            Notify(nameof(ListedRecords));
+            Notify(ListedRecordsChanged);
         }
     }
 
@@ -35,8 +35,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (_isTracking == value) return;
             _isTracking = value;
-            Notify(nameof(IsTracking));
-            Notify(nameof(TrackingStatusText));
+            Notify(IsTrackingChanged);
+            Notify(TrackingStatusTextChanged);
         }
     }
 
@@ -48,8 +48,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
         {
             if (_persistenceHealth == value) return;
             _persistenceHealth = value;
-            Notify(nameof(PersistenceHealth));
-            Notify(nameof(TrackingStatusText));
+            Notify(PersistenceHealthChanged);
+            Notify(TrackingStatusTextChanged);
         }
     }
 
@@ -69,8 +69,13 @@ public sealed class MainViewModel : INotifyPropertyChanged
         }
     }
 
+    private static readonly PropertyChangedEventArgs ListedRecordsChanged = new(nameof(ListedRecords));
+    private static readonly PropertyChangedEventArgs IsTrackingChanged = new(nameof(IsTracking));
+    private static readonly PropertyChangedEventArgs PersistenceHealthChanged = new(nameof(PersistenceHealth));
+    private static readonly PropertyChangedEventArgs TrackingStatusTextChanged = new(nameof(TrackingStatusText));
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    private void Notify(string name) =>
-        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+    private void Notify(PropertyChangedEventArgs args) =>
+        PropertyChanged?.Invoke(this, args);
 }

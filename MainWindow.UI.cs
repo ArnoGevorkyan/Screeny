@@ -22,15 +22,16 @@ public sealed partial class MainWindow
     private volatile int _usageViewRevision;
     private int _finalizedReportRevision;
     private int _chartRevision;
-    private bool _isChartDirty;
     private bool _chartRefreshPending;
     private bool _chartRefreshRequested;
+    private readonly DashboardLiveUpdateGate _liveGate = new();
     private readonly HistoricalReportRefreshState _historicalReport = new();
+    private bool _liveUpdatesSubscribed;
+    private bool _hasShownHistory;
     private bool _reconcilingReport;
     private readonly HashSet<StoredUsageSliceKey> _unconfirmedReportSlices = [];
     private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
     private (string Process, DateTime Start)? _listedOpenVisit;
-    private volatile bool _dashboardVisible;
     private DateTime _dateLabelsDay;
     private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
     private readonly UISettings _chartColors = new();
@@ -39,11 +40,23 @@ public sealed partial class MainWindow
     private int InvalidateUsageView()
     {
         _loadedDashboardVisits = null;
+        _hasShownHistory = false;
+        _liveGate.ClearChartDirty();
         _historicalReport.Reset();
         _unconfirmedReportSlices.Clear();
         _terminalReportSlices.Clear();
         _listedOpenVisit = null;
         return ++_usageViewRevision;
+    }
+
+    private void SetLiveUpdatesSubscribed(bool subscribed)
+    {
+        if (_liveUpdatesSubscribed == subscribed) return;
+        if (subscribed)
+            _trackingService.UsageRecordUpdated += TrackingService_UsageRecordUpdated;
+        else
+            _trackingService.UsageRecordUpdated -= TrackingService_UsageRecordUpdated;
+        _liveUpdatesSubscribed = subscribed;
     }
 
     private bool IsCurrentUsageView(int revision) => !_disposed && _usageViewRevision == revision;
@@ -73,18 +86,32 @@ public sealed partial class MainWindow
     {
         if (!_startupInitialized || _disposed || _exitCommitted) return;
         bool visible = IsDashboardVisible;
-        if (_dashboardVisible == visible) return;
-        _dashboardVisible = visible;
+        if (!_liveGate.SetVisible(visible)) return;
+        SetLiveUpdatesSubscribed(visible);
         ++_usageViewRevision;
         _chartRefreshRequested = false;
         _historicalReport.Reset();
-        _isChartDirty = false;
         UpdateDashboardTimer();
-        if (!visible) return;
+        if (!visible)
+        {
+            TrimHiddenDashboardMemory();
+            return;
+        }
 
         RefreshPeriodCaptionsForNewDay();
         if (_isReloading || CanRefreshHistory)
             _ = LoadCurrentSelectionAsync(restoring: !_isReloading);
+    }
+
+    private void TrimHiddenDashboardMemory()
+    {
+        _loadedDashboardVisits = null;
+        _unconfirmedReportSlices.Clear();
+        _terminalReportSlices.Clear();
+        _listedOpenVisit = null;
+        if (_viewModel.IsDateRangeSelected && _viewModel.ShowAppTotals)
+            _viewModel.Records.Clear();
+        IconLoader.Instance.TrimTransientCaches();
     }
 
     private void UpdateUsageChart(List<AppUsageRecord>? visits = null)
@@ -174,7 +201,12 @@ public sealed partial class MainWindow
             ink = new SKColor(color.R, color.G, color.B);
         }
 
-        foreach (var axis in xAxes.Concat(yAxes))
+        foreach (var axis in xAxes)
+        {
+            if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
+                axis.LabelsPaint = new SolidColorPaint(ink);
+        }
+        foreach (var axis in yAxes)
         {
             if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
                 axis.LabelsPaint = new SolidColorPaint(ink);
@@ -190,6 +222,7 @@ public sealed partial class MainWindow
     private void ShowHistory(HistoryState state)
     {
         _isReloading = state == HistoryState.Loading;
+        if (state == HistoryState.Ready) _hasShownHistory = true;
         HistoryDashboard.Visibility = state == HistoryState.Ready ? Visibility.Visible : Visibility.Collapsed;
         HistoryStatusPanel.Visibility = state == HistoryState.Ready ? Visibility.Collapsed : Visibility.Visible;
         LoadingIndicator.IsActive = _isReloading;
@@ -280,29 +313,65 @@ public sealed partial class MainWindow
 
     private void UpdateDashboardTimer()
     {
-        bool shouldRun = _dashboardVisible || _trackingService.IsTracking;
-        if (_updateTimer.IsEnabled == shouldRun) return;
-        if (shouldRun) _updateTimer.Start();
-        else _updateTimer.Stop();
+        bool shouldRunUi = _liveGate.IsDashboardVisible;
+        if (_updateTimer.IsEnabled != shouldRunUi)
+        {
+            if (shouldRunUi) _updateTimer.Start();
+            else _updateTimer.Stop();
+        }
+
+        bool shouldRunMaintenance = !_disposed && !_exitCommitted && _trackingService.IsTracking;
+        if (_maintenanceTimerEnabled != shouldRunMaintenance)
+        {
+            _maintenanceTimerEnabled = shouldRunMaintenance;
+            if (shouldRunMaintenance)
+                _maintenanceTimer.Change(DatabaseMaintenanceInterval, DatabaseMaintenanceInterval);
+            else
+                _maintenanceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+        }
+    }
+
+    private void StopMaintenanceTimer()
+    {
+        if (!_maintenanceTimerEnabled) return;
+        _maintenanceTimerEnabled = false;
+        _maintenanceTimer.Change(Timeout.Infinite, Timeout.Infinite);
+    }
+
+    private void MaintenanceTimer_Elapsed(object? state)
+    {
+        if (_disposed || _exitCommitted || !_trackingService.IsTracking) return;
+        if (Interlocked.Exchange(ref _maintenanceRunning, 1) != 0) return;
+        try
+        {
+            _databaseService.PerformDatabaseMaintenance();
+        }
+        catch (Exception ex)
+        {
+            if (!_disposed) App.LogException("Database maintenance failed", ex);
+        }
+        finally
+        {
+            Volatile.Write(ref _maintenanceRunning, 0);
+        }
     }
 
     private async void UpdateTimer_Tick(object? sender, object e)
     {
         try
         {
-            if (_disposed) return;
-            if (_dashboardVisible && IsDashboardVisible) RefreshPeriodCaptionsForNewDay();
+            if (_disposed || !_liveGate.IsDashboardVisible) return;
+            if (IsDashboardVisible) RefreshPeriodCaptionsForNewDay();
             if (!_trackingService.IsTracking) return;
 
             _tickCount++;
             if (CanRefreshHistory)
             {
                 int chartRefreshInterval = _viewModel.IsDateRangeSelected ? 10 : 5;
-                if (_tickCount % chartRefreshInterval == 0 && _isChartDirty) DoChartRefresh();
+                if (_tickCount % chartRefreshInterval == 0 && _liveGate.IsChartDirty) DoChartRefresh();
                 if (_tickCount % 30 == 0) DoIconRetry();
+                if (_tickCount % 300 == 0) await DoPeriodicDashboardRefreshAsync();
             }
-
-            if (_tickCount % 300 == 0) await DoPeriodicMaintenanceAsync();
         }
         catch (Exception ex)
         {
@@ -310,18 +379,8 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task DoPeriodicMaintenanceAsync()
+    private async Task DoPeriodicDashboardRefreshAsync()
     {
-        if (++_autoSaveCycleCount >= 12)
-        {
-            _autoSaveCycleCount = 0;
-            _ = Task.Run(() =>
-            {
-                try { _databaseService.PerformDatabaseMaintenance(); }
-                catch (Exception ex) { App.LogException("Database maintenance failed", ex); }
-            });
-        }
-
         if (!CanRefreshHistory) return;
         CleanupSystemProcesses();
         if (_viewModel.SelectedDate.Date == DateTime.Today && !_viewModel.IsDateRangeSelected)
@@ -341,7 +400,7 @@ public sealed partial class MainWindow
         var chartRevision = _chartRevision;
         var (start, end) = GetCurrentViewDateRange();
         var isRange = _viewModel.IsDateRangeSelected;
-        var hasPreviousView = restoring && _loadedDashboardVisits != null;
+        var hasPreviousView = restoring && _hasShownHistory;
         var includeLive = !isRange || restoring;
         var today = DateTime.Today;
         var readLive = includeLive && today >= start && today <= end;
@@ -359,7 +418,7 @@ public sealed partial class MainWindow
                 if (hasPreviousView && _chartRevision != chartRevision) return;
                 if (readLive && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
                 {
-                    _isChartDirty = true;
+                    _liveGate.MarkChartDirty();
                     if (hasPreviousView) return;
                     if (attempt == 0) continue;
                 }
@@ -401,9 +460,16 @@ public sealed partial class MainWindow
         if (onlyListIfMissing && evidence?.HasMissing != true)
             return (null, isRange ? records : visits);
         if (isRange)
+        {
+            var rangeVisits = new List<AppUsageRecord>(records.Count);
             foreach (var record in records)
+            {
                 ApplicationProcessingHelper.ProcessApplicationRecord(record);
-        return (records, isRange ? records.Select(record => record.CreateSnapshot()).ToList() : visits);
+                rangeVisits.Add(record.Id == 0 ? record.CreateSnapshot() : record);
+            }
+            return (records, rangeVisits);
+        }
+        return (records, visits);
     }
 
     private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange)
@@ -415,6 +481,7 @@ public sealed partial class MainWindow
         }
         else
         {
+            bool loadIconsNow = !_viewModel.ShowAppTotals;
             displayed.Clear();
             foreach (var record in records
                 .Where(r => DashboardUsage.IsListed(r) && (r.Id == 0 || r.EndTime.HasValue))
@@ -422,7 +489,8 @@ public sealed partial class MainWindow
             {
                 if (record.Id == 0 && record.IsFocused)
                     record.EndTime = null;
-                record.LoadAppIconIfNeeded();
+                if (loadIconsNow)
+                    record.LoadAppIconIfNeeded();
                 displayed.Add(record);
             }
         }
@@ -442,9 +510,9 @@ public sealed partial class MainWindow
 
     private void DoChartRefresh()
     {
-        if (_disposed || !_dashboardVisible || !CanRefreshHistory) return;
+        if (_disposed || !_liveGate.IsDashboardVisible || !CanRefreshHistory) return;
 
-        _isChartDirty = false;
+        _liveGate.ClearChartDirty();
         if (_chartRefreshPending)
         {
             _chartRefreshRequested = true;
@@ -482,7 +550,7 @@ public sealed partial class MainWindow
                 var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
                 _reconcilingReport = reconcile;
 
-                var report = await Task.Run(() => _dashboardVisible && IsCurrentUsageView(revision)
+                var report = await Task.Run(() => _liveGate.IsDashboardVisible && IsCurrentUsageView(revision)
                     ? ReadSelectedReport(start, end, isRange, includeLive: true, evidence,
                         readRows: refreshRows || reconcile, onlyListIfMissing: !refreshRows)
                     : null);
@@ -532,6 +600,8 @@ public sealed partial class MainWindow
             UpdateAppTotals(_viewModel.RankedApps, DashboardUsage.ListedApps(usage.Visits));
         }
         _viewModel.ShowAppTotals = ranked;
+        if (!ranked)
+            DoIconRetry();
     }
 
     private static void UpdateAppTotals(ObservableCollection<AppUsageRecord> displayed,
@@ -587,10 +657,19 @@ public sealed partial class MainWindow
 
     private void TrackingService_UsageRecordUpdated(object? sender, AppUsageRecord record)
     {
+        if (_disposed) return;
         var revision = _usageViewRevision;
-        if (_disposed || !_dashboardVisible) return;
-        if (record.EndTime.HasValue)
+        var action = _liveGate.ClassifyLiveUpdate(
+            record.Date,
+            record.ProcessName,
+            DateTime.Today,
+            record.EndTime.HasValue,
+            out bool incrementFinalizedRevision);
+        if (incrementFinalizedRevision)
             Interlocked.Increment(ref _finalizedReportRevision);
+        if (action != LiveUpdateAction.EnqueueLiveRow)
+            return;
+
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!IsCurrentUsageView(revision) || !CanRefreshHistory) return;
@@ -605,7 +684,7 @@ public sealed partial class MainWindow
                 if (_viewModel.IsDateRangeSelected)
                     UpdateOrAddLiveRecord(record);
                 else
-                    _isChartDirty = true;
+                    _liveGate.MarkChartDirty();
             }
             catch (Exception ex)
             {
@@ -662,7 +741,7 @@ public sealed partial class MainWindow
         if (!record.EndTime.HasValue && contributes)
             _listedOpenVisit = (record.ProcessName, record.StartTime);
 
-        _isChartDirty = true;
+        _liveGate.MarkChartDirty();
         if (_reconcilingReport && (existing == null || focusChanged || (finalized != null && contributes)))
             _chartRefreshRequested = true;
         if (finalized != null && contributes)
@@ -677,14 +756,14 @@ public sealed partial class MainWindow
     private void TrackingService_UsageSliceFinalized(object? sender, UsageSlice slice)
     {
         _sliceWriter.Enqueue(slice);
-        if (_disposed || !_dashboardVisible) return;
+        if (_disposed || !_liveGate.IsDashboardVisible) return;
         var revision = _usageViewRevision;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!IsCurrentUsageView(revision) || !_dashboardVisible) return;
+            if (!IsCurrentUsageView(revision) || !_liveGate.IsDashboardVisible) return;
             var (start, end) = GetCurrentViewDateRange();
             if (_historicalReport.RecordFinalizedSlice(
-                    slice.Date, start, end, DateTime.Today, _dashboardVisible, CanRefreshAfterDrain))
+                    slice.Date, start, end, DateTime.Today, _liveGate.IsDashboardVisible, CanRefreshAfterDrain))
                 DoChartRefresh();
         });
     }

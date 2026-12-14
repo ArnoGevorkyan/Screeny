@@ -34,8 +34,11 @@ public sealed partial class MainWindow : Window, IDisposable
     private readonly WindowTrackingService _trackingService;
     private readonly DatabaseService _databaseService;
     private readonly UsageSliceWriter _sliceWriter;
+    private static readonly TimeSpan DatabaseMaintenanceInterval = TimeSpan.FromHours(1);
+
     private readonly DatePickerPopup _datePickerPopup;
     private readonly DispatcherTimer _updateTimer;
+    private readonly System.Threading.Timer _maintenanceTimer;
     private readonly IntPtr _hWnd;
     private readonly Action? _onExitCommitted;
 
@@ -44,6 +47,7 @@ public sealed partial class MainWindow : Window, IDisposable
     private IntPtr _oldWndProc;
     private IntPtr _hConsoleDisplayState;
     private IntPtr _hSystemAwayMode;
+    private long _trackingStatusNameCallbackToken;
 
     private bool _disposed;
     private bool _exitCommitted;
@@ -52,8 +56,9 @@ public sealed partial class MainWindow : Window, IDisposable
     private TrackingPauseReason _trackingPauseReasons;
     private bool _isReloading;
     private bool _resetInProgress;
+    private bool _maintenanceTimerEnabled;
+    private int _maintenanceRunning;
     private int _tickCount;
-    private int _autoSaveCycleCount;
 
     static MainWindow()
     {
@@ -84,7 +89,6 @@ public sealed partial class MainWindow : Window, IDisposable
         }
 
         _trackingService = new WindowTrackingService();
-        _trackingService.UsageRecordUpdated += TrackingService_UsageRecordUpdated;
         _trackingService.UsageSliceFinalized += TrackingService_UsageSliceFinalized;
 
         _datePickerPopup = new DatePickerPopup(this);
@@ -95,6 +99,7 @@ public sealed partial class MainWindow : Window, IDisposable
 
         _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _updateTimer.Tick += UpdateTimer_Tick;
+        _maintenanceTimer = new System.Threading.Timer(MaintenanceTimer_Elapsed, null, Timeout.Infinite, Timeout.Infinite);
     }
 
     private void DatePickerButton_Click(object sender, RoutedEventArgs e) =>
@@ -134,6 +139,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 _trackingPauseReasons |= TrackingPauseReason.SessionEnding;
                 _trackingService.StopTracking();
                 _updateTimer.Stop();
+                StopMaintenanceTimer();
                 _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
             }
 
@@ -258,15 +264,16 @@ public sealed partial class MainWindow : Window, IDisposable
         InitializeWindowTheme();
 
         _viewModel.SelectedDate = DateTime.Today;
+        _liveGate.SetViewScope(_viewModel.SelectedDate, _viewModel.SelectedEndDate);
         UpdatePeriodCaptions();
         RegisterPowerNotifications();
 
         _trayIconHelper?.AddIcon(App.StartedFromWindowsStartup ? "Screeny - Running in background" : "Screeny");
 
         SetTrackingRequested(true);
-        TrackingStatusButton.RegisterPropertyChangedCallback(AutomationProperties.NameProperty, (_, _) =>
+        _trackingStatusNameCallbackToken = TrackingStatusButton.RegisterPropertyChangedCallback(AutomationProperties.NameProperty, (_, _) =>
         {
-            if (_dashboardVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+            if (_liveGate.IsDashboardVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
                 FrameworkElementAutomationPeer.CreatePeerForElement(TrackingStatusButton)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         });
         AppWindow.Changed += AppWindow_Changed;
@@ -381,6 +388,7 @@ public sealed partial class MainWindow : Window, IDisposable
             ShowHistory(HistoryState.Loading);
             _viewModel.SelectedDate = start;
             _viewModel.SelectedEndDate = end;
+            _liveGate.SetViewScope(start, end);
             RangeListMode.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
             _viewModel.ShowAppTotals = end.HasValue && RangeListMode.SelectedIndex == 0;
             _viewModel.Records.Clear();
@@ -601,6 +609,8 @@ public sealed partial class MainWindow : Window, IDisposable
 
         _trackingService.StopTracking();
         _updateTimer.Stop();
+        StopMaintenanceTimer();
+        _maintenanceTimer.Dispose();
         if ((_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.SessionEnding)) == 0)
             _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
 
@@ -610,12 +620,19 @@ public sealed partial class MainWindow : Window, IDisposable
         if (lost && _viewModel.PersistenceHealth != PersistenceHealthStatus.HistoryIncomplete)
             App.WriteToLog("One or more finalized usage slices could not be saved.");
 
+        _loadedDashboardVisits = null;
         _viewModel.Records.Clear();
+        _viewModel.RankedApps.Clear();
+        SetLiveUpdatesSubscribed(false);
         _trackingService.Dispose();
         _databaseService.Dispose();
 
+        if (_trackingStatusNameCallbackToken != 0)
+        {
+            TrackingStatusButton.UnregisterPropertyChangedCallback(AutomationProperties.NameProperty, _trackingStatusNameCallbackToken);
+            _trackingStatusNameCallbackToken = 0;
+        }
         _updateTimer.Tick -= UpdateTimer_Tick;
-        _trackingService.UsageRecordUpdated -= TrackingService_UsageRecordUpdated;
         _trackingService.UsageSliceFinalized -= TrackingService_UsageSliceFinalized;
         _datePickerPopup.SingleDateSelected -= DatePickerPopup_SingleDateSelected;
         _datePickerPopup.DateRangeSelected -= DatePickerPopup_DateRangeSelected;
