@@ -124,23 +124,35 @@ public sealed class DaylightSavingReportTests : LedgerFixture
     }
 
     [TestMethod]
-    public void HourlyReport_HavanaFallBack_SeparatesFirstAndRepeatedHour()
+    public void HourlyReport_MidnightDstFallBack_SeparatesFirstAndRepeatedMidnightHour()
     {
-        var havana = TimeZoneInfo.FindSystemTimeZoneById("America/Havana");
-        var day = new DateTime(2026, 11, 1);
-        var transition = FindFallBackTransition(day, havana);
-        var start = TimeZoneInfo.ConvertTime(transition.AddMinutes(-10), havana);
-        var end = TimeZoneInfo.ConvertTime(transition.AddMinutes(10), havana);
+        var midnightDst = TimeZoneInfo.CreateCustomTimeZone(
+            "Fixture-Midnight-DST",
+            TimeSpan.FromHours(-5),
+            "Fixture-Midnight-DST",
+            "Fixture-Midnight-DST",
+            "Fixture-Midnight-DST",
+            [
+                TimeZoneInfo.AdjustmentRule.CreateAdjustmentRule(
+                    new DateTime(2026, 1, 1),
+                    new DateTime(2026, 12, 31),
+                    TimeSpan.FromHours(1),
+                    TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 0, 0, 0), 3, 8),
+                    TimeZoneInfo.TransitionTime.CreateFixedDateRule(new DateTime(1, 1, 1, 1, 0, 0), 11, 1))
+            ]);
+        var start = new DateTimeOffset(2026, 11, 1, 0, 50, 0, TimeSpan.FromHours(-4));
+        var end = new DateTimeOffset(2026, 11, 1, 0, 10, 0, TimeSpan.FromHours(-5));
+        var day = start.Date;
 
         using var db = OpenDatabase();
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(start, end)));
         var rows = db.GetRawRecordsForDateRange(day, day);
         var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
-        var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, havana, day.AddDays(1));
+        var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, midnightDst, day.AddDays(1));
 
         Assert.HasCount(2, plotted);
-        Assert.AreEqual(10, plotted[(transition.Hour, false)] * 60, 0.0001);
-        Assert.AreEqual(10, plotted[(transition.Hour, true)] * 60, 0.0001);
+        Assert.AreEqual(10, plotted[(0, false)] * 60, 0.0001);
+        Assert.AreEqual(10, plotted[(0, true)] * 60, 0.0001);
     }
 
     [TestMethod]
@@ -208,24 +220,6 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         {
             long mid = lo + (hi - lo) / 2;
             if (TimeZoneInfo.ConvertTime(new DateTimeOffset(mid, TimeSpan.Zero), zone).Date < localDay.Date)
-                lo = mid;
-            else
-                hi = mid;
-        }
-        return TimeZoneInfo.ConvertTime(new DateTimeOffset(hi, TimeSpan.Zero), zone);
-    }
-
-    private static DateTimeOffset FindFallBackTransition(DateTime localDay, TimeZoneInfo zone)
-    {
-        var dayStart = FirstInstantOfDay(localDay, zone);
-        var nextDayStart = FirstInstantOfDay(localDay.AddDays(1), zone);
-        var initialOffset = dayStart.Offset;
-        long lo = dayStart.UtcTicks;
-        long hi = nextDayStart.UtcTicks;
-        while (hi - lo > 1)
-        {
-            long mid = lo + (hi - lo) / 2;
-            if (zone.GetUtcOffset(new DateTime(mid, DateTimeKind.Utc)) == initialOffset)
                 lo = mid;
             else
                 hi = mid;
