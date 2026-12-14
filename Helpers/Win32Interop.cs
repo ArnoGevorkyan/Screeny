@@ -92,8 +92,8 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
-    [DllImport("user32.dll", EntryPoint = "GetWindowTextW", ExactSpelling = true)]
-    private static extern int GetWindowTextNative(IntPtr hWnd, ref char lpString, int nMaxCount);
+    [DllImport("user32.dll", EntryPoint = "GetWindowTextW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetWindowTextNative(IntPtr hWnd, ref ushort lpString, int nMaxCount);
 
     [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
     private static extern IntPtr GetClassLongPtr(IntPtr window, int index);
@@ -153,16 +153,16 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "QueryFullProcessImageNameW", ExactSpelling = true)]
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "QueryFullProcessImageNameW", CharSet = CharSet.Unicode, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, ref char lpExeName, ref int lpdwSize);
+    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, ref ushort lpExeName, ref int lpdwSize);
 
     [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetProcessTimes(IntPtr hProcess, out long creationTime, out long exitTime, out long kernelTime, out long userTime);
 
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, ref char appId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, ref ushort appId);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern int GetCurrentPackageFamilyName(ref uint length, StringBuilder family);
@@ -200,7 +200,8 @@ internal static class Win32Interop
     internal static int TryGetWindowText(IntPtr hWnd, Span<char> buffer)
     {
         if (hWnd == IntPtr.Zero || buffer.IsEmpty) return 0;
-        int length = GetWindowTextNative(hWnd, ref MemoryMarshal.GetReference(buffer), buffer.Length);
+        var raw = MemoryMarshal.Cast<char, ushort>(buffer);
+        int length = GetWindowTextNative(hWnd, ref MemoryMarshal.GetReference(raw), buffer.Length);
         return length > 0 ? Math.Min(length, buffer.Length - 1) : 0;
     }
 
@@ -253,8 +254,9 @@ internal static class Win32Interop
     private static string? QueryProcessImagePath(IntPtr process)
     {
         Span<char> stackBuffer = stackalloc char[512];
+        var stackRaw = MemoryMarshal.Cast<char, ushort>(stackBuffer);
         int length = stackBuffer.Length;
-        if (QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(stackBuffer), ref length))
+        if (QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(stackRaw), ref length))
             return length > 0 ? new string(stackBuffer[..length]) : null;
 
         if (Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER)
@@ -263,8 +265,9 @@ internal static class Win32Interop
         char[] rented = ArrayPool<char>.Shared.Rent(32768);
         try
         {
+            var rentedRaw = MemoryMarshal.Cast<char, ushort>(rented.AsSpan());
             length = rented.Length;
-            return QueryFullProcessImageName(process, 0, ref rented[0], ref length) && length > 0
+            return QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(rentedRaw), ref length) && length > 0
                 ? new string(rented, 0, length)
                 : null;
         }
@@ -309,8 +312,9 @@ internal static class Win32Interop
         try
         {
             Span<char> appIdBuffer = stackalloc char[260];
+            var appIdRaw = MemoryMarshal.Cast<char, ushort>(appIdBuffer);
             uint appIdLength = (uint)appIdBuffer.Length;
-            int status = GetApplicationUserModelId(process, ref appIdLength, ref MemoryMarshal.GetReference(appIdBuffer));
+            int status = GetApplicationUserModelId(process, ref appIdLength, ref MemoryMarshal.GetReference(appIdRaw));
             if (status == 0 && appIdLength > 1)
             {
                 var span = appIdBuffer[..Math.Min((int)appIdLength - 1, appIdBuffer.Length)];
@@ -323,8 +327,9 @@ internal static class Win32Interop
                 char[] rented = ArrayPool<char>.Shared.Rent((int)appIdLength);
                 try
                 {
+                    var rentedRaw = MemoryMarshal.Cast<char, ushort>(rented.AsSpan());
                     uint rentedLen = (uint)rented.Length;
-                    if (GetApplicationUserModelId(process, ref rentedLen, ref rented[0]) == 0 && rentedLen > 1)
+                    if (GetApplicationUserModelId(process, ref rentedLen, ref MemoryMarshal.GetReference(rentedRaw)) == 0 && rentedLen > 1)
                     {
                         var span = rented.AsSpan(0, Math.Min((int)rentedLen - 1, rented.Length));
                         int nul = span.IndexOf('\0');
