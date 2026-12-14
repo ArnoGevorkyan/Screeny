@@ -2146,7 +2146,8 @@ namespace ScreenTimeTracker.Services
             _hasCachedDays = true;
         }
 
-        private void StreamFinalizedRangeLocked(sqlite3 db, DateTime missStart, DateTime missEnd)
+        private void StreamFinalizedRangeLocked(
+            sqlite3 db, DateTime missStart, DateTime missEnd, FinalizedDaySummary[] daySummaries, long queryStartTicks)
         {
             string startStr = StoredUsageSliceKey.FormatDay(missStart);
             string endStr = StoredUsageSliceKey.FormatDay(missEnd);
@@ -2267,6 +2268,7 @@ namespace ScreenTimeTracker.Services
 
                 for (long d = nextEmptyDayTicks; d <= rangeEndTicks; d += TimeSpan.TicksPerDay)
                 {
+                    daySummaries[(d - queryStartTicks) / TimeSpan.TicksPerDay] = FinalizedDaySummary.Empty;
                     if (!_dayCache.ContainsKey(d))
                         CacheDayLocked(d, FinalizedDaySummary.Empty);
                 }
@@ -2299,9 +2301,11 @@ namespace ScreenTimeTracker.Services
                 {
                     for (long d = nextEmptyDayTicks; d < currentDayTicks; d += TimeSpan.TicksPerDay)
                     {
+                        daySummaries[(d - queryStartTicks) / TimeSpan.TicksPerDay] = FinalizedDaySummary.Empty;
                         if (!_dayCache.ContainsKey(d))
                             CacheDayLocked(d, FinalizedDaySummary.Empty);
                     }
+                    daySummaries[(currentDayTicks - queryStartTicks) / TimeSpan.TicksPerDay] = summary;
                     CacheDayLocked(currentDayTicks, summary);
                     if (currentDayTicks >= nextEmptyDayTicks)
                         nextEmptyDayTicks = currentDayTicks + TimeSpan.TicksPerDay;
@@ -2711,25 +2715,30 @@ namespace ScreenTimeTracker.Services
                     throw;
                 }
 
-                // 1. Stream any contiguous uncached non-volatile runs in [startTicks, maxDayTicks].
+                // 1. Copy cached non-volatile days in [startTicks, maxDayTicks] and stream uncached runs straight into daySummaries,
+                // so cache eviction during a stream can never drop a day from this report.
                 long runStart = long.MinValue;
                 for (long d = startTicks; d <= maxDayTicks; d += TimeSpan.TicksPerDay)
                 {
                     bool isVolatile = volatileDays != null && volatileDays.Contains(d);
-                    if (!isVolatile && !_dayCache.ContainsKey(d))
+                    FinalizedDaySummary? cached = null;
+                    if (!isVolatile && !_dayCache.TryGetValue(d, out cached))
                     {
                         if (runStart == long.MinValue) runStart = d;
+                        continue;
                     }
-                    else if (runStart != long.MinValue)
+                    if (cached != null)
+                        daySummaries[(d - startTicks) / TimeSpan.TicksPerDay] = cached;
+                    if (runStart != long.MinValue)
                     {
-                        StreamFinalizedRangeLocked(db, new DateTime(runStart), new DateTime(d - TimeSpan.TicksPerDay));
+                        StreamFinalizedRangeLocked(db, new DateTime(runStart), new DateTime(d - TimeSpan.TicksPerDay), daySummaries, startTicks);
                         runStart = long.MinValue;
                     }
                 }
                 if (runStart != long.MinValue)
-                    StreamFinalizedRangeLocked(db, new DateTime(runStart), new DateTime(maxDayTicks));
+                    StreamFinalizedRangeLocked(db, new DateTime(runStart), new DateTime(maxDayTicks), daySummaries, startTicks);
 
-                // 2. Populate summaries for [startTicks, maxDayTicks] and observe volatile days (including any beyond maxDayTicks for evidence/live).
+                // 2. Stream volatile days (including any beyond maxDayTicks for evidence/live).
                 for (long d = startTicks; d <= endTicks; d += TimeSpan.TicksPerDay)
                 {
                     int idx = (int)((d - startTicks) / TimeSpan.TicksPerDay);
@@ -2750,14 +2759,6 @@ namespace ScreenTimeTracker.Services
                                     pendingReportKeys.AddRange(list);
                             }
                         }
-                    }
-                    else if (d <= maxDayTicks)
-                    {
-                        daySummaries[idx] = _dayCache.TryGetValue(d, out var cached) ? cached : FinalizedDaySummary.Empty;
-                    }
-                    else
-                    {
-                        daySummaries[idx] = FinalizedDaySummary.Empty;
                     }
                 }
 
@@ -2982,8 +2983,8 @@ namespace ScreenTimeTracker.Services
                         hourlyZone: zone, requirePositiveForLiveRep: false, cacheResult: isFinalizedCacheEligible,
                         out representedOnChart, out pendingKeysByProcess);
 
-                    // If unrepresented live contributes to hourly chart/totals, re-bin with live interval included.
-                    if (includeHourly && !representedOnChart && open != null)
+                    // If unrepresented live contributes to totals (and the hourly chart when requested), re-stream with it included.
+                    if (!representedOnChart && open != null)
                     {
                         var liveDur = open.Duration;
                         bool eligibleForChart =
