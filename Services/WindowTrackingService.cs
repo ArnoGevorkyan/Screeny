@@ -559,17 +559,22 @@ namespace ScreenTimeTracker.Services
 
         private void FinalizeRecord(AppUsageRecord record, ClockReading now)
         {
-            var start = FinalizeCompletedDays(record, now, out var end);
-            if (start != _segmentStart && start.MonotonicTime == end.MonotonicTime) return;
+            var start = FinalizeCompletedDays(record, now, out var end, out var lastFinalized);
+            UsageSlice? slice;
+            if (start != _segmentStart && start.MonotonicTime == end.MonotonicTime && lastFinalized is { } closed)
+                (start, end, slice) = closed;
+            else
+                slice = FinalizeSegment(record, start, end);
 
-            var slice = FinalizeSegment(record, start, end);
+            if (UsageRecordUpdated is not { } handler) return;
+
             var ended = record.CreateSnapshot(slice?.Duration ?? TimeSpan.Zero);
             ended.StartTime = start.WallTime.DateTime;
             ended.Date = start.WallTime.Date;
             ended.IsFocused = false;
             ended.EndTime = end.WallTime.DateTime;
             if (slice?.Duration.TotalMilliseconds >= 1) ended.FinalizedForReport = slice;
-            UsageRecordUpdated?.Invoke(this, ended);
+            handler.Invoke(this, ended);
         }
 
         private UsageSlice? FinalizeSegment(AppUsageRecord record, ClockReading start, ClockReading end)
@@ -598,8 +603,10 @@ namespace ScreenTimeTracker.Services
         }
 
         private ClockReading FinalizeCompletedDays(AppUsageRecord record, ClockReading now, out ClockReading end,
-            TimeSpan? confirmedThrough = null)
+            out (ClockReading Start, ClockReading End, UsageSlice? Slice)? lastFinalized,
+            bool deferUnconfirmedMidnight = false, TimeSpan? confirmedThrough = null)
         {
+            lastFinalized = null;
             var start = _segmentStart;
             var unobservedGap = now.MonotonicTime - _lastRecordObservation > MaximumUnobservedInterval;
             var observedUntil = unobservedGap ? _lastRecordObservation : now.MonotonicTime;
@@ -609,14 +616,20 @@ namespace ScreenTimeTracker.Services
             {
                 var midnight = FirstInstantAfterDay(start.WallTime, end.WallTime, start.Zone);
                 var boundary = new ClockReading(midnight, start.MonotonicTime + (midnight - start.WallTime), start.Zone);
-                if (!closesSegment && boundary.MonotonicTime > confirmedThrough)
+                if (!closesSegment && deferUnconfirmedMidnight &&
+                    (confirmedThrough is not { } confirmed || boundary.MonotonicTime > confirmed))
                     break;
-                FinalizeSegment(record, start, boundary);
+                var slice = FinalizeSegment(record, start, boundary);
+                lastFinalized = (start, boundary, slice);
                 start = boundary;
             }
             if (closesSegment)
             {
-                FinalizeSegment(record, start, end);
+                if (start == _segmentStart || start.MonotonicTime < end.MonotonicTime)
+                {
+                    var slice = FinalizeSegment(record, start, end);
+                    lastFinalized = (start, end, slice);
+                }
                 end = now;
                 return now;
             }
@@ -661,8 +674,9 @@ namespace ScreenTimeTracker.Services
             var record = _idleRecord ?? _currentRecord;
             if (record == null) return;
 
-            var confirmedThrough = _idleRecord == null ? LastConfirmedActivity(now, inputAge) : null;
-            var start = FinalizeCompletedDays(record, now, out _, confirmedThrough);
+            bool deferMidnight = _idleRecord == null;
+            var confirmedThrough = deferMidnight ? LastConfirmedActivity(now, inputAge) : null;
+            var start = FinalizeCompletedDays(record, now, out _, out _, deferMidnight, confirmedThrough);
             if (start != _segmentStart)
             {
                 if (start == now)
@@ -782,7 +796,7 @@ namespace ScreenTimeTracker.Services
         {
             lock (_lockObject)
             {
-                UpdateLiveRecord(Now);
+                UpdateLiveRecord(Now, TimeSpan.Zero);
             }
         }
 

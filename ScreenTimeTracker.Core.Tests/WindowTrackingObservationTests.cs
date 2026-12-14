@@ -282,6 +282,107 @@ public sealed class WindowTrackingObservationTests : LedgerFixture
     }
 
     [TestMethod]
+    public void Poll_FailedInputReadAfterMidnight_DefersMidnightSplitUntilConfirmedActivityOrIdle()
+    {
+        var midnight = Start.Date.AddDays(1);
+        var elapsed = TimeSpan.Zero;
+        _now = midnight.AddMinutes(-4);
+        _tracker.ClockForTest = () => new(_now, elapsed);
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+
+        elapsed = TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(5);
+        Poll((int)(midnight.AddSeconds(5) - Start).TotalSeconds, 245);
+        Assert.IsEmpty(_finalized, "Valid poll without post-midnight input must defer midnight split.");
+
+        elapsed = TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(6);
+        Poll((int)(midnight.AddSeconds(6) - Start).TotalSeconds, null);
+        Assert.IsEmpty(_finalized, "Failed input read after midnight with no playback must keep midnight split deferred.");
+
+        elapsed = TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(5);
+        Poll((int)(midnight.AddMinutes(1).AddSeconds(5) - Start).TotalSeconds, 305);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        Assert.IsFalse(_finalized.Any(s => s.ProcessName == "fixture-editor"),
+            "Pre-midnight away time must not be committed as active app usage.");
+        Assert.AreEqual(Idle, _finalized[0].ProcessName);
+        Assert.AreEqual((DateTimeOffset)midnight.AddMinutes(-4), _finalized[0].StartTime);
+        Assert.AreEqual((DateTimeOffset)midnight, _finalized[0].EndTime);
+        Assert.AreEqual(TimeSpan.FromMinutes(4), _finalized[0].Duration);
+        Assert.AreEqual(Idle, _finalized[1].ProcessName);
+        Assert.AreEqual((DateTimeOffset)midnight, _finalized[1].StartTime);
+        Assert.AreEqual((DateTimeOffset)midnight.AddMinutes(1).AddSeconds(5), _finalized[1].EndTime);
+        Assert.AreEqual(TimeSpan.FromSeconds(65), _finalized[1].Duration);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public void Poll_FailedInputReadAfterMidnightWithPlayback_SplitsOnlyWhenPlaybackPassedMidnight(bool playbackAfterMidnight)
+    {
+        int midnight = (int)(Start.Date.AddDays(1) - Start).TotalSeconds;
+        _now = Start.AddSeconds(midnight - 60);
+        bool playing = true;
+        StartPlayerVisit(() => playing ? "Player" : null);
+
+        if (playbackAfterMidnight)
+        {
+            Poll(midnight + 10, null);
+            Assert.HasCount(1, _finalized);
+            AssertSlice(_finalized[0], "fixture-player", midnight - 60, midnight);
+        }
+        else
+        {
+            Poll(midnight - 10, 50);
+            playing = false;
+            Poll(midnight + 10, null);
+            Assert.IsEmpty(_finalized, "Pre-midnight playback alone must not confirm a post-midnight split when input read fails.");
+
+            Poll(midnight + 255, 315);
+            _tracker.StopTracking();
+
+            Assert.HasCount(3, _finalized);
+            AssertSlice(_finalized[0], "fixture-player", midnight - 60, midnight - 10);
+            AssertSlice(_finalized[1], Idle, midnight - 10, midnight);
+            AssertSlice(_finalized[2], Idle, midnight, midnight + 255);
+        }
+    }
+
+    [TestMethod]
+    public void Poll_FailedInputReadAfterMidnightWhileIdle_StillSplitsIdleAtMidnight()
+    {
+        int midnight = (int)(Start.Date.AddDays(1) - Start).TotalSeconds;
+        _now = Start.AddSeconds(midnight - 320);
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+        Poll(midnight - 10, 310);
+        Assert.IsEmpty(_finalized);
+
+        Poll(midnight + 5, null);
+        Assert.HasCount(1, _finalized);
+        AssertSlice(_finalized[0], Idle, midnight - 320, midnight);
+    }
+
+    [TestMethod]
+    public void ProcessWindowChange_SameWindowFailedInputAfterMidnight_DefersMidnightSplit()
+    {
+        int midnight = (int)(Start.Date.AddDays(1) - Start).TotalSeconds;
+        _now = Start.AddSeconds(midnight - 120);
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+
+        _now = Start.AddSeconds(midnight + 5);
+        _input = (false, 0u);
+        _tracker.ProcessWindowChangeForTest((IntPtr)1, 0, "fixture-editor", "Document");
+        Assert.IsEmpty(_finalized, "Same-window refresh with failed input read must not commit unconfirmed pre-midnight time.");
+
+        Poll(midnight + 185, 305);
+        _tracker.StopTracking();
+
+        Assert.HasCount(2, _finalized);
+        AssertSlice(_finalized[0], Idle, midnight - 120, midnight);
+        AssertSlice(_finalized[1], Idle, midnight, midnight + 185);
+    }
+
+    [TestMethod]
     public void Poll_UnavailableInputDoesNotCloseIdle_KnownZeroClosesItOnce()
     {
         EnterIdle();
