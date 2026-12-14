@@ -6,7 +6,6 @@ using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml.Media.Imaging;
 using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
-using Windows.Storage.Streams;
 
 namespace ScreenTimeTracker.Services;
 
@@ -14,7 +13,10 @@ public sealed class IconLoader
 {
     public static IconLoader Instance { get; } = new();
 
-    private readonly ConcurrentDictionary<string, BitmapImage> _iconCache = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record EncodedIcon(byte[] Buffer, int Length, int Width, int Height);
+
+    private readonly BoundedIconCache<BitmapImage> _iconCache = new(BoundedIconCache<BitmapImage>.DefaultCapacity);
+    private readonly ConcurrentDictionary<string, Task<EncodedIcon?>> _inFlight = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _extractionSlots = new(4);
     private readonly object _processSnapshotLock = new();
     private Dictionary<string, List<int>> _runningProcesses = new(StringComparer.OrdinalIgnoreCase);
@@ -27,19 +29,68 @@ public sealed class IconLoader
         ArgumentNullException.ThrowIfNull(record);
 
         string cacheKey = AppIconIdentity.CreateProcessCacheKey(record);
-        if (_iconCache.TryGetValue(cacheKey, out var cached))
+        if (_iconCache.TryGet(cacheKey, out var cached))
             return cached;
 
         var window = record.WindowHandle;
         var processId = record.ProcessId;
-        await _extractionSlots.WaitAsync(ct);
+        if (_iconCache.IsNegativelyCached(cacheKey, window, processId, Environment.TickCount64))
+            return null;
+
+        var encoded = await GetOrExtractEncodedIconAsync(cacheKey, window, processId, ct);
+        if (_iconCache.TryGet(cacheKey, out cached))
+            return cached;
+
+        if (encoded == null)
+        {
+            _iconCache.RecordMiss(cacheKey, window, processId, Environment.TickCount64);
+            return null;
+        }
+
+        var resolved = await DecodeBitmapImageAsync(encoded, ct);
+        return resolved == null ? null : _iconCache.Set(cacheKey, resolved);
+    }
+
+    public void TrimTransientCaches()
+    {
+        lock (_processSnapshotLock)
+        {
+            _runningProcesses.Clear();
+            _processSnapshotExpires = 0;
+        }
+        _iconCache.PurgeExpiredMisses(Environment.TickCount64);
+    }
+
+    private Task<EncodedIcon?> GetOrExtractEncodedIconAsync(
+        string cacheKey, IntPtr window, int processId, CancellationToken ct)
+    {
+        Task<EncodedIcon?> extractionTask = _inFlight.GetOrAdd(
+            cacheKey,
+            static (key, state) => state.Loader.RunBoundedExtractionAsync(key, state.Window, state.ProcessId),
+            (Loader: this, Window: window, ProcessId: processId));
+
+        _ = extractionTask.ContinueWith(
+            static (completed, state) =>
+            {
+                var (inFlight, key) = ((ConcurrentDictionary<string, Task<EncodedIcon?>>, string))state!;
+                inFlight.TryRemove(new KeyValuePair<string, Task<EncodedIcon?>>(key, completed));
+            },
+            (_inFlight, cacheKey),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
+        return extractionTask.WaitAsync(ct);
+    }
+
+    private async Task<EncodedIcon?> RunBoundedExtractionAsync(string cacheKey, IntPtr window, int processId)
+    {
+        await _extractionSlots.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_iconCache.TryGetValue(cacheKey, out cached)) return cached;
-            using var bitmap = await Task.Run(() => ExtractIcon(window, processId, cacheKey), ct);
-            if (bitmap == null) return null;
-            var resolved = await ConvertBitmapToBitmapImageAsync(bitmap, ct);
-            return resolved == null ? null : _iconCache.GetOrAdd(cacheKey, resolved);
+            if (_iconCache.TryGet(cacheKey, out _))
+                return null;
+            return await Task.Run(() => ExtractEncodedIcon(window, processId, cacheKey)).ConfigureAwait(false);
         }
         finally
         {
@@ -47,24 +98,71 @@ public sealed class IconLoader
         }
     }
 
-    private Bitmap? ExtractIcon(IntPtr window, int processId, string processName)
+    private EncodedIcon? ExtractEncodedIcon(IntPtr window, int processId, string processName)
     {
+        using var bitmap = ExtractIcon(window, processId, processName);
+        if (bitmap == null) return null;
+
         try
         {
-            if (processId != 0 && window != IntPtr.Zero)
-                using (var owner = Process.GetProcessById(processId))
-                    if (Win32Interop.GetWindowThreadProcessId(window, out var ownerId) != 0 &&
-                        ownerId == processId && ApplicationNameNormalizer.NormalizeProcessName(owner.ProcessName)
-                            .Equals(processName, StringComparison.OrdinalIgnoreCase))
+            int width = bitmap.Width;
+            int height = bitmap.Height;
+            using var memStream = new MemoryStream(2048);
+            bitmap.Save(memStream, ImageFormat.Png);
+            int length = (int)memStream.Length;
+            if (length <= 0) return null;
+
+            byte[] buffer = memStream.TryGetBuffer(out var segment) && segment.Offset == 0 && segment.Array != null
+                ? segment.Array
+                : memStream.ToArray();
+            return new EncodedIcon(buffer, length, width, height);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private Bitmap? ExtractIcon(IntPtr window, int processId, string processName)
+    {
+        string? directPath = null;
+        if (processId != 0)
+            directPath = Win32Interop.TryGetProcessImagePath(processId);
+
+        try
+        {
+            if (processId != 0 && window != IntPtr.Zero &&
+                Win32Interop.GetWindowThreadProcessId(window, out var ownerId) != 0 &&
+                ownerId == (uint)processId)
+            {
+                bool ownerMatches;
+                if (directPath != null)
+                {
+                    ownerMatches = ApplicationNameNormalizer
+                        .NormalizeProcessName(Path.GetFileNameWithoutExtension(directPath))
+                        .Equals(processName, StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    using var owner = Process.GetProcessById(processId);
+                    ownerMatches = ApplicationNameNormalizer.NormalizeProcessName(owner.ProcessName)
+                        .Equals(processName, StringComparison.OrdinalIgnoreCase);
+                }
+
+                if (ownerMatches)
+                {
+                    var handle = Win32Interop.GetWindowIcon(window);
+                    if (handle != IntPtr.Zero)
                     {
-                        var handle = Win32Interop.GetWindowIcon(window);
-                        if (handle != IntPtr.Zero)
-                            return Icon.FromHandle(handle).ToBitmap();
+                        using var icon = Icon.FromHandle(handle);
+                        return icon.ToBitmap();
                     }
+                }
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or ExternalException) { }
 
-        if (TryExtractExecutableIcon(processId, processName) is { } direct)
+        if (directPath != null && TryExtractExecutableIconFromPath(directPath, processName) is { } direct)
             return direct;
 
         foreach (var pid in GetMatchingProcesses(processName))
@@ -75,23 +173,26 @@ public sealed class IconLoader
         return null;
     }
 
-    private static async Task<BitmapImage?> ConvertBitmapToBitmapImageAsync(Bitmap bitmap, CancellationToken ct)
+    private static async Task<BitmapImage?> DecodeBitmapImageAsync(EncodedIcon encoded, CancellationToken ct)
     {
         try
         {
-            using var memStream = new MemoryStream();
-            bitmap.Save(memStream, ImageFormat.Png);
-
             var bmpImage = new BitmapImage();
-            using InMemoryRandomAccessStream ras = new();
-            using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
+            var (decodeWidth, decodeHeight) = BoundedIconCache<BitmapImage>.CalculateDecodeDimensions(encoded.Width, encoded.Height);
+            if (decodeWidth.HasValue)
             {
-                writer.WriteBytes(memStream.ToArray());
-                await writer.StoreAsync().AsTask(ct);
-                await writer.FlushAsync().AsTask(ct);
+                bmpImage.DecodePixelType = DecodePixelType.Physical;
+                bmpImage.DecodePixelWidth = decodeWidth.Value;
             }
-            ras.Seek(0);
-            await bmpImage.SetSourceAsync(ras);
+            else if (decodeHeight.HasValue)
+            {
+                bmpImage.DecodePixelType = DecodePixelType.Physical;
+                bmpImage.DecodePixelHeight = decodeHeight.Value;
+            }
+
+            using var memStream = new MemoryStream(encoded.Buffer, 0, encoded.Length, writable: false);
+            using var ras = memStream.AsRandomAccessStream();
+            await bmpImage.SetSourceAsync(ras).AsTask(ct);
             return bmpImage;
         }
         catch
@@ -127,10 +228,15 @@ public sealed class IconLoader
 
     private static Bitmap? TryExtractExecutableIcon(int processId, string processName)
     {
+        var path = Win32Interop.TryGetProcessImagePath(processId);
+        return path == null ? null : TryExtractExecutableIconFromPath(path, processName);
+    }
+
+    private static Bitmap? TryExtractExecutableIconFromPath(string path, string processName)
+    {
         try
         {
-            var path = Win32Interop.TryGetProcessImagePath(processId);
-            if (path == null || ExecutableFilePath.GetDriveType(path) is null or DriveType.Network ||
+            if (ExecutableFilePath.GetDriveType(path) is null or DriveType.Network ||
                 !ApplicationNameNormalizer.NormalizeProcessName(Path.GetFileNameWithoutExtension(path))
                     .Equals(processName, StringComparison.OrdinalIgnoreCase))
                 return null;
@@ -138,7 +244,11 @@ public sealed class IconLoader
             if (Win32Interop.ExtractIconEx(path, 0, out var handle, IntPtr.Zero, 1) != 1 || handle == IntPtr.Zero)
                 return null;
 
-            try { return Icon.FromHandle(handle).ToBitmap(); }
+            try
+            {
+                using var icon = Icon.FromHandle(handle);
+                return icon.ToBitmap();
+            }
             finally { Win32Interop.DestroyIcon(handle); }
         }
         catch (Exception ex) when (ex is ArgumentException or ExternalException) { return null; }

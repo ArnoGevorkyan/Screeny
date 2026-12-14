@@ -6,25 +6,40 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
+using System.ComponentModel;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Timers;
 using Windows.Media.Control;
 
 namespace ScreenTimeTracker.Services
 {
     public class WindowTrackingService : IDisposable
     {
-        private readonly System.Timers.Timer _timer;
+        private const int PollIntervalMs = 500;
+        private const int MaxPidCacheEntries = 64;
+        private const int MaxExeCacheEntries = 128;
+
+        internal readonly record struct ProcessIdentity(string ProcessName, string ApplicationName, string? ExecutablePath);
+
+        private readonly record struct PidCacheEntry(long CreationTime, ProcessIdentity Identity, long AccessSeq);
+        private readonly record struct ExeCacheEntry(string NormalizedProcessName, string ApplicationName, long AccessSeq);
+
+        private readonly Timer _timer;
         private AppUsageRecord? _currentRecord;
+        private uint _currentThreadId;
+        private volatile bool _isTracking;
         private bool _disposed;
         private readonly object _lockObject = new object();
+        private readonly object _metadataCacheLock = new object();
+        private readonly Dictionary<int, PidCacheEntry> _pidCache = new();
+        private readonly Dictionary<string, ExeCacheEntry> _exeCache = new(StringComparer.OrdinalIgnoreCase);
+        private long _metadataCacheSeq;
         private int _trackingGeneration;
         private long _observation;
         private long _lastAppliedForegroundObservation;
         private long _lastAppliedIdleObservation;
         private ClockReading _segmentStart;
+        private TimeSpan _segmentFastUntilMonotonic;
         private ClockReading? _lastFinalizedEnd;
         private TimeSpan _lastRecordObservation;
         private TimeSpan? _lastConfirmedPlayback;
@@ -59,13 +74,6 @@ namespace ScreenTimeTracker.Services
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
-
-        [DllImport("user32.dll")]
-        private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-
-        [DllImport("user32.dll")]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -161,7 +169,12 @@ namespace ScreenTimeTracker.Services
                 : this(wallTime, monotonicTime, TimeZoneInfo.Local) { }
 
             internal ClockReading ProjectTo(TimeSpan monotonicTime) =>
-                new(TimeZoneInfo.ConvertTime(WallTime + (monotonicTime - MonotonicTime), Zone), monotonicTime, Zone);
+                new(ConvertTimeFast(WallTime + (monotonicTime - MonotonicTime), Zone), monotonicTime, Zone);
+
+            internal bool SameReading(in ClockReading other) =>
+                MonotonicTime == other.MonotonicTime &&
+                WallTime == other.WallTime &&
+                ReferenceEquals(Zone, other.Zone);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -195,14 +208,61 @@ namespace ScreenTimeTracker.Services
         [DllImport("kernel32.dll", ExactSpelling = true)]
         private static extern uint GetDynamicTimeZoneInformation(ref DynamicTimeZoneInformation lpTimeZoneInformation);
 
+        private sealed class WinTzSnapshot(DynamicTimeZoneInformation info, TimeZoneInfo zone)
+        {
+            public readonly DynamicTimeZoneInformation Info = info;
+            public readonly TimeZoneInfo Zone = zone;
+        }
+
+        private sealed class UnixTzSnapshot(string? tzEnv, long localtimeTicks, long checkedTimestamp, TimeZoneInfo zone)
+        {
+            public readonly string? TzEnv = tzEnv;
+            public readonly long LocaltimeTicks = localtimeTicks;
+            public readonly long CheckedTimestamp = checkedTimestamp;
+            public readonly TimeZoneInfo Zone = zone;
+        }
+
+        private sealed class ZoneHourOffsetCache(TimeZoneInfo zone, long utcHour, TimeSpan offset)
+        {
+            public readonly TimeZoneInfo Zone = zone;
+            public readonly long UtcHour = utcHour;
+            public readonly TimeSpan Offset = offset;
+        }
+
         private const uint TimeZoneIdInvalid = 0xFFFFFFFFu;
         private static readonly object ClockZoneLock = new();
-        private static TimeZoneInfo? _cachedLocalZone;
-        private static bool _hasCachedWinTz;
-        private static DynamicTimeZoneInformation _cachedWinTz;
-        private static string? _cachedTzEnv;
-        private static long _cachedLocaltimeTicks;
-        private static long _lastUnixZoneCheckTimestamp;
+        private static WinTzSnapshot? _winTzSnapshot;
+        private static UnixTzSnapshot? _unixTzSnapshot;
+        private static ZoneHourOffsetCache? _zoneOffsetCache;
+
+        internal static DateTimeOffset ConvertTimeFast(DateTimeOffset value, TimeZoneInfo zone)
+        {
+            long utcTicks = value.UtcTicks;
+            long utcHour = utcTicks / TimeSpan.TicksPerHour;
+            var cached = Volatile.Read(ref _zoneOffsetCache);
+            if (cached != null && ReferenceEquals(cached.Zone, zone) && cached.UtcHour == utcHour)
+            {
+                long localTicks = utcTicks + cached.Offset.Ticks;
+                if ((ulong)localTicks <= (ulong)DateTime.MaxValue.Ticks)
+                    return new DateTimeOffset(localTicks, cached.Offset);
+            }
+
+            return ConvertTimeSlow(value, utcHour, zone);
+        }
+
+        private static DateTimeOffset ConvertTimeSlow(DateTimeOffset value, long utcHour, TimeZoneInfo zone)
+        {
+            var converted = TimeZoneInfo.ConvertTime(value, zone);
+            long hourStartTicks = utcHour * TimeSpan.TicksPerHour;
+            if (hourStartTicks >= 0 && hourStartTicks <= DateTime.MaxValue.Ticks - TimeSpan.TicksPerHour)
+            {
+                var startOffset = zone.GetUtcOffset(new DateTimeOffset(hourStartTicks, TimeSpan.Zero));
+                var endOffset = zone.GetUtcOffset(new DateTimeOffset(hourStartTicks + TimeSpan.TicksPerHour - 1, TimeSpan.Zero));
+                if (startOffset == endOffset)
+                    Volatile.Write(ref _zoneOffsetCache, new ZoneHourOffsetCache(zone, utcHour, startOffset));
+            }
+            return converted;
+        }
 
         private static TimeZoneInfo ReadLocalTimeZone()
         {
@@ -214,51 +274,61 @@ namespace ScreenTimeTracker.Services
                     lock (ClockZoneLock)
                     {
                         TimeZoneInfo.ClearCachedData();
-                        _hasCachedWinTz = false;
-                        return _cachedLocalZone = TimeZoneInfo.Local;
+                        Volatile.Write(ref _winTzSnapshot, null);
+                        return TimeZoneInfo.Local;
                     }
+                }
+
+                var snapshot = Volatile.Read(ref _winTzSnapshot);
+                if (snapshot != null)
+                {
+                    var cachedInfo = snapshot.Info;
+                    if (MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref current, 1))
+                        .SequenceEqual(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref cachedInfo, 1))))
+                        return snapshot.Zone;
                 }
 
                 lock (ClockZoneLock)
                 {
-                    if (_cachedLocalZone != null && _hasCachedWinTz &&
-                        MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref current, 1))
-                            .SequenceEqual(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref _cachedWinTz, 1))))
+                    snapshot = _winTzSnapshot;
+                    if (snapshot != null)
                     {
-                        return _cachedLocalZone;
+                        var cachedInfo = snapshot.Info;
+                        if (MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref current, 1))
+                            .SequenceEqual(MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref cachedInfo, 1))))
+                            return snapshot.Zone;
                     }
 
                     TimeZoneInfo.ClearCachedData();
-                    _cachedWinTz = current;
-                    _hasCachedWinTz = true;
-                    return _cachedLocalZone = TimeZoneInfo.Local;
+                    var local = TimeZoneInfo.Local;
+                    Volatile.Write(ref _winTzSnapshot, new WinTzSnapshot(current, local));
+                    return local;
                 }
             }
 
-            var tzEnv = Environment.GetEnvironmentVariable("TZ");
             long nowTimestamp = Stopwatch.GetTimestamp();
+            var unixSnapshot = Volatile.Read(ref _unixTzSnapshot);
+            if (unixSnapshot != null &&
+                Stopwatch.GetElapsedTime(unixSnapshot.CheckedTimestamp, nowTimestamp) < TimeSpan.FromSeconds(1))
+                return unixSnapshot.Zone;
+
+            var tzEnv = Environment.GetEnvironmentVariable("TZ");
+            long mtime = ReadLocaltimeTicks();
             lock (ClockZoneLock)
             {
-                bool tzChanged = _cachedLocalZone == null || !string.Equals(tzEnv, _cachedTzEnv, StringComparison.Ordinal);
-                if (!tzChanged && Stopwatch.GetElapsedTime(_lastUnixZoneCheckTimestamp, nowTimestamp) >= TimeSpan.FromSeconds(1))
+                unixSnapshot = _unixTzSnapshot;
+                if (unixSnapshot != null &&
+                    string.Equals(tzEnv, unixSnapshot.TzEnv, StringComparison.Ordinal) &&
+                    mtime == unixSnapshot.LocaltimeTicks)
                 {
-                    _lastUnixZoneCheckTimestamp = nowTimestamp;
-                    long mtime = ReadLocaltimeTicks();
-                    if (mtime != _cachedLocaltimeTicks)
-                    {
-                        _cachedLocaltimeTicks = mtime;
-                        tzChanged = true;
-                    }
+                    Volatile.Write(ref _unixTzSnapshot, new UnixTzSnapshot(tzEnv, mtime, nowTimestamp, unixSnapshot.Zone));
+                    return unixSnapshot.Zone;
                 }
 
-                if (!tzChanged)
-                    return _cachedLocalZone!;
-
                 TimeZoneInfo.ClearCachedData();
-                _cachedTzEnv = tzEnv;
-                _cachedLocaltimeTicks = ReadLocaltimeTicks();
-                _lastUnixZoneCheckTimestamp = nowTimestamp;
-                return _cachedLocalZone = TimeZoneInfo.Local;
+                var local = TimeZoneInfo.Local;
+                Volatile.Write(ref _unixTzSnapshot, new UnixTzSnapshot(tzEnv, mtime, nowTimestamp, local));
+                return local;
             }
         }
 
@@ -271,7 +341,7 @@ namespace ScreenTimeTracker.Services
         private static ClockReading ReadClock()
         {
             var zone = ReadLocalTimeZone();
-            return new(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone), Stopwatch.GetElapsedTime(0), zone);
+            return new(ConvertTimeFast(DateTimeOffset.UtcNow, zone), Stopwatch.GetElapsedTime(0), zone);
         }
 
 #if UNIT_TEST
@@ -279,18 +349,26 @@ namespace ScreenTimeTracker.Services
         internal Func<int> TickCountForTest { get; set; } = static () => Environment.TickCount;
         internal Func<(bool Success, uint Tick)>? ReadLastInputForTest { get; set; }
         internal Func<IntPtr, (uint ThreadId, uint ProcessId)>? ReadWindowOwnerForTest { get; set; }
+        internal Func<IntPtr, string>? ReadWindowTitleForTest { get; set; }
+        internal Func<IntPtr, Span<char>, int>? ReadWindowTitleBufferForTest { get; set; }
+        internal Func<int, (long CreationTime, string? ExecutablePath)>? ReadProcessIdentityForTest { get; set; }
+        internal Func<int, string>? ReadProcessNameFallbackForTest { get; set; }
+        internal Func<string, (string? ProductName, string? FileDescription)>? ReadVersionNamesForTest { get; set; }
+        internal Func<string, DriveType>? ReadDriveTypeForTest { get; set; }
         internal Func<Task<GlobalSystemMediaTransportControlsSessionManager>> RequestMediaManagerForTest { get; set; } =
             GlobalSystemMediaTransportControlsSessionManager.RequestAsync;
         internal Func<IntPtr, uint, (string? AppId, string? ExecutablePath)>? ReadMediaIdentityForTest { get; set; }
         internal IntPtr ForegroundWindowForTest { get; set; }
+        internal int PidCacheCountForTest { get { lock (_metadataCacheLock) return _pidCache.Count; } }
+        internal int ExeCacheCountForTest { get { lock (_metadataCacheLock) return _exeCache.Count; } }
         private ClockReading Now => ClockForTest();
         private TimeSpan MonotonicNow => Now.MonotonicTime;
 #else
         private static ClockReading Now => ReadClock();
         private static TimeSpan MonotonicNow => Stopwatch.GetElapsedTime(0);
 #endif
-        
-        public bool IsTracking { get; private set; }
+
+        public bool IsTracking => _isTracking;
 
 #if UNIT_TEST
         internal AppUsageRecord? CurrentRecord
@@ -307,8 +385,7 @@ namespace ScreenTimeTracker.Services
 
         public WindowTrackingService()
         {
-            _timer = new System.Timers.Timer(500) { AutoReset = true };
-            _timer.Elapsed += Timer_Elapsed;
+            _timer = new Timer(Timer_Elapsed, null, Timeout.Infinite, Timeout.Infinite);
 
 #if !UNIT_TEST
             _winEventDelegate = OnWinEvent;
@@ -323,12 +400,12 @@ namespace ScreenTimeTracker.Services
             lock (_lockObject)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                if (IsTracking) return;
+                if (_isTracking) return;
 
 #if !UNIT_TEST
-                _timer.Start();
+                _timer.Change(PollIntervalMs, PollIntervalMs);
 #endif
-                IsTracking = true;
+                _isTracking = true;
                 generation = _trackingGeneration;
             }
 
@@ -340,10 +417,10 @@ namespace ScreenTimeTracker.Services
             lock (_lockObject)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                if (!IsTracking) return;
+                if (!_isTracking) return;
 
-                _timer.Stop();
-                IsTracking = false;
+                _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                _isTracking = false;
                 _trackingGeneration++;
 
                 var inputAge = displayOff && _currentRecord != null ? ReadInputAge() : null;
@@ -354,11 +431,11 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        private void Timer_Elapsed(object? sender, ElapsedEventArgs e)
+        private void Timer_Elapsed(object? state)
         {
             try
             {
-                if (GetTrackingGeneration() is not int generation) return;
+                if (!TryGetTrackingGeneration(out int generation)) return;
 
                 long observation = NextObservation();
                 var inputAge = ReadInputAge();
@@ -398,10 +475,15 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        private int? GetTrackingGeneration()
+        private bool TryGetTrackingGeneration(out int generation)
         {
-            lock (_lockObject)
-                return IsTracking ? _trackingGeneration : null;
+            if (!_isTracking)
+            {
+                generation = 0;
+                return false;
+            }
+            generation = Volatile.Read(ref _trackingGeneration);
+            return _isTracking;
         }
 
         private long NextObservation() => Interlocked.Increment(ref _observation);
@@ -419,16 +501,95 @@ namespace ScreenTimeTracker.Services
                 if (foregroundWindow == IntPtr.Zero) return;
                 var owner = ReadWindowOwner(foregroundWindow);
                 if (owner.ThreadId == 0 || owner.ProcessId == 0) return;
-                var windowTitle = GetActiveWindowTitle(foregroundWindow);
-                var processName = GetProcessName((int)owner.ProcessId);
+
+                string? activeTitle = null;
+                ProcessIdentity activeIdentity = default;
+                bool hasActiveFastPath = !requirePendingIdleResume &&
+                    TryGetActiveWindowFastPath(generation, foregroundWindow, owner, out activeTitle, out activeIdentity);
+
+                string windowTitle = ReadWindowTitle(foregroundWindow, hasActiveFastPath ? activeTitle : null, out bool titleUnchanged);
+
+                if (hasActiveFastPath && titleUnchanged)
+                {
+                    if (ReadWindowOwner(foregroundWindow) != owner) return;
+                    if (TryUpdateUnchangedActiveWindow(foregroundWindow, (int)owner.ProcessId, owner.ThreadId, activeTitle!, generation, order))
+                        return;
+                }
+
+                ProcessIdentity identity = hasActiveFastPath
+                    ? activeIdentity
+                    : ResolveProcessIdentity((int)owner.ProcessId);
                 if (ReadWindowOwner(foregroundWindow) != owner) return;
 
-                ProcessWindowChange(foregroundWindow, (int)owner.ProcessId, processName, windowTitle, generation, order,
-                    requirePendingIdleResume);
+                ProcessWindowChange(
+                    foregroundWindow,
+                    (int)owner.ProcessId,
+                    owner.ThreadId,
+                    identity.ProcessName,
+                    identity.ApplicationName,
+                    windowTitle,
+                    generation,
+                    order,
+                    requirePendingIdleResume,
+                    alreadyResolved: !string.Equals(identity.ProcessName, "Unknown", StringComparison.Ordinal));
             }
             catch (Exception ex)
             {
                 App.LogException("Foreground window check failed", ex);
+            }
+        }
+
+        private bool TryGetActiveWindowFastPath(
+            int generation,
+            IntPtr foregroundWindow,
+            (uint ThreadId, uint ProcessId) owner,
+            out string? activeTitle,
+            out ProcessIdentity activeIdentity)
+        {
+            lock (_lockObject)
+            {
+                if (_isTracking && !_isIdle && generation == _trackingGeneration &&
+                    _currentRecord != null &&
+                    _currentRecord.WindowHandle == foregroundWindow &&
+                    _currentRecord.ProcessId == (int)owner.ProcessId &&
+                    _currentThreadId == owner.ThreadId &&
+                    !string.Equals(_currentRecord.ProcessName, "Unknown", StringComparison.Ordinal))
+                {
+                    activeTitle = _currentRecord.WindowTitle;
+                    activeIdentity = new ProcessIdentity(_currentRecord.ProcessName, _currentRecord.ApplicationName, null);
+                    return true;
+                }
+            }
+
+            activeTitle = null;
+            activeIdentity = default;
+            return false;
+        }
+
+        private bool TryUpdateUnchangedActiveWindow(
+            IntPtr foregroundWindow,
+            int processId,
+            uint threadId,
+            string expectedTitle,
+            int generation,
+            long observation)
+        {
+            lock (_lockObject)
+            {
+                if (!_isTracking || _isIdle || generation != _trackingGeneration ||
+                    observation <= _lastAppliedForegroundObservation)
+                    return true;
+
+                if (_currentRecord == null ||
+                    _currentRecord.WindowHandle != foregroundWindow ||
+                    _currentRecord.ProcessId != processId ||
+                    _currentThreadId != threadId ||
+                    !string.Equals(_currentRecord.WindowTitle, expectedTitle, StringComparison.Ordinal))
+                    return false;
+
+                _lastAppliedForegroundObservation = observation;
+                UpdateLiveRecord(Now, ReadInputAge());
+                return true;
             }
         }
 
@@ -449,20 +610,231 @@ namespace ScreenTimeTracker.Services
 #endif
         }
 
-        private static string GetActiveWindowTitle(IntPtr handle)
+        private string ReadWindowTitle(IntPtr handle, string? expectedTitle, out bool unchanged)
         {
 #if UNIT_TEST
-            return string.Empty;
-#else
-            if (handle == IntPtr.Zero || !IsWindow(handle)) return string.Empty;
+            if (ReadWindowTitleBufferForTest is { } fillBuffer)
+            {
+                Span<char> buffer = stackalloc char[256];
+                int length = Math.Clamp(fillBuffer(handle, buffer), 0, buffer.Length);
+                var span = buffer[..length];
+                if (expectedTitle != null && span.SequenceEqual(expectedTitle.AsSpan()))
+                {
+                    unchanged = true;
+                    return expectedTitle;
+                }
+                unchanged = false;
+                return length > 0 ? new string(span) : string.Empty;
+            }
 
-            var buff = new StringBuilder(256);
-            return GetWindowText(handle, buff, buff.Capacity) > 0 ? buff.ToString() : string.Empty;
+            string title = ReadWindowTitleForTest?.Invoke(handle) ?? string.Empty;
+            if (expectedTitle != null && string.Equals(title, expectedTitle, StringComparison.Ordinal))
+            {
+                unchanged = true;
+                return expectedTitle;
+            }
+            unchanged = false;
+            return title;
+#else
+            Span<char> buffer = stackalloc char[256];
+            int length = Win32Interop.TryGetWindowText(handle, buffer);
+            var span = buffer[..length];
+            if (expectedTitle != null && span.SequenceEqual(expectedTitle.AsSpan()))
+            {
+                unchanged = true;
+                return expectedTitle;
+            }
+            unchanged = false;
+            return length > 0 ? new string(span) : string.Empty;
 #endif
         }
 
-        private static string GetProcessName(int processId)
+        private bool TryGetCachedPidIdentity(int processId, long creationTime, out ProcessIdentity identity)
         {
+            if (creationTime == 0)
+            {
+                identity = default;
+                return false;
+            }
+
+            lock (_metadataCacheLock)
+            {
+                if (_pidCache.TryGetValue(processId, out var entry) && entry.CreationTime == creationTime)
+                {
+                    _pidCache[processId] = entry with { AccessSeq = ++_metadataCacheSeq };
+                    identity = entry.Identity;
+                    return true;
+                }
+            }
+
+            identity = default;
+            return false;
+        }
+
+#if !UNIT_TEST
+        private (bool Hit, ProcessIdentity Value) TryGetCachedPidIdentityTuple(int processId, long creationTime) =>
+            TryGetCachedPidIdentity(processId, creationTime, out var identity) ? (true, identity) : (false, default);
+#endif
+
+        private ProcessIdentity ResolveProcessIdentity(int processId)
+        {
+            long creationTime = 0;
+            string? executablePath = null;
+            bool queried;
+
+#if UNIT_TEST
+            if (ReadProcessIdentityForTest is { } readIdentity)
+            {
+                (creationTime, executablePath) = readIdentity(processId);
+                if (creationTime != 0 && TryGetCachedPidIdentity(processId, creationTime, out var cachedFromTest))
+                    return cachedFromTest;
+                queried = executablePath != null;
+            }
+            else
+            {
+                queried = false;
+            }
+#else
+            queried = Win32Interop.TryQueryProcessIdentity(
+                processId,
+                this,
+                static (self, pid, created) => self.TryGetCachedPidIdentityTuple(pid, created),
+                out creationTime,
+                out bool fromCache,
+                out ProcessIdentity cachedIdentity,
+                out executablePath);
+            if (queried && fromCache)
+                return cachedIdentity;
+#endif
+
+            if (queried && !string.IsNullOrEmpty(executablePath))
+            {
+                var (normalizedName, applicationName) = ResolveExecutableMetadata(executablePath);
+                if (!string.IsNullOrEmpty(normalizedName))
+                {
+                    var resolved = new ProcessIdentity(normalizedName, applicationName, executablePath);
+                    if (creationTime != 0)
+                        StorePidIdentity(processId, creationTime, resolved);
+                    return resolved;
+                }
+            }
+
+            string fallback = GetProcessNameFallback(processId);
+            string normalizedFallback = ApplicationNameNormalizer.NormalizeProcessName(fallback);
+            return new ProcessIdentity(normalizedFallback, normalizedFallback, null);
+        }
+
+        private (string NormalizedProcessName, string ApplicationName) ResolveExecutableMetadata(string executablePath)
+        {
+            lock (_metadataCacheLock)
+            {
+                if (_exeCache.TryGetValue(executablePath, out var cached))
+                {
+                    _exeCache[executablePath] = cached with { AccessSeq = ++_metadataCacheSeq };
+                    return (cached.NormalizedProcessName, cached.ApplicationName);
+                }
+            }
+
+            string rawName = ExtractProcessNameFromPath(executablePath);
+            string normalized = ApplicationNameNormalizer.NormalizeProcessName(rawName);
+            string appName = normalized;
+
+            try
+            {
+#if UNIT_TEST
+                var driveType = ExecutableFilePath.GetDriveType(executablePath, ReadDriveTypeForTest);
+#else
+                var driveType = ExecutableFilePath.GetDriveType(executablePath);
+#endif
+                if (driveType is DriveType.Fixed or DriveType.Removable or DriveType.CDRom or DriveType.Ram)
+                {
+                    var (productName, fileDescription) = ReadExecutableVersionNames(executablePath);
+                    if (ApplicationProcessingHelper.FriendlyName(productName, fileDescription) is { } friendly)
+                        appName = friendly;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or Win32Exception or FileNotFoundException) { }
+
+            if (string.IsNullOrWhiteSpace(appName))
+                appName = normalized;
+
+            if (!string.IsNullOrEmpty(normalized))
+            {
+                lock (_metadataCacheLock)
+                {
+                    long seq = ++_metadataCacheSeq;
+                    _exeCache[executablePath] = new ExeCacheEntry(normalized, appName, seq);
+                    if (_exeCache.Count > MaxExeCacheEntries)
+                    {
+                        string? evictKey = null;
+                        long oldestSeq = long.MaxValue;
+                        foreach (var kv in _exeCache)
+                        {
+                            if (kv.Value.AccessSeq < oldestSeq)
+                            {
+                                oldestSeq = kv.Value.AccessSeq;
+                                evictKey = kv.Key;
+                            }
+                        }
+                        if (evictKey != null) _exeCache.Remove(evictKey);
+                    }
+                }
+            }
+
+            return (normalized, appName);
+        }
+
+        private void StorePidIdentity(int processId, long creationTime, ProcessIdentity identity)
+        {
+            lock (_metadataCacheLock)
+            {
+                long seq = ++_metadataCacheSeq;
+                _pidCache[processId] = new PidCacheEntry(creationTime, identity, seq);
+                if (_pidCache.Count > MaxPidCacheEntries)
+                {
+                    int evictPid = 0;
+                    long oldestSeq = long.MaxValue;
+                    bool found = false;
+                    foreach (var kv in _pidCache)
+                    {
+                        if (kv.Value.AccessSeq < oldestSeq)
+                        {
+                            oldestSeq = kv.Value.AccessSeq;
+                            evictPid = kv.Key;
+                            found = true;
+                        }
+                    }
+                    if (found) _pidCache.Remove(evictPid);
+                }
+            }
+        }
+
+        private static string ExtractProcessNameFromPath(string executablePath)
+        {
+            var span = executablePath.AsSpan();
+            int slash = span.LastIndexOfAny('\\', '/');
+            if (slash >= 0) span = span[(slash + 1)..];
+            int dot = span.LastIndexOf('.');
+            if (dot > 0) span = span[..dot];
+            return span.Length > 0 ? new string(span) : string.Empty;
+        }
+
+        private (string? ProductName, string? FileDescription) ReadExecutableVersionNames(string path)
+        {
+#if UNIT_TEST
+            if (ReadVersionNamesForTest is { } reader)
+                return reader(path);
+#endif
+            var info = FileVersionInfo.GetVersionInfo(path);
+            return (info.ProductName, info.FileDescription);
+        }
+
+        private string GetProcessNameFallback(int processId)
+        {
+#if UNIT_TEST
+            if (ReadProcessNameFallbackForTest is { } reader)
+                return reader(processId);
+#endif
             try
             {
                 using var process = Process.GetProcessById(processId);
@@ -560,7 +932,12 @@ namespace ScreenTimeTracker.Services
             var unobservedGap = now.MonotonicTime - _lastRecordObservation > MaximumUnobservedInterval;
             var observedUntil = unobservedGap ? _lastRecordObservation : now.MonotonicTime;
             end = start.ProjectTo(observedUntil);
-            var closesSegment = unobservedGap || !start.Zone.Equals(now.Zone);
+            var closesSegment = unobservedGap || (!ReferenceEquals(start.Zone, now.Zone) && !start.Zone.Equals(now.Zone));
+            if (!closesSegment &&
+                (start.WallTime >= end.WallTime ||
+                 start.WallTime.Ticks / TimeSpan.TicksPerDay >= end.WallTime.Ticks / TimeSpan.TicksPerDay))
+                return start;
+
             while (start.WallTime < end.WallTime && start.WallTime.Date < end.WallTime.Date)
             {
                 var midnight = FirstInstantAfterDay(start.WallTime, end.WallTime, start.Zone);
@@ -606,6 +983,7 @@ namespace ScreenTimeTracker.Services
             {
                 FinalizeRecord(_currentRecord, endTime);
                 _currentRecord = null;
+                _currentThreadId = 0;
             }
 
             if (_idleRecord != null)
@@ -623,20 +1001,74 @@ namespace ScreenTimeTracker.Services
             var record = _idleRecord ?? _currentRecord;
             if (record == null) return;
 
+            if (now.MonotonicTime >= _segmentStart.MonotonicTime &&
+                now.MonotonicTime < _segmentFastUntilMonotonic &&
+                now.MonotonicTime - _lastRecordObservation <= MaximumUnobservedInterval &&
+                ReferenceEquals(_segmentStart.Zone, now.Zone))
+            {
+                _lastRecordObservation = now.MonotonicTime;
+                UsageRecordUpdated?.Invoke(this, record.CreateSnapshot(LiveElapsed));
+                return;
+            }
+
             bool deferMidnight = _idleRecord == null;
             var confirmedThrough = deferMidnight ? LastConfirmedActivity(now, inputAge) : null;
-            var start = FinalizeCompletedDays(record, now, out _, out _, deferMidnight, confirmedThrough);
-            if (start != _segmentStart)
+            var start = FinalizeCompletedDays(record, now, out var end, out _, deferMidnight, confirmedThrough);
+            if (!start.SameReading(_segmentStart))
             {
-                if (start == now)
+                if (start.SameReading(now))
                     _lastConfirmedPlayback = null;
                 _segmentStart = start;
+                _segmentFastUntilMonotonic = ComputeSegmentFastDeadline(start);
                 record.StartTime = start.WallTime.DateTime;
                 record.Date = start.WallTime.Date;
+            }
+            else if (ReferenceEquals(start.Zone, now.Zone) &&
+                     now.MonotonicTime >= _segmentFastUntilMonotonic &&
+                     start.WallTime.Ticks / TimeSpan.TicksPerDay == end.WallTime.Ticks / TimeSpan.TicksPerDay)
+            {
+                _segmentFastUntilMonotonic = ComputeSegmentFastDeadline(end);
             }
 
             _lastRecordObservation = now.MonotonicTime;
             UsageRecordUpdated?.Invoke(this, record.CreateSnapshot(LiveElapsed));
+        }
+
+        private static TimeSpan ComputeSegmentFastDeadline(in ClockReading anchor)
+        {
+            long utcTicks = anchor.WallTime.UtcTicks;
+            long utcHour = utcTicks / TimeSpan.TicksPerHour;
+            long hourStartTicks = utcHour * TimeSpan.TicksPerHour;
+            if (hourStartTicks < 0 || hourStartTicks > DateTime.MaxValue.Ticks - TimeSpan.TicksPerHour)
+                return anchor.MonotonicTime;
+
+            var cached = Volatile.Read(ref _zoneOffsetCache);
+            TimeSpan offset;
+            if (cached != null && ReferenceEquals(cached.Zone, anchor.Zone) && cached.UtcHour == utcHour)
+            {
+                offset = cached.Offset;
+            }
+            else
+            {
+                var startOffset = anchor.Zone.GetUtcOffset(new DateTimeOffset(hourStartTicks, TimeSpan.Zero));
+                var endOffset = anchor.Zone.GetUtcOffset(new DateTimeOffset(hourStartTicks + TimeSpan.TicksPerHour - 1, TimeSpan.Zero));
+                if (startOffset != endOffset)
+                    return anchor.MonotonicTime;
+                offset = startOffset;
+                Volatile.Write(ref _zoneOffsetCache, new ZoneHourOffsetCache(anchor.Zone, utcHour, offset));
+            }
+
+            if (offset != anchor.WallTime.Offset)
+                return anchor.MonotonicTime;
+
+            long hourEndUtc = hourStartTicks + TimeSpan.TicksPerHour;
+            long nextLocalDayTicks = (anchor.WallTime.Ticks / TimeSpan.TicksPerDay + 1) * TimeSpan.TicksPerDay;
+            long nextDayUtc = nextLocalDayTicks - offset.Ticks;
+            long limitUtc = Math.Min(hourEndUtc, nextDayUtc);
+            long deltaTicks = limitUtc - utcTicks;
+            return deltaTicks > 0
+                ? anchor.MonotonicTime + TimeSpan.FromTicks(deltaTicks)
+                : anchor.MonotonicTime;
         }
 
         private DateTimeOffset StartSegment(ClockReading now)
@@ -648,6 +1080,7 @@ namespace ScreenTimeTracker.Services
                     now = now with { WallTime = previous.WallTime };
             }
             _segmentStart = now;
+            _segmentFastUntilMonotonic = ComputeSegmentFastDeadline(now);
             _lastRecordObservation = now.MonotonicTime;
             _lastConfirmedPlayback = null;
             return now.WallTime;
@@ -728,6 +1161,7 @@ namespace ScreenTimeTracker.Services
 
                 FinalizeRecord(_currentRecord, cutoff);
                 _currentRecord = null;
+                _currentThreadId = 0;
             }
 
             var started = StartSegment(cutoff);
@@ -751,8 +1185,15 @@ namespace ScreenTimeTracker.Services
 
         internal void ProcessWindowChangeForTest(IntPtr foregroundWindow, int processId, string processName, string windowTitle)
         {
-            if (GetTrackingGeneration() is int generation)
-                ProcessWindowChange(foregroundWindow, processId, processName, windowTitle, generation, NextObservation());
+            if (TryGetTrackingGeneration(out int generation))
+                ProcessWindowChange(foregroundWindow, processId, 0, processName, processName, windowTitle, generation, NextObservation(),
+                    alreadyResolved: false);
+        }
+
+        internal void CheckActiveWindowForTest(IntPtr? window = null)
+        {
+            if (TryGetTrackingGeneration(out int generation))
+                CheckActiveWindow(generation, window);
         }
 
         internal bool ApplyIdleStateForTest(bool currentlyIdle)
@@ -764,7 +1205,7 @@ namespace ScreenTimeTracker.Services
         }
 
         internal bool IsForegroundMediaPlayingForTest() => ReadForegroundPlayback().HasValue;
-        internal void PollForTest() => Timer_Elapsed(null, null!);
+        internal void PollForTest() => Timer_Elapsed(null);
 #endif
 
         public void Dispose()
@@ -773,14 +1214,14 @@ namespace ScreenTimeTracker.Services
             {
                 if (_disposed) return;
 
-                _timer.Stop();
-                _timer.Elapsed -= Timer_Elapsed;
+                _timer.Change(Timeout.Infinite, Timeout.Infinite);
                 _timer.Dispose();
 
-                IsTracking = false;
+                _isTracking = false;
                 _isIdle = false;
                 _pendingForegroundAfterIdle = false;
                 _currentRecord = null;
+                _currentThreadId = 0;
                 _idleRecord = null;
                 _disposed = true;
 
@@ -793,12 +1234,18 @@ namespace ScreenTimeTracker.Services
                 }
 #endif
             }
+
+            lock (_metadataCacheLock)
+            {
+                _pidCache.Clear();
+                _exeCache.Clear();
+            }
         }
 
 #if !UNIT_TEST
         private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
         {
-            if (eventType == EVENT_SYSTEM_FOREGROUND && hwnd != IntPtr.Zero && GetTrackingGeneration() is int generation)
+            if (eventType == EVENT_SYSTEM_FOREGROUND && hwnd != IntPtr.Zero && TryGetTrackingGeneration(out int generation))
             {
                 long observation = NextObservation();
                 Task.Run(() => CheckActiveWindow(generation, hwnd, observation));
@@ -806,12 +1253,13 @@ namespace ScreenTimeTracker.Services
         }
 #endif
 
-        private void ProcessWindowChange(IntPtr foregroundWindow, int processId, string processName, string windowTitle,
-            int generation, long observation, bool requirePendingIdleResume = false)
+        private void ProcessWindowChange(IntPtr foregroundWindow, int processId, uint threadId,
+            string processName, string applicationName, string windowTitle,
+            int generation, long observation, bool requirePendingIdleResume = false, bool alreadyResolved = false)
         {
             lock (_lockObject)
             {
-                if (!IsTracking || _isIdle || generation != _trackingGeneration ||
+                if (!_isTracking || _isIdle || generation != _trackingGeneration ||
                     observation <= _lastAppliedForegroundObservation ||
                     (requirePendingIdleResume && !_pendingForegroundAfterIdle)) return;
 
@@ -821,6 +1269,7 @@ namespace ScreenTimeTracker.Services
                 if (_currentRecord != null &&
                     _currentRecord.WindowHandle == foregroundWindow &&
                     _currentRecord.ProcessId == processId &&
+                    _currentThreadId == threadId &&
                     _currentRecord.WindowTitle == windowTitle)
                 {
                     UpdateLiveRecord(now, ReadInputAge());
@@ -831,6 +1280,7 @@ namespace ScreenTimeTracker.Services
                     FinalizeRecord(_currentRecord, now);
 
                 var started = StartSegment(now);
+                _currentThreadId = threadId;
                 _currentRecord = new AppUsageRecord
                 {
                     ProcessName = processName,
@@ -839,11 +1289,12 @@ namespace ScreenTimeTracker.Services
                     ProcessId = processId,
                     WindowHandle = foregroundWindow,
                     Date = started.Date,
-                    ApplicationName = processName,
+                    ApplicationName = applicationName,
                     IsFocused = true
                 };
                 _pendingForegroundAfterIdle = false;
-                ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);
+                if (!alreadyResolved)
+                    ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);
                 UsageRecordUpdated?.Invoke(this, _currentRecord.CreateSnapshot(LiveElapsed));
             }
         }

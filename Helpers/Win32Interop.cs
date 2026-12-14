@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -7,6 +8,7 @@ namespace ScreenTimeTracker.Helpers;
 internal static class Win32Interop
 {
     private const int PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const int ERROR_INSUFFICIENT_BUFFER = 122;
     private const uint MB_ICONERROR = 0x00000010;
     private const uint MB_SETFOREGROUND = 0x00010000;
 
@@ -90,6 +92,9 @@ internal static class Win32Interop
     [DllImport("user32.dll")]
     internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowTextW", ExactSpelling = true)]
+    private static extern int GetWindowTextNative(IntPtr hWnd, ref char lpString, int nMaxCount);
+
     [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
     private static extern IntPtr GetClassLongPtr(IntPtr window, int index);
 
@@ -148,11 +153,16 @@ internal static class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "QueryFullProcessImageNameW", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, ref char lpExeName, ref int lpdwSize);
 
-    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder appId);
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(IntPtr hProcess, out long creationTime, out long exitTime, out long kernelTime, out long userTime);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, ref char appId);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     internal static extern int GetCurrentPackageFamilyName(ref uint length, StringBuilder family);
@@ -187,20 +197,81 @@ internal static class Win32Interop
     internal static void ShowErrorMessageBox(string text, string caption, bool setForeground = false) =>
         MessageBox(IntPtr.Zero, text, caption, setForeground ? MB_ICONERROR | MB_SETFOREGROUND : MB_ICONERROR);
 
+    internal static int TryGetWindowText(IntPtr hWnd, Span<char> buffer)
+    {
+        if (hWnd == IntPtr.Zero || buffer.IsEmpty) return 0;
+        int length = GetWindowTextNative(hWnd, ref MemoryMarshal.GetReference(buffer), buffer.Length);
+        return length > 0 ? Math.Min(length, buffer.Length - 1) : 0;
+    }
+
     internal static string? TryGetProcessImagePath(int processId)
     {
         if (processId <= 0) return null;
         var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
         if (process == IntPtr.Zero) return null;
-        try { return QueryProcessImagePath(process, 32768); }
+        try { return QueryProcessImagePath(process); }
         finally { CloseHandle(process); }
     }
 
-    private static string? QueryProcessImagePath(IntPtr process, int capacity)
+    internal static bool TryQueryProcessIdentity<TState, TResult>(
+        int processId,
+        TState state,
+        Func<TState, int, long, (bool Hit, TResult Value)> tryGetCached,
+        out long creationTime,
+        out bool fromCache,
+        out TResult cachedValue,
+        out string? executablePath)
     {
-        var buffer = new StringBuilder(capacity);
-        int length = buffer.Capacity;
-        return QueryFullProcessImageName(process, 0, buffer, ref length) ? buffer.ToString() : null;
+        creationTime = 0;
+        fromCache = false;
+        cachedValue = default!;
+        executablePath = null;
+        if (processId <= 0) return false;
+
+        var process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        if (process == IntPtr.Zero) return false;
+        try
+        {
+            if (GetProcessTimes(process, out long created, out _, out _, out _) && created != 0)
+            {
+                creationTime = created;
+                var cached = tryGetCached(state, processId, created);
+                if (cached.Hit)
+                {
+                    fromCache = true;
+                    cachedValue = cached.Value;
+                    return true;
+                }
+            }
+
+            executablePath = QueryProcessImagePath(process);
+            return executablePath != null;
+        }
+        finally { CloseHandle(process); }
+    }
+
+    private static string? QueryProcessImagePath(IntPtr process)
+    {
+        Span<char> stackBuffer = stackalloc char[512];
+        int length = stackBuffer.Length;
+        if (QueryFullProcessImageName(process, 0, ref MemoryMarshal.GetReference(stackBuffer), ref length))
+            return length > 0 ? new string(stackBuffer[..length]) : null;
+
+        if (Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER)
+            return null;
+
+        char[] rented = ArrayPool<char>.Shared.Rent(32768);
+        try
+        {
+            length = rented.Length;
+            return QueryFullProcessImageName(process, 0, ref rented[0], ref length) && length > 0
+                ? new string(rented, 0, length)
+                : null;
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(rented);
+        }
     }
 
     internal static IntPtr GetWindowIcon(IntPtr window)
@@ -237,12 +308,34 @@ internal static class Win32Interop
         if (process == IntPtr.Zero) return default;
         try
         {
-            var buffer = new StringBuilder(260);
-            uint appIdLength = (uint)buffer.Capacity;
-            if (GetApplicationUserModelId(process, ref appIdLength, buffer) == 0 && buffer.Length > 0)
-                return (buffer.ToString(), null);
+            Span<char> appIdBuffer = stackalloc char[260];
+            uint appIdLength = (uint)appIdBuffer.Length;
+            int status = GetApplicationUserModelId(process, ref appIdLength, ref MemoryMarshal.GetReference(appIdBuffer));
+            if (status == 0 && appIdLength > 1)
+            {
+                var span = appIdBuffer[..Math.Min((int)appIdLength - 1, appIdBuffer.Length)];
+                int nul = span.IndexOf('\0');
+                if (nul >= 0) span = span[..nul];
+                if (span.Length > 0) return (new string(span), null);
+            }
+            else if (status == ERROR_INSUFFICIENT_BUFFER && appIdLength > 1 && appIdLength <= 4096)
+            {
+                char[] rented = ArrayPool<char>.Shared.Rent((int)appIdLength);
+                try
+                {
+                    uint rentedLen = (uint)rented.Length;
+                    if (GetApplicationUserModelId(process, ref rentedLen, ref rented[0]) == 0 && rentedLen > 1)
+                    {
+                        var span = rented.AsSpan(0, Math.Min((int)rentedLen - 1, rented.Length));
+                        int nul = span.IndexOf('\0');
+                        if (nul >= 0) span = span[..nul];
+                        if (span.Length > 0) return (new string(span), null);
+                    }
+                }
+                finally { ArrayPool<char>.Shared.Return(rented); }
+            }
 
-            return (null, QueryProcessImagePath(process, 260));
+            return (null, QueryProcessImagePath(process));
         }
         finally { CloseHandle(process); }
     }
