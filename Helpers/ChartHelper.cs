@@ -27,6 +27,306 @@ namespace ScreenTimeTracker.Helpers
             public long MergedTicks;
         }
 
+        internal struct DailyIntervalAccumulator : IDisposable
+        {
+            private IntervalSlot _capturedSlot;
+            private IntervalSlot _wallSlot;
+            private long[]? _capStarts;
+            private long[]? _capEnds;
+            private int _capCount;
+            private long[]? _wallStarts;
+            private long[]? _wallEnds;
+            private int _wallCount;
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void AddCaptured(long startUtcTicks, long endUtcTicks, long durationTicks)
+            {
+                if (endUtcTicks <= startUtcTicks) return;
+                if (durationTicks > 0 && endUtcTicks - startUtcTicks > durationTicks)
+                    endUtcTicks = startUtcTicks + durationTicks;
+
+                TryAppendMonotonic(ref _capturedSlot, startUtcTicks, endUtcTicks);
+                AppendBuffer(ref _capStarts, ref _capEnds, ref _capCount, startUtcTicks, endUtcTicks);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public void AddWall(long startTicks, long endTicks, long durationTicks)
+            {
+                long effectiveEnd = durationTicks > 0 ? startTicks + durationTicks : endTicks;
+                if (effectiveEnd <= startTicks) return;
+
+                TryAppendMonotonic(ref _wallSlot, startTicks, effectiveEnd);
+                AppendBuffer(ref _wallStarts, ref _wallEnds, ref _wallCount, startTicks, effectiveEnd);
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public (long CapturedTicks, long WallTicks) CompleteDay()
+            {
+                long capTicks = _capturedSlot.OutOfOrder
+                    ? MergeAndSumTicks(_capStarts.AsSpan(0, _capCount), _capEnds.AsSpan(0, _capCount))
+                    : FinalizeSlotTicks(in _capturedSlot);
+                long wallTicks = _wallSlot.OutOfOrder
+                    ? MergeAndSumTicks(_wallStarts.AsSpan(0, _wallCount), _wallEnds.AsSpan(0, _wallCount))
+                    : FinalizeSlotTicks(in _wallSlot);
+
+                _capturedSlot = default;
+                _wallSlot = default;
+                _capCount = 0;
+                _wallCount = 0;
+                return (capTicks, wallTicks);
+            }
+
+            public void Dispose()
+            {
+                if (_capStarts != null) { ArrayPool<long>.Shared.Return(_capStarts); _capStarts = null; }
+                if (_capEnds != null) { ArrayPool<long>.Shared.Return(_capEnds); _capEnds = null; }
+                if (_wallStarts != null) { ArrayPool<long>.Shared.Return(_wallStarts); _wallStarts = null; }
+                if (_wallEnds != null) { ArrayPool<long>.Shared.Return(_wallEnds); _wallEnds = null; }
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private static void AppendBuffer(ref long[]? starts, ref long[]? ends, ref int count, long s, long e)
+            {
+                if (starts == null)
+                {
+                    starts = ArrayPool<long>.Shared.Rent(512);
+                    ends = ArrayPool<long>.Shared.Rent(512);
+                }
+                else if (count >= starts.Length)
+                {
+                    int nextLen = starts.Length * 2;
+                    var nextStarts = ArrayPool<long>.Shared.Rent(nextLen);
+                    var nextEnds = ArrayPool<long>.Shared.Rent(nextLen);
+                    starts.AsSpan(0, count).CopyTo(nextStarts);
+                    ends!.AsSpan(0, count).CopyTo(nextEnds);
+                    ArrayPool<long>.Shared.Return(starts);
+                    ArrayPool<long>.Shared.Return(ends!);
+                    starts = nextStarts;
+                    ends = nextEnds;
+                }
+
+                starts[count] = s;
+                ends![count] = e;
+                count++;
+            }
+        }
+
+        internal struct HourlyIntervalAccumulator : IDisposable
+        {
+            private readonly TimeZoneInfo _zone;
+            private readonly bool _supportsDst;
+            private long _cachedUtcDay;
+            private bool _cachedDayConstant;
+            private long _cachedDayOffsetTicks;
+            private readonly IntervalSlot[] _slots;
+            private bool _anyOutOfOrder;
+            private int[]? _segSlot;
+            private long[]? _segStart;
+            private long[]? _segEnd;
+            private int _segCount;
+
+            public HourlyIntervalAccumulator(TimeZoneInfo zone)
+            {
+                _zone = zone;
+                _supportsDst = zone.SupportsDaylightSavingTime;
+                _cachedUtcDay = long.MinValue;
+                _cachedDayConstant = !_supportsDst;
+                _cachedDayOffsetTicks = _supportsDst ? 0 : zone.BaseUtcOffset.Ticks;
+                _slots = new IntervalSlot[48];
+                _anyOutOfOrder = false;
+                _segSlot = null;
+                _segStart = null;
+                _segEnd = null;
+                _segCount = 0;
+            }
+
+            public void AddCaptured(DateTimeOffset start, DateTimeOffset end)
+            {
+                long startUtcTicks = start.UtcTicks;
+                long endUtcTicks = end.UtcTicks;
+                if (endUtcTicks <= startUtcTicks) return;
+
+                if (_supportsDst)
+                {
+                    long utcDay = startUtcTicks / TimeSpan.TicksPerDay;
+                    if (utcDay != _cachedUtcDay)
+                    {
+                        _cachedUtcDay = utcDay;
+                        long checkStart = Math.Max(0, utcDay * TimeSpan.TicksPerDay - TimeSpan.TicksPerDay);
+                        long checkEnd = Math.Min(DateTime.MaxValue.Ticks, (utcDay + 2) * TimeSpan.TicksPerDay);
+                        var offStart = _zone.GetUtcOffset(new DateTime(checkStart, DateTimeKind.Utc));
+                        var offMid = _zone.GetUtcOffset(new DateTime(startUtcTicks, DateTimeKind.Utc));
+                        var offEnd = _zone.GetUtcOffset(new DateTime(checkEnd, DateTimeKind.Utc));
+                        _cachedDayConstant = offStart == offMid && offMid == offEnd;
+                        _cachedDayOffsetTicks = offMid.Ticks;
+                    }
+                }
+
+                if (_cachedDayConstant)
+                {
+                    long localStart = startUtcTicks + _cachedDayOffsetTicks;
+                    long localEnd = endUtcTicks + _cachedDayOffsetTicks;
+                    if (localStart < 0 || localEnd > DateTime.MaxValue.Ticks) return;
+
+                    if (start.Offset.Ticks == _cachedDayOffsetTicks &&
+                        end.Offset.Ticks == _cachedDayOffsetTicks)
+                    {
+                        if (!IsWithinDayTicks(localStart, localEnd)) return;
+                        EmitWall(localStart, localEnd);
+                        return;
+                    }
+
+                    if (!UsageIntervals.IsWithinCapturedDay(start, end, _zone)) return;
+                    for (long segStart = localStart; segStart < localEnd;)
+                    {
+                        long nextDay = segStart - (segStart % TimeSpan.TicksPerDay) + TimeSpan.TicksPerDay;
+                        long segEnd = localEnd < nextDay ? localEnd : nextDay;
+                        EmitWall(segStart, segEnd);
+                        segStart = segEnd;
+                    }
+                    return;
+                }
+
+                if (!UsageIntervals.IsWithinCapturedDay(start, end, _zone)) return;
+
+                var endUtc = end.UtcDateTime;
+                for (var cursor = start.UtcDateTime; cursor < endUtc;)
+                {
+                    var local = TimeZoneInfo.ConvertTime(new DateTimeOffset(cursor), _zone);
+                    var wall = local.DateTime;
+                    var until = cursor + (wall.Date.AddHours(wall.Hour + 1) - wall);
+                    if (until > endUtc) until = endUtc;
+                    if (_zone.GetUtcOffset(until) != local.Offset)
+                        until = FindOffsetChange(cursor, until, local.Offset, _zone);
+
+                    bool repeated = _zone.IsAmbiguousTime(wall) &&
+                        local.Offset == _zone.GetAmbiguousTimeOffsets(wall).Min();
+                    int slotIndex = (wall.Hour << 1) | (repeated ? 1 : 0);
+                    RecordSegment(slotIndex, wall.Ticks, wall.Ticks + (until - cursor).Ticks);
+                    cursor = until;
+                }
+            }
+
+            public void AddWall(long wallStartTicks, long wallEndTicks)
+            {
+                if (wallEndTicks <= wallStartTicks || !IsWithinDayTicks(wallStartTicks, wallEndTicks)) return;
+                EmitWall(wallStartTicks, wallEndTicks);
+            }
+
+            private void EmitWall(long wallStartTicks, long wallEndTicks)
+            {
+                long dayStart = wallStartTicks - (wallStartTicks % TimeSpan.TicksPerDay);
+                int firstHour = (int)((wallStartTicks - dayStart) / TimeSpan.TicksPerHour);
+                long endDayStart = wallEndTicks - (wallEndTicks % TimeSpan.TicksPerDay);
+                int lastHour = endDayStart > dayStart ? 23 : (int)((wallEndTicks - dayStart) / TimeSpan.TicksPerHour);
+
+                for (int hour = firstHour; hour <= lastHour; hour++)
+                {
+                    long slotStart = dayStart + hour * TimeSpan.TicksPerHour;
+                    long slotEnd = slotStart + TimeSpan.TicksPerHour;
+                    long overlapStart = wallStartTicks > slotStart ? wallStartTicks : slotStart;
+                    long overlapEnd = wallEndTicks < slotEnd ? wallEndTicks : slotEnd;
+                    if (overlapEnd > overlapStart)
+                        RecordSegment(hour << 1, overlapStart, overlapEnd);
+                }
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            private void RecordSegment(int slotIndex, long startTicks, long endTicks)
+            {
+                if (!TryAppendMonotonic(ref _slots[slotIndex], startTicks, endTicks))
+                    _anyOutOfOrder = true;
+
+                if (_segSlot == null)
+                {
+                    _segSlot = ArrayPool<int>.Shared.Rent(256);
+                    _segStart = ArrayPool<long>.Shared.Rent(256);
+                    _segEnd = ArrayPool<long>.Shared.Rent(256);
+                }
+                else if (_segCount >= _segSlot.Length)
+                {
+                    int nextLen = _segSlot.Length * 2;
+                    var nextSlot = ArrayPool<int>.Shared.Rent(nextLen);
+                    var nextStart = ArrayPool<long>.Shared.Rent(nextLen);
+                    var nextEnd = ArrayPool<long>.Shared.Rent(nextLen);
+                    _segSlot.AsSpan(0, _segCount).CopyTo(nextSlot);
+                    _segStart!.AsSpan(0, _segCount).CopyTo(nextStart);
+                    _segEnd!.AsSpan(0, _segCount).CopyTo(nextEnd);
+                    ArrayPool<int>.Shared.Return(_segSlot);
+                    ArrayPool<long>.Shared.Return(_segStart!);
+                    ArrayPool<long>.Shared.Return(_segEnd!);
+                    _segSlot = nextSlot;
+                    _segStart = nextStart;
+                    _segEnd = nextEnd;
+                }
+
+                _segSlot[_segCount] = slotIndex;
+                _segStart![_segCount] = startTicks;
+                _segEnd![_segCount] = endTicks;
+                _segCount++;
+            }
+
+            public double[] Finish(out bool[] hasSlot)
+            {
+                var hours = new double[48];
+                hasSlot = new bool[48];
+
+                if (!_anyOutOfOrder)
+                {
+                    for (int i = 0; i < 48; i++)
+                    {
+                        if (_slots[i].Count == 0) continue;
+                        hasSlot[i] = true;
+                        hours[i] = Math.Clamp(FinalizeSlotTicks(in _slots[i]) / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                    }
+                    return hours;
+                }
+
+                int totalOutOfOrder = 0;
+                var offsets = ArrayPool<int>.Shared.Rent(48);
+                var cursors = ArrayPool<int>.Shared.Rent(48);
+                AssignOutOfOrderOffsets(_slots, 0, offsets, cursors, ref totalOutOfOrder);
+
+                var startBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
+                var endBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
+                try
+                {
+                    for (int i = 0; i < _segCount; i++)
+                    {
+                        int slotIdx = _segSlot![i];
+                        if (!_slots[slotIdx].OutOfOrder) continue;
+                        int pos = cursors[slotIdx]++;
+                        startBuf[pos] = _segStart![i];
+                        endBuf[pos] = _segEnd![i];
+                    }
+
+                    for (int i = 0; i < 48; i++)
+                    {
+                        if (_slots[i].Count == 0) continue;
+                        hasSlot[i] = true;
+                        long totalTicks = ResolveSlotTicks(in _slots[i], i, offsets, startBuf, endBuf);
+                        hours[i] = Math.Clamp(totalTicks / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<long>.Shared.Return(startBuf);
+                    ArrayPool<long>.Shared.Return(endBuf);
+                    ArrayPool<int>.Shared.Return(offsets);
+                    ArrayPool<int>.Shared.Return(cursors);
+                }
+
+                return hours;
+            }
+
+            public void Dispose()
+            {
+                if (_segSlot != null) { ArrayPool<int>.Shared.Return(_segSlot); _segSlot = null; }
+                if (_segStart != null) { ArrayPool<long>.Shared.Return(_segStart); _segStart = null; }
+                if (_segEnd != null) { ArrayPool<long>.Shared.Return(_segEnd); _segEnd = null; }
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static ReadOnlySpan<AppUsageRecord> AsSpan(IEnumerable<AppUsageRecord> records) =>
             records switch
@@ -272,204 +572,26 @@ namespace ScreenTimeTracker.Helpers
             DateTime now,
             out bool[] hasSlot)
         {
-            var hours = new double[48];
-            hasSlot = new bool[48];
-            var slots = new IntervalSlot[48];
-            bool anyOutOfOrder = false;
-            bool supportsDst = zone.SupportsDaylightSavingTime;
-            long cachedUtcDay = long.MinValue;
-            bool cachedDayConstant = !supportsDst;
-            long cachedDayOffsetTicks = supportsDst ? 0 : zone.BaseUtcOffset.Ticks;
             long nowTicks = now.Ticks;
             var span = AsSpan(records);
-
+            using var acc = new HourlyIntervalAccumulator(zone);
             for (int i = 0; i < span.Length; i++)
-                ProcessHourlyRecord(span[i], zone, supportsDst, nowTicks, ref cachedUtcDay, ref cachedDayConstant, ref cachedDayOffsetTicks, slots, ref anyOutOfOrder, null, null, null);
-
-            if (!anyOutOfOrder)
             {
-                for (int i = 0; i < 48; i++)
+                var record = span[i];
+                if (record.CapturedInterval is { } captured)
                 {
-                    if (slots[i].Count == 0) continue;
-                    hasSlot[i] = true;
-                    hours[i] = Math.Clamp(FinalizeSlotTicks(in slots[i]) / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                    acc.AddCaptured(captured.Start, captured.End);
                 }
-                return hours;
-            }
-
-            int totalOutOfOrder = 0;
-            var offsets = ArrayPool<int>.Shared.Rent(48);
-            var cursors = ArrayPool<int>.Shared.Rent(48);
-            AssignOutOfOrderOffsets(slots, 0, offsets, cursors, ref totalOutOfOrder);
-
-            var startBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
-            var endBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
-            try
-            {
-                for (int i = 0; i < span.Length; i++)
-                    ProcessHourlyRecord(span[i], zone, supportsDst, nowTicks, ref cachedUtcDay, ref cachedDayConstant, ref cachedDayOffsetTicks, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
-
-                for (int i = 0; i < 48; i++)
+                else
                 {
-                    if (slots[i].Count == 0) continue;
-                    hasSlot[i] = true;
-                    long totalTicks = ResolveSlotTicks(in slots[i], i, offsets, startBuf, endBuf);
-                    hours[i] = Math.Clamp(totalTicks / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                    long wallStartTicks = record.StartTime.Ticks;
+                    long wallEndTicks = record.EndTime is { } we
+                        ? we.Ticks
+                        : (record.IsFocused ? nowTicks : wallStartTicks + record.Duration.Ticks);
+                    acc.AddWall(wallStartTicks, wallEndTicks);
                 }
             }
-            finally
-            {
-                ArrayPool<long>.Shared.Return(startBuf);
-                ArrayPool<long>.Shared.Return(endBuf);
-                ArrayPool<int>.Shared.Return(offsets);
-                ArrayPool<int>.Shared.Return(cursors);
-            }
-
-            return hours;
-        }
-
-        private static void ProcessHourlyRecord(
-            AppUsageRecord record,
-            TimeZoneInfo zone,
-            bool supportsDst,
-            long nowTicks,
-            ref long cachedUtcDay,
-            ref bool cachedDayConstant,
-            ref long cachedDayOffsetTicks,
-            IntervalSlot[] slots,
-            ref bool anyOutOfOrder,
-            int[]? cursors,
-            long[]? startBuf,
-            long[]? endBuf)
-        {
-            if (record.CapturedInterval is { } captured)
-            {
-                long startUtcTicks = captured.Start.UtcTicks;
-                long endUtcTicks = captured.End.UtcTicks;
-                if (endUtcTicks <= startUtcTicks) return;
-
-                if (supportsDst)
-                {
-                    long utcDay = startUtcTicks / TimeSpan.TicksPerDay;
-                    if (utcDay != cachedUtcDay)
-                    {
-                        cachedUtcDay = utcDay;
-                        long checkStart = Math.Max(0, utcDay * TimeSpan.TicksPerDay - TimeSpan.TicksPerDay);
-                        long checkEnd = Math.Min(DateTime.MaxValue.Ticks, (utcDay + 2) * TimeSpan.TicksPerDay);
-                        var offStart = zone.GetUtcOffset(new DateTime(checkStart, DateTimeKind.Utc));
-                        var offMid = zone.GetUtcOffset(new DateTime(startUtcTicks, DateTimeKind.Utc));
-                        var offEnd = zone.GetUtcOffset(new DateTime(checkEnd, DateTimeKind.Utc));
-                        cachedDayConstant = offStart == offMid && offMid == offEnd;
-                        cachedDayOffsetTicks = offMid.Ticks;
-                    }
-                }
-
-                if (cachedDayConstant)
-                {
-                    long localStart = startUtcTicks + cachedDayOffsetTicks;
-                    long localEnd = endUtcTicks + cachedDayOffsetTicks;
-                    if (localStart < 0 || localEnd > DateTime.MaxValue.Ticks) return;
-
-                    if (captured.Start.Offset.Ticks == cachedDayOffsetTicks &&
-                        captured.End.Offset.Ticks == cachedDayOffsetTicks)
-                    {
-                        if (!IsWithinDayTicks(localStart, localEnd)) return;
-                        EmitWallHours(localStart, localEnd, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
-                        return;
-                    }
-
-                    if (!UsageIntervals.IsWithinCapturedDay(captured.Start, captured.End, zone)) return;
-                    for (long segStart = localStart; segStart < localEnd;)
-                    {
-                        long nextDay = segStart - (segStart % TimeSpan.TicksPerDay) + TimeSpan.TicksPerDay;
-                        long segEnd = localEnd < nextDay ? localEnd : nextDay;
-                        EmitWallHours(segStart, segEnd, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
-                        segStart = segEnd;
-                    }
-                    return;
-                }
-
-                if (!UsageIntervals.IsWithinCapturedDay(captured.Start, captured.End, zone)) return;
-
-                var endUtc = captured.End.UtcDateTime;
-                for (var cursor = captured.Start.UtcDateTime; cursor < endUtc;)
-                {
-                    var local = TimeZoneInfo.ConvertTime(new DateTimeOffset(cursor), zone);
-                    var wall = local.DateTime;
-                    var until = cursor + (wall.Date.AddHours(wall.Hour + 1) - wall);
-                    if (until > endUtc) until = endUtc;
-                    if (zone.GetUtcOffset(until) != local.Offset)
-                        until = FindOffsetChange(cursor, until, local.Offset, zone);
-
-                    bool repeated = zone.IsAmbiguousTime(wall) &&
-                        local.Offset == zone.GetAmbiguousTimeOffsets(wall).Min();
-                    int slotIndex = (wall.Hour << 1) | (repeated ? 1 : 0);
-                    EmitHourlySlot(slotIndex, wall.Ticks, wall.Ticks + (until - cursor).Ticks, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
-                    cursor = until;
-                }
-                return;
-            }
-
-            long wallStartTicks = record.StartTime.Ticks;
-            long wallEndTicks = record.EndTime is { } we
-                ? we.Ticks
-                : (record.IsFocused ? nowTicks : wallStartTicks + record.Duration.Ticks);
-            if (wallEndTicks <= wallStartTicks || !IsWithinDayTicks(wallStartTicks, wallEndTicks)) return;
-
-            EmitWallHours(wallStartTicks, wallEndTicks, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
-        }
-
-        private static void EmitWallHours(
-            long wallStartTicks,
-            long wallEndTicks,
-            IntervalSlot[] slots,
-            ref bool anyOutOfOrder,
-            int[]? cursors,
-            long[]? startBuf,
-            long[]? endBuf)
-        {
-            long dayStart = wallStartTicks - (wallStartTicks % TimeSpan.TicksPerDay);
-            int firstHour = (int)((wallStartTicks - dayStart) / TimeSpan.TicksPerHour);
-            long endDayStart = wallEndTicks - (wallEndTicks % TimeSpan.TicksPerDay);
-            int lastHour = endDayStart > dayStart ? 23 : (int)((wallEndTicks - dayStart) / TimeSpan.TicksPerHour);
-
-            for (int hour = firstHour; hour <= lastHour; hour++)
-            {
-                int slotIndex = hour << 1;
-                if (cursors != null && !slots[slotIndex].OutOfOrder) continue;
-                long slotStart = dayStart + hour * TimeSpan.TicksPerHour;
-                long slotEnd = slotStart + TimeSpan.TicksPerHour;
-                long overlapStart = wallStartTicks > slotStart ? wallStartTicks : slotStart;
-                long overlapEnd = wallEndTicks < slotEnd ? wallEndTicks : slotEnd;
-                if (overlapEnd > overlapStart)
-                    EmitHourlySlot(slotIndex, overlapStart, overlapEnd, slots, ref anyOutOfOrder, cursors, startBuf, endBuf);
-            }
-        }
-
-        private static void EmitHourlySlot(
-            int slotIndex,
-            long startTicks,
-            long endTicks,
-            IntervalSlot[] slots,
-            ref bool anyOutOfOrder,
-            int[]? cursors,
-            long[]? startBuf,
-            long[]? endBuf)
-        {
-            ref var slot = ref slots[slotIndex];
-            if (cursors != null)
-            {
-                if (slot.OutOfOrder)
-                {
-                    int pos = cursors[slotIndex]++;
-                    startBuf![pos] = startTicks;
-                    endBuf![pos] = endTicks;
-                }
-            }
-            else if (!TryAppendMonotonic(ref slot, startTicks, endTicks))
-            {
-                anyOutOfOrder = true;
-            }
+            return acc.Finish(out hasSlot);
         }
 
         private static bool TryAppendMonotonic(ref IntervalSlot slot, long startTicks, long endTicks)
@@ -645,14 +767,56 @@ namespace ScreenTimeTracker.Helpers
         {
             if (chart == null) return;
 
-            var seriesColor = GetSeriesColor();
             var now = DateTime.Now;
-            var today = now.Date;
-            var accessibleBars = new List<(string Hour, string Duration)>();
-
             if (selectedEndDate is not { } endDate)
             {
                 var hourlySlots = CalculateHourlyHours(usageRecords, TimeZoneInfo.Local, now, out var hasSlot);
+                ApplyHourlyChart(chart, hourlySlots, hasSlot, selectedDate, now);
+            }
+            else
+            {
+                var rangeStartDate = selectedDate.Date;
+                int daysToShow = Math.Max(1, (endDate.Date - rangeStartDate).Days + 1);
+                var dailyHours = CalculateDailyHours(usageRecords, rangeStartDate, daysToShow, now);
+                ApplyDailyChart(chart, dailyHours, rangeStartDate, now);
+            }
+        }
+
+        internal static void UpdateUsageChart(
+            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
+            DashboardReport report,
+            DateTime selectedDate,
+            DateTime? selectedEndDate = null)
+        {
+            if (chart == null || report == null) return;
+
+            var now = DateTime.Now;
+            if (selectedEndDate is not { })
+            {
+                var hourlySlots = report.HourlyHours is { Length: 48 } h ? (double[])h.Clone() : new double[48];
+                var hasSlot = report.HasHourlySlot is { Length: 48 } s ? (bool[])s.Clone() : new bool[48];
+                ApplyHourlyChart(chart, hourlySlots, hasSlot, selectedDate, now);
+            }
+            else
+            {
+                var rangeStartDate = selectedDate.Date;
+                int daysToShow = Math.Max(1, (selectedEndDate.Value.Date - rangeStartDate).Days + 1);
+                var dailyHours = report.DailyHours is { Length: var len } d && len == daysToShow ? d : new double[daysToShow];
+                ApplyDailyChart(chart, dailyHours, rangeStartDate, now);
+            }
+        }
+
+        private static void ApplyHourlyChart(
+            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
+            double[] hourlySlots,
+            bool[] hasSlot,
+            DateTime selectedDate,
+            DateTime now)
+        {
+            var seriesColor = GetSeriesColor();
+            var today = now.Date;
+            var accessibleBars = new List<(string Hour, string Duration)>();
+            {
                 var nonZeroHours = new List<int>(24);
                 for (int hr = 0; hr < 24; hr++)
                 {
@@ -758,15 +922,25 @@ namespace ScreenTimeTracker.Helpers
                 chart.XAxes = CreateXAxes(labels, useShortLabels ? 0 : 45, 1);
                 chart.YAxes = CreateYAxes(1, 0.25);
             }
-            else
+
+            chart.LegendPosition = LiveChartsCore.Measure.LegendPosition.Hidden;
+
+            if (chart.Parent is HourlyChartHost host)
+                host.SetBars(accessibleBars);
+        }
+
+        private static void ApplyDailyChart(
+            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
+            double[] dailyHours,
+            DateTime rangeStartDate,
+            DateTime now)
+        {
+            var seriesColor = GetSeriesColor();
+            var today = now.Date;
+            var yesterday = today.AddDays(-1);
+            var culture = CultureInfo.CurrentCulture;
+            int daysToShow = dailyHours.Length;
             {
-                var rangeStartDate = selectedDate.Date;
-                int daysToShow = Math.Max(1, (endDate.Date - rangeStartDate).Days + 1);
-
-                var yesterday = today.AddDays(-1);
-                var culture = CultureInfo.CurrentCulture;
-                var dailyHours = CalculateDailyHours(usageRecords, rangeStartDate, daysToShow, now);
-
                 var values = new List<double>(daysToShow);
                 var labels = new List<string>(daysToShow);
                 bool allZero = true;
@@ -832,7 +1006,7 @@ namespace ScreenTimeTracker.Helpers
             chart.LegendPosition = LiveChartsCore.Measure.LegendPosition.Hidden;
 
             if (chart.Parent is HourlyChartHost host)
-                host.SetBars(accessibleBars);
+                host.SetBars([]);
         }
 #endif
     }

@@ -283,3 +283,32 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
         }
     }
 }
+
+internal sealed class DashboardReport
+{
+    public DashboardReport(
+        DashboardUsage summary,
+        (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] listedApps,
+        (string ProcessName, AppUsageRecord Record, TimeSpan Duration) mostUsed,
+        double[]? dailyHours = null,
+        double[]? hourlyHours = null,
+        bool[]? hasHourlySlot = null,
+        List<AppUsageRecord>? detailRows = null)
+    {
+        Summary = summary;
+        ListedApps = listedApps;
+        MostUsed = mostUsed;
+        DailyHours = dailyHours;
+        HourlyHours = hourlyHours;
+        HasHourlySlot = hasHourlySlot;
+        DetailRows = detailRows;
+    }
+
+    public DashboardUsage Summary { get; }
+    public (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] ListedApps { get; }
+    public (string ProcessName, AppUsageRecord Record, TimeSpan Duration) MostUsed { get; }
+    public double[]? DailyHours { get; }
+    public double[]? HourlyHours { get; }
+    public bool[]? HasHourlySlot { get; }
+    public List<AppUsageRecord>? DetailRows { get; }
+}

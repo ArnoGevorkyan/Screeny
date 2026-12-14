@@ -39,4 +39,13 @@ internal sealed class UsageReportEvidence(IEnumerable<StoredUsageSliceKey>? show
         _missing.Remove(key);
         if (!pending && _shown.Contains(key)) Committed.Add(key);
     }
+
+    internal bool NeedsDate(string date)
+    {
+        foreach (var key in _shown)
+            if (string.Equals(key.Date, date, StringComparison.Ordinal)) return true;
+        foreach (var key in _missing)
+            if (string.Equals(key.Date, date, StringComparison.Ordinal)) return true;
+        return false;
+    }
 }
