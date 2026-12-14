@@ -40,11 +40,11 @@ public sealed partial class MainWindow : Window, IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct MINMAXINFO
     {
-        public Win32Interop.POINT ptReserved;
-        public Win32Interop.POINT ptMaxSize;
-        public Win32Interop.POINT ptMaxPosition;
-        public Win32Interop.POINT ptMinTrackSize;
-        public Win32Interop.POINT ptMaxTrackSize;
+        public Helpers.Win32Interop.POINT ptReserved;
+        public Helpers.Win32Interop.POINT ptMaxSize;
+        public Helpers.Win32Interop.POINT ptMaxPosition;
+        public Helpers.Win32Interop.POINT ptMinTrackSize;
+        public Helpers.Win32Interop.POINT ptMaxTrackSize;
     }
 
     private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
