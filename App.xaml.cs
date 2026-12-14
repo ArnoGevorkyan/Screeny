@@ -1,21 +1,15 @@
-using Microsoft.UI.Xaml;
-using System;
-using System.IO;
-using SQLitePCL;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
-using ScreenTimeTracker.Models;
+using Microsoft.UI.Xaml;
+using SQLitePCL;
 
 namespace ScreenTimeTracker;
 
-/// <summary>
-/// Provides application-specific behavior to supplement the default Application class.
-/// </summary>
 public partial class App : Application
 {
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto)]
-    private static extern int MessageBox(IntPtr hWnd, String text, String caption, uint type);
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern int MessageBox(IntPtr hWnd, string text, string caption, uint type);
 
     private const uint MB_ICONERROR = 0x00000010;
     private const uint MB_OK = 0x00000000;
@@ -26,42 +20,26 @@ public partial class App : Application
     private Window? m_window;
     private bool _showOnRelaunch;
 
-    // Add property to track if app started from Windows startup
-    public static bool StartedFromWindowsStartup { get; private set; } = false;
+    public static bool StartedFromWindowsStartup { get; private set; }
 
-    /// <summary>
-    /// Initializes the singleton application object.  This is the first line of authored code
-    /// executed, and as such is the logical equivalent of main() or WinMain().
-    /// </summary>
     internal App(bool startupRequested)
     {
-        // Log the start of the application
-        WriteToLog("Application starting...");
-
-        // Check if started from Windows startup
         StartedFromWindowsStartup = startupRequested;
-        WriteToLog($"Started from Windows startup: {StartedFromWindowsStartup}");
+        WriteToLog($"Application starting (startup={startupRequested})");
 
         try
         {
-            // Initialize SQLite
             try
             {
-                // This ensures SQLite native libraries are loaded early
                 Batteries_V2.Init();
-                WriteToLog("SQLite initialized successfully");
             }
             catch (Exception ex)
             {
                 LogException("SQLite initialization error", ex);
-                // Don't throw - continue without SQLite if needed
             }
 
-            this.UnhandledException += App_UnhandledException;
-            WriteToLog("UnhandledException handler registered");
-
+            UnhandledException += App_UnhandledException;
             InitializeComponent();
-            WriteToLog("Application components initialized");
         }
         catch (Exception ex)
         {
@@ -72,98 +50,47 @@ public partial class App : Application
     internal void ShowExistingWindow()
     {
         if (m_window is MainWindow window)
-        {
             window.ShowFromRelaunch();
-        }
         else
-        {
             _showOnRelaunch = true;
-        }
     }
 
-    /// <summary>
-    /// Checks if this is the first time the app is being run
-    /// </summary>
     private static bool IsFirstRun()
     {
         try
         {
-            string firstRunMarkerPath = Path.Combine(
+            string markerPath = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Screeny",
-                ".firstrun"
-            );
+                ".firstrun");
 
-            if (File.Exists(firstRunMarkerPath))
-            {
-                WriteToLog("Not first run - marker file exists");
+            if (File.Exists(markerPath))
                 return false;
-            }
-            else
-            {
-                // Create the marker file
-                Directory.CreateDirectory(Path.GetDirectoryName(firstRunMarkerPath) ?? "");
-                File.WriteAllText(firstRunMarkerPath, DateTime.Now.ToString());
-                WriteToLog("First run detected - created marker file");
-                return true;
-            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(markerPath)!);
+            File.WriteAllText(markerPath, DateTime.Now.ToString());
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             LogException("Error checking first run", ex);
-            return false; // Assume not first run on error to avoid showing window unnecessarily
+            return false;
         }
     }
 
-    /// <summary>
-    /// Invoked when the application is launched.
-    /// </summary>
-    /// <param name="args">Details about the launch request and process.</param>
-    protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)
+    protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         try
         {
-            WriteToLog("OnLaunched method called - attempting to create the main window");
-            
-            // Add handler for unobserved task exceptions
             TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
-            WriteToLog("UnobservedTaskException handler registered");
-            
-            // Log runtime information
-            WriteToLog($"Running on .NET version: {Environment.Version}");
-            WriteToLog($"OS version: {Environment.OSVersion.Version}");
-            WriteToLog($"64-bit OS: {Environment.Is64BitOperatingSystem}");
-            WriteToLog($"64-bit Process: {Environment.Is64BitProcess}");
-            
+
             var mainWindow = new MainWindow();
             m_window = mainWindow;
-            WriteToLog("MainWindow created successfully");
-
             mainWindow.EnsureStartupInitialized();
-            WriteToLog("MainWindow startup services initialized");
 
-            // Determine whether to show the window
             bool isFirstRun = IsFirstRun();
-            bool showWindow = _showOnRelaunch ||
-                StartupLaunchPolicy.ShouldShowWindow(StartedFromWindowsStartup, isFirstRun);
-
-            if (showWindow)
-            {
+            if (_showOnRelaunch || !StartedFromWindowsStartup || isFirstRun)
                 m_window.Activate();
-                if (isFirstRun)
-                {
-                    WriteToLog("MainWindow activated (first run)");
-                }
-                else
-                {
-                    WriteToLog("MainWindow activated (normal launch)");
-                }
-            }
-            else
-            {
-                WriteToLog("MainWindow created but not activated (startup launch - running in background)");
-                // Startup services are initialized explicitly before activation, so tracking can run while hidden.
-            }
         }
         catch (Exception ex)
         {
@@ -184,14 +111,20 @@ public partial class App : Application
 
     internal static void ShowLaunchError() =>
         MessageBox(IntPtr.Zero,
-            "Screeny couldn't open. Try opening it again.\n\nIf it's already running, select the Screeny icon in the notification area.",
+            "Screeny couldn't open. Try opening it again.
+
+If it's already running, select the Screeny icon in the notification area.",
             "Screeny", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
 
     private static void ShowErrorAndExit(string eventName, string message, Exception ex)
     {
         bool logged = LogException(eventName, ex);
-        string detailedMessage = $"{message}\n\nError code: 0x{ex.HResult:X8}\n\n{LogStatus(logged)}";
-        MessageBox(IntPtr.Zero, detailedMessage, "Critical Application Error", MB_OK | MB_ICONERROR);
+        MessageBox(IntPtr.Zero, $"{message}
+
+Error code: 0x{ex.HResult:X8}
+
+{LogStatus(logged)}",
+            "Critical Application Error", MB_OK | MB_ICONERROR);
         Environment.Exit(1);
     }
 
@@ -199,8 +132,10 @@ public partial class App : Application
     {
         bool logged = LogException("Unhandled UI exception", e.Exception);
         e.Handled = true;
-        MessageBox(IntPtr.Zero, $"A critical error occurred.\n\n{LogStatus(logged)}", "Application Error",
-            MB_OK | MB_ICONERROR);
+        MessageBox(IntPtr.Zero, $"A critical error occurred.
+
+{LogStatus(logged)}",
+            "Application Error", MB_OK | MB_ICONERROR);
     }
 
     internal static bool WriteToLog(string message)
@@ -208,10 +143,10 @@ public partial class App : Application
         try
         {
             string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (string.IsNullOrEmpty(localAppData))
-                return false;
+            if (string.IsNullOrEmpty(localAppData)) return false;
 
-            string logEntry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}\n";
+            string logEntry = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}
+";
             Debug.WriteLine(logEntry);
             byte[] entry = Encoding.UTF8.GetBytes(logEntry);
 
@@ -219,8 +154,7 @@ public partial class App : Application
             Directory.CreateDirectory(logFolder);
             using var log = new FileStream(Path.Combine(logFolder, LogFileName), FileMode.Append,
                 FileAccess.Write, FileShare.Read);
-            if (log.Length > MaxLogBytes - entry.Length)
-                return false;
+            if (log.Length > MaxLogBytes - entry.Length) return false;
 
             log.Write(entry);
             return true;
@@ -234,8 +168,6 @@ public partial class App : Application
     private void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
     {
         LogException("Unobserved task exception", e.Exception);
-
-        // Mark as observed to prevent app crash
         e.SetObserved();
     }
 }

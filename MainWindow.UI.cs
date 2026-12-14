@@ -1,671 +1,723 @@
-using ScreenTimeTracker.Models;
-using Microsoft.UI.Xaml.Controls;
+using System.Collections.ObjectModel;
+using LiveChartsCore.SkiaSharpView.Painting;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.System;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation.Peers;
-using Microsoft.UI.Windowing;
-using System.Linq;
-using System;
+using Microsoft.UI.Xaml.Controls;
 using ScreenTimeTracker.Helpers;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
+using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
-using LiveChartsCore.SkiaSharpView.Painting;
-using Microsoft.UI.System;
 using SkiaSharp;
 using Windows.UI.ViewManagement;
 
-namespace ScreenTimeTracker
+namespace ScreenTimeTracker;
+
+public sealed partial class MainWindow
 {
-    public sealed partial class MainWindow
+    private enum HistoryState { Loading, Ready, Failed }
+
+    private volatile int _usageViewRevision;
+    private int _finalizedReportRevision;
+    private int _chartRevision;
+    private bool _chartRefreshPending;
+    private bool _chartRefreshRequested;
+    private bool _historicalReportDirty;
+    private bool _reconcilingReport;
+    private readonly HashSet<StoredUsageSliceKey> _unconfirmedReportSlices = [];
+    private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
+    private (string Process, DateTime Start)? _listedOpenVisit;
+    private volatile bool _dashboardVisible;
+    private DateTime _dateLabelsDay;
+    private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
+    private readonly UISettings _chartColors = new();
+    private ThemeSettings? _chartTheme;
+
+    private int InvalidateUsageView()
     {
-        private volatile int _usageViewRevision;
-        private int _finalizedReportRevision;
-        private int _chartRevision;
-        private bool _chartRefreshPending;
-        private bool _chartRefreshRequested;
-        private bool _historicalReportDirty;
-        private bool _reconcilingReport;
-        private readonly HashSet<StoredUsageSliceKey> _unconfirmedReportSlices = [];
-        private readonly HashSet<StoredUsageSliceKey> _terminalReportSlices = [];
-        private (string Process, DateTime Start)? _listedOpenVisit;
-        private volatile bool _dashboardVisible;
-        private DateTime _dateLabelsDay;
-        private (DateTime Start, DateTime End, List<AppUsageRecord> Records)? _loadedDashboardVisits;
-        private readonly UISettings _chartColors = new();
-        private ThemeSettings? _chartTheme;
+        _loadedDashboardVisits = null;
+        _historicalReportDirty = false;
+        _unconfirmedReportSlices.Clear();
+        _terminalReportSlices.Clear();
+        _listedOpenVisit = null;
+        return ++_usageViewRevision;
+    }
 
-        private int InvalidateUsageView()
+    private bool IsCurrentUsageView(int revision) => !_disposed && _usageViewRevision == revision;
+
+    private bool IsDashboardVisible => AppWindow.IsVisible && AppWindow.Presenter is not
+        OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+
+    private bool CanRefreshHistory => IsDashboardVisible && !_isReloading && HistoryDashboard.Visibility == Visibility.Visible;
+
+    private bool CanRefreshAfterDrain => !_exitCommitted &&
+        (_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) == 0;
+
+    private Visibility EmptyListVisibility(int count) => count == 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args) => UpdateDashboardVisibility();
+
+    private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        args.Cancel = true;
+        sender.Hide();
+        UpdateDashboardVisibility();
+    }
+
+    private void Window_Closed(object sender, WindowEventArgs args) => Dispose();
+
+    private void UpdateDashboardVisibility()
+    {
+        if (!_startupInitialized || _disposed || _exitCommitted) return;
+        bool visible = IsDashboardVisible;
+        if (_dashboardVisible == visible) return;
+        _dashboardVisible = visible;
+        ++_usageViewRevision;
+        _chartRefreshRequested = false;
+        _historicalReportDirty = false;
+        _isChartDirty = false;
+        UpdateDashboardTimer();
+        if (!visible) return;
+
+        RefreshPeriodCaptionsForNewDay();
+        if (_isReloading || CanRefreshHistory)
+            _ = LoadCurrentSelectionAsync(restoring: !_isReloading);
+    }
+
+    private void RestoreCachedDashboard()
+    {
+        if (_loadedDashboardVisits is { Records.Count: 0 }) UpdateUsageChart();
+        else DoIconRetry();
+    }
+
+    private void UpdateUsageChart(List<AppUsageRecord>? visits = null)
+    {
+        var (start, end) = GetCurrentViewDateRange();
+        if (visits != null)
         {
-            _loadedDashboardVisits = null;
-            _historicalReportDirty = false;
-            _unconfirmedReportSlices.Clear();
-            _terminalReportSlices.Clear();
-            _listedOpenVisit = null;
-            return ++_usageViewRevision;
+            _chartRevision++;
+            _loadedDashboardVisits = (start, end, visits);
         }
+        if (!IsDashboardVisible) return;
 
-        private bool IsCurrentUsageView(int revision) => !_disposed && _usageViewRevision == revision;
+        IEnumerable<AppUsageRecord> records = _loadedDashboardVisits is { } loaded && loaded.Start == start && loaded.End == end
+            ? loaded.Records
+            : [];
+        var usage = DashboardUsage.Calculate(records, start, end, DateTime.Now);
 
-        private bool IsDashboardVisible => _appWindow.IsVisible && _appWindow.Presenter is not
-            OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        ChartHelper.UpdateUsageChart(
+            UsageChartLive,
+            usage.ActiveVisits,
+            _viewModel.CurrentChartViewMode,
+            _viewModel.CurrentTimePeriod,
+            _viewModel.SelectedDate,
+            _viewModel.SelectedEndDate);
+        RefreshChartLabelPaint();
 
-        private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
-            => UpdateDashboardVisibility();
-
-        private void UpdateDashboardVisibility()
+        var total = TimeFormatter.FormatTimeSpan(usage.Total);
+        ChartTimeValue.Text = total;
+        UpdateSummaryTab(usage, total);
+        if (_viewModel.IsDateRangeSelected)
         {
-            if (!_startupInitialized || _disposed || _exitCommitted) return;
-            bool visible = IsDashboardVisible;
-            if (_dashboardVisible == visible) return;
-            _dashboardVisible = visible;
-            ++_usageViewRevision;
-            _chartRefreshRequested = false;
-            _historicalReportDirty = false;
-            _isChartDirty = false;
-            UpdateDashboardTimer();
-            if (!visible) return;
-
-            RefreshPeriodCaptionsForNewDay();
-            if (_isReloading || CanRefreshHistory)
-                _ = LoadCurrentSelectionAsync(restoring: !_isReloading);
-        }
-
-        private void RestoreCachedDashboard()
-        {
-            if (_loadedDashboardVisits is { Records.Count: 0 }) UpdateUsageChart();
-            else DoIconRetry();
-        }
-
-        // ---------------- Chart update helper ----------------
-        private void UpdateUsageChart(List<AppUsageRecord>? visits = null)
-        {
-            // Safety checks
-            if (UsageChartLive == null || _usageRecords == null) return;
-
-            var (start, end) = GetCurrentViewDateRange();
-            if (visits != null)
-            {
-                _chartRevision++;
-                _loadedDashboardVisits = (start, end, visits);
-            }
-            if (!IsDashboardVisible) return;
-
-            IEnumerable<AppUsageRecord> records = _loadedDashboardVisits is { } loaded && loaded.Start == start && loaded.End == end
-                ? loaded.Records
-                : Array.Empty<AppUsageRecord>();
-            var usage = DashboardUsage.Calculate(records, start, end, DateTime.Now);
-
-            ChartHelper.UpdateUsageChart(
-                UsageChartLive,
-                usage.ActiveVisits,
-                _viewModel.CurrentChartViewMode,
-                _viewModel.CurrentTimePeriod,
-                _viewModel.SelectedDate,
-                _viewModel.SelectedEndDate);
-            RefreshChartLabelPaint();
-
-            var total = TimeFormatter.FormatTimeSpan(usage.Total);
-            if (ChartTimeValue != null)
-            {
-                ChartTimeValue.Text = total;
-            }
-            UpdateSummaryTab(usage, total);
-            if (_viewModel.IsDateRangeSelected)
-                UpdateAveragePanel(usage.DailyAverage);
-        }
-
-        private void Chart_Loaded(object sender, RoutedEventArgs args)
-        {
-            ((FrameworkElement)sender).ActualThemeChanged += Chart_ActualThemeChanged;
-            _chartTheme = ThemeSettings.CreateForWindowId(AppWindow.Id);
-            _chartTheme.Changed += ChartThemeChanged;
-            RefreshChartLabelPaint();
-        }
-
-        private void Chart_Unloaded(object sender, RoutedEventArgs args)
-        {
-            ((FrameworkElement)sender).ActualThemeChanged -= Chart_ActualThemeChanged;
-            if (_chartTheme is { } theme)
-                theme.Changed -= ChartThemeChanged;
-            _chartTheme = null;
-        }
-
-        private void ChartThemeChanged(ThemeSettings sender, object args) =>
-            DispatcherQueue.TryEnqueue(RefreshChartLabelPaint);
-
-        private void Chart_ActualThemeChanged(FrameworkElement sender, object args) =>
-            RefreshChartLabelPaint();
-
-        private void RefreshChartLabelPaint()
-        {
-            if (_disposed || UsageChartLive is not { IsLoaded: true, XAxes: { } xAxes, YAxes: { } yAxes }) return;
-            var ink = UsageChartLive.ActualTheme == ElementTheme.Dark ? SKColors.White : SKColors.Black;
-            if (_chartTheme?.HighContrast == true)
-            {
-                var color = _chartColors.UIElementColor(UIElementType.WindowText);
-                ink = new SKColor(color.R, color.G, color.B);
-            }
-
-            foreach (var axis in xAxes.Concat(yAxes))
-            {
-                if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
-                    axis.LabelsPaint = new SolidColorPaint(ink);
-            }
-        }
-
-        // ---------------- Restored helper methods ----------------
-        private void CleanupSystemProcesses()
-        {
-            if (_usageRecords == null) return;
-            var toRemove = _usageRecords.Where(DashboardUsage.IsShortIgnoredRow).ToList();
-            foreach (var rec in toRemove) _usageRecords.Remove(rec);
-        }
-
-        private void UpdateAveragePanel(TimeSpan average)
-        {
-            if (AveragePanel == null || DailyAverage == null) return;
-
-            DailyAverage.Text = TimeFormatter.FormatTimeSpan(average);
-
-            // Always show average panel for multi-day views
+            DailyAverage.Text = TimeFormatter.FormatTimeSpan(usage.DailyAverage);
             AveragePanel.Visibility = Visibility.Visible;
         }
+    }
 
-        private enum HistoryState { Loading, Ready, Failed }
+    private void Chart_Loaded(object sender, RoutedEventArgs args)
+    {
+        ((FrameworkElement)sender).ActualThemeChanged += Chart_ActualThemeChanged;
+        _chartTheme = ThemeSettings.CreateForWindowId(AppWindow.Id);
+        _chartTheme.Changed += ChartThemeChanged;
+        RefreshChartLabelPaint();
+    }
 
-        private bool CanRefreshHistory => IsDashboardVisible && !_isReloading && HistoryDashboard.Visibility == Visibility.Visible;
+    private void Chart_Unloaded(object sender, RoutedEventArgs args)
+    {
+        ((FrameworkElement)sender).ActualThemeChanged -= Chart_ActualThemeChanged;
+        if (_chartTheme is { } theme) theme.Changed -= ChartThemeChanged;
+        _chartTheme = null;
+    }
 
-        private Visibility EmptyListVisibility(int count) =>
-            count == 0 ? Visibility.Visible : Visibility.Collapsed;
+    private void ChartThemeChanged(ThemeSettings sender, object args) =>
+        DispatcherQueue.TryEnqueue(RefreshChartLabelPaint);
 
-        private void ShowHistory(HistoryState state)
+    private void Chart_ActualThemeChanged(FrameworkElement sender, object args) =>
+        RefreshChartLabelPaint();
+
+    private void RefreshChartLabelPaint()
+    {
+        if (_disposed || UsageChartLive is not { IsLoaded: true, XAxes: { } xAxes, YAxes: { } yAxes }) return;
+        var ink = UsageChartLive.ActualTheme == ElementTheme.Dark ? SKColors.White : SKColors.Black;
+        if (_chartTheme?.HighContrast == true)
         {
-            _isReloading = state == HistoryState.Loading;
-            HistoryDashboard.Visibility = state == HistoryState.Ready ? Visibility.Visible : Visibility.Collapsed;
-            HistoryStatusPanel.Visibility = state == HistoryState.Ready ? Visibility.Collapsed : Visibility.Visible;
-            LoadingIndicator.IsActive = _isReloading;
-            LoadingIndicator.Visibility = _isReloading ? Visibility.Visible : Visibility.Collapsed;
-            HistoryStatus.Text = state switch
-            {
-                HistoryState.Loading => "Loading history…",
-                HistoryState.Failed when _viewModel.PersistenceHealth == PersistenceHealthStatus.DamagedHistory
-                    => "Screeny kept your damaged history file. Quit Screeny before moving the file or restoring a backup.",
-                HistoryState.Failed => "Couldn’t load history. Choose the date again to retry.",
-                _ => string.Empty
-            };
-            if (state == HistoryState.Failed)
-                FrameworkElementAutomationPeer.CreatePeerForElement(HistoryStatus)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            var color = _chartColors.UIElementColor(UIElementType.WindowText);
+            ink = new SKColor(color.R, color.G, color.B);
         }
 
-        // ---------------- AppWindow helpers ----------------
-        private Microsoft.UI.Windowing.AppWindow GetAppWindowForCurrentWindow()
+        foreach (var axis in xAxes.Concat(yAxes))
         {
-            IntPtr hWnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
-            var wndId   = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hWnd);
-            return Microsoft.UI.Windowing.AppWindow.GetFromWindowId(wndId);
-        }
-
-        private void AppWindow_Closing(Microsoft.UI.Windowing.AppWindow sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs args)
-        {
-            // Hide instead of close
-            args.Cancel = true;
-            sender.Hide();
-            UpdateDashboardVisibility();
-        }
-
-        private void Window_Closed(object sender, Microsoft.UI.Xaml.WindowEventArgs args)
-        {
-            // Delegate to Dispose logic already in Logic partial
-            Dispose();
-        }
-
-        // ---------------- Additional UI helpers migrated from MainWindow.xaml.cs ----------------
-        private void UpdateChartViewMode(List<AppUsageRecord> visits)
-        {
-            var today = DateTime.Today;
-            var date = _viewModel.SelectedDate;
-            _viewModel.CurrentChartViewMode = _viewModel.IsDateRangeSelected
-                ? ChartViewMode.Daily
-                : ChartViewMode.Hourly;
-
-            if (ViewModeLabel != null) ViewModeLabel.Text = _viewModel.ChartViewModeLabel;
-            if (ViewModePanel != null)
-                ViewModePanel.Visibility = _viewModel.IsDateRangeSelected || date == today || date == today.AddDays(-1)
-                    ? Visibility.Collapsed
-                    : Visibility.Visible;
-
-            UpdateUsageChart(visits);
-        }
-
-        private void UpdatePeriodCaptions()
-        {
-            var today = DateTime.Today;
-            _dateLabelsDay = today;
-            var start = _viewModel.SelectedDate.Date;
-            var end = _viewModel.SelectedEndDate?.Date;
-            var dates = DatePickerPopup.FormatPeriod(start, end);
-
-            DatePickerButton.Content = DatePickerPopup.GetPresetLabel(start, end, today, _datePickerPopup?.CommittedPreset) ?? dates;
-            SummaryTitle.Text = end.HasValue ? "Screen Time Summary" : "Daily Screen Time Summary";
-            DateDisplay.Text = dates;
-        }
-
-        private void RefreshPeriodCaptionsForNewDay()
-        {
-            if (_dateLabelsDay == DateTime.Today) return;
-
-            UpdatePeriodCaptions();
-            if (_viewModel.IsDateRangeSelected && CanRefreshHistory && _loadedDashboardVisits != null)
-                UpdateUsageChart();
-        }
-
-        // Helper returns the date-span currently shown in the UI
-        private (DateTime Start, DateTime End) GetCurrentViewDateRange()
-        {
-            if (_viewModel?.IsDateRangeSelected == true && _viewModel.SelectedEndDate != null)
-            {
-                return (_viewModel.SelectedDate.Date, _viewModel.SelectedEndDate.Value.Date);
-            }
-
-            return (_viewModel?.SelectedDate.Date ?? DateTime.Today, _viewModel?.SelectedDate.Date ?? DateTime.Today);
-        }
-
-        private void UpdateSummaryTab(DashboardUsage usage, string total)
-        {
-            try
-            {
-                // Update summary UI – total screen time block
-                if (TotalScreenTime != null)
-                {
-                    TotalScreenTime.Text = total;
-                }
-
-                if (IdleRow != null && IdleTimeValue != null)
-                {
-                    if (usage.IdleTotal.TotalSeconds >= 5)
-                    {
-                        IdleRow.Visibility = Visibility.Visible;
-                        IdleTimeValue.Text = TimeFormatter.FormatTimeSpan(usage.IdleTotal);
-                    }
-                    else
-                    {
-                        IdleRow.Visibility = Visibility.Collapsed;
-                    }
-                }
-
-                if (_viewModel.ShowAppTotals) UpdateRankedApps(DashboardUsage.ListedApps(usage.Visits));
-                var mostUsed = DashboardUsage.RankApps(usage.ActiveVisits).FirstOrDefault();
-
-                if (mostUsed.Record is { } mostUsedApp)
-                {
-                    if (MostUsedApp != null)       MostUsedApp.Text  = mostUsedApp.DisplayName;
-                    if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeFormatter.FormatTimeSpan(mostUsed.Duration);
-
-                    if (MostUsedAppIcon != null)
-                    {
-                        if (MostUsedAppIcon.DataContext is AppUsageRecord displayed &&
-                            string.Equals(ApplicationNameNormalizer.NormalizeProcessName(displayed.ProcessName),
-                                mostUsed.ProcessName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            displayed.LoadAppIconIfNeeded(mostUsedApp);
-                        }
-                        else
-                        {
-                            mostUsedApp.LoadAppIconIfNeeded();
-                            MostUsedAppIcon.DataContext = mostUsedApp;
-                        }
-                    }
-                    if (MostUsedPlaceholderIcon != null) MostUsedPlaceholderIcon.Visibility = Visibility.Collapsed;
-                }
-                else
-                {
-                    if (MostUsedApp != null)       MostUsedApp.Text = "None";
-                    if (MostUsedAppTime != null)   MostUsedAppTime.Text = TimeFormatter.FormatTimeSpan(TimeSpan.Zero);
-                    if (MostUsedAppIcon != null) MostUsedAppIcon.DataContext = null;
-                    if (MostUsedPlaceholderIcon != null) MostUsedPlaceholderIcon.Visibility = Visibility.Visible;
-                }
-            }
-            catch (Exception ex)
-            {
-                App.LogException("Updating the usage summary failed", ex);
-            }
-        }
-
-        // ---------------- UI refresh & tracking events migrated from XAML partial ----------------
-        private void UpdateDashboardTimer()
-        {
-            bool shouldRun = _dashboardVisible || _trackingService.IsTracking;
-            if (_updateTimer.IsEnabled == shouldRun) return;
-            if (shouldRun) _updateTimer.Start();
-            else _updateTimer.Stop();
-        }
-
-        private async void UpdateTimer_Tick(object? sender, object e)
-        {
-            try
-            {
-                if (_disposed || _usageRecords == null) return;
-                if (_dashboardVisible && IsDashboardVisible) RefreshPeriodCaptionsForNewDay();
-                if (!_trackingService.IsTracking) return;
-
-                _tickCount++;
-                if (CanRefreshHistory)
-                {
-                    int chartRefreshInterval = _viewModel.IsDateRangeSelected ? 10 : 5;
-                    if (_tickCount % chartRefreshInterval == 0 && _isChartDirty) DoChartRefresh();
-
-                    if (_tickCount % 30 == 0) DoIconRetry();
-                }
-
-                if (_tickCount % 300 == 0) await DoPeriodicMaintenanceAsync();
-            }
-            catch (Exception ex)
-            {
-                App.LogException("Updating the dashboard timer failed", ex);
-            }
-        }
-
-        private bool CanRefreshAfterDrain => !_exitCommitted &&
-            (_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) == 0;
-
-        private void DoChartRefresh()
-        {
-            if (_disposed || !_dashboardVisible || !CanRefreshHistory) return;
-
-            _isChartDirty = false;
-            if (_chartRefreshPending)
-            {
-                _chartRefreshRequested = true;
-                return;
-            }
-
-            _chartRefreshPending = true;
-            _chartRefreshRequested = false;
-            var revision = _usageViewRevision;
-            var chartRevision = _chartRevision;
-            var (start, end) = GetCurrentViewDateRange();
-            var mode = _viewModel.CurrentChartViewMode;
-
-            // Run heavy chart work at idle priority to keep UI responsive
-            if (DispatcherQueue?.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
-            {
-                try
-                {
-                    if (!IsCurrentUsageView(revision) || !CanRefreshHistory || _chartRefreshRequested ||
-                        _chartRevision != chartRevision || GetCurrentViewDateRange() != (start, end) ||
-                        _viewModel.CurrentChartViewMode != mode)
-                        return;
-
-                    var refused = _terminalReportSlices.ToArray();
-                    var isRange = _viewModel.IsDateRangeSelected;
-                    var refreshDay = !isRange && start == DateTime.Today;
-                    var refreshHistory = _historicalReportDirty;
-                    var refreshRows = refreshDay || refreshHistory;
-                    var evidence = refreshRows || _unconfirmedReportSlices.Count > 0
-                        ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
-                    var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
-                    var reconcile = refreshHistory || refused.Length > 0;
-                    if (reconcile && !CanRefreshAfterDrain) return;
-                    _reconcilingReport = reconcile;
-                    var readEnd = mode == ChartViewMode.Hourly ? start : end;
-                    var report = await Task.Run<(List<AppUsageRecord>? Rows, List<AppUsageRecord>? Visits)>(() =>
-                    {
-                        if (!_dashboardVisible || !IsCurrentUsageView(revision) || _databaseService is not { } database)
-                            return (null, null);
-                        if (refreshRows || reconcile)
-                        {
-                            var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: !refreshRows);
-                            return full is { } present ? (present.Rows, present.Visits) : (null, null);
-                        }
-                        var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, readEnd, evidence: evidence);
-                        return (null, database.GetDashboardRecordsWithLive(start, readEnd, snapshot));
-                    });
-
-                    if (!IsCurrentUsageView(revision) || !CanRefreshHistory || _chartRefreshRequested ||
-                        (reconcile && !CanRefreshAfterDrain) ||
-                        _chartRevision != chartRevision || GetCurrentViewDateRange() != (start, end) ||
-                        _viewModel.CurrentChartViewMode != mode)
-                        return;
-
-                    if (report.Visits == null) return;
-                    if (refreshDay && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
-                    {
-                        _chartRefreshRequested = true;
-                        return;
-                    }
-                    _historicalReportDirty = false;
-                    _terminalReportSlices.ExceptWith(refused);
-                    if (report.Rows != null)
-                        PublishReportRows(report.Rows, evidence!, isRange, preserveDayRows: !isRange && refreshRows);
-                    else if (evidence != null)
-                        _unconfirmedReportSlices.ExceptWith(evidence.Committed);
-                    UpdateUsageChart(report.Visits);
-                }
-                catch (Exception ex)
-                {
-                    App.LogException("Refreshing the usage chart failed", ex);
-                }
-                finally
-                {
-                    _reconcilingReport = false;
-                    _chartRefreshPending = false;
-                    if (_chartRefreshRequested && !_disposed)
-                        DoChartRefresh();
-                }
-            }) != true)
-                _chartRefreshPending = false;
-        }
-
-        private void RangeListMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            if (!_viewModel.IsDateRangeSelected || !CanRefreshHistory) return;
-            bool ranked = ((ComboBox)sender).SelectedIndex == 0;
-            if (ranked && _loadedDashboardVisits is { } loaded && GetCurrentViewDateRange() == (loaded.Start, loaded.End))
-            {
-                var usage = DashboardUsage.Calculate(loaded.Records, loaded.Start, loaded.End, DateTime.Now);
-                UpdateRankedApps(DashboardUsage.ListedApps(usage.Visits));
-            }
-            _viewModel.ShowAppTotals = ranked;
-        }
-
-        private void UpdateRankedApps(IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps) =>
-            UpdateAppTotals(_viewModel.RankedApps, apps);
-
-        private static void UpdateAppTotals(ObservableCollection<AppUsageRecord> displayed,
-            IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps)
-        {
-            var existing = displayed.ToDictionary(row => row.ProcessName, StringComparer.OrdinalIgnoreCase);
-            int index = 0;
-            foreach (var app in apps)
-            {
-                if (!existing.TryGetValue(app.ProcessName, out var row))
-                {
-                    row = new AppUsageRecord
-                    {
-                        ProcessName = app.ProcessName,
-                        ApplicationName = app.Record.ApplicationName,
-                        ProcessId = app.Record.ProcessId,
-                        WindowHandle = app.Record.WindowHandle,
-                        IsAggregate = true,
-                        _accumulatedDuration = app.Duration
-                    };
-                    row.LoadAppIconIfNeeded();
-                    displayed.Insert(index, row);
-                }
-                else
-                {
-                    if (!ReferenceEquals(displayed[index], row))
-                        displayed.Move(displayed.IndexOf(row), index);
-                    if (row.Duration != app.Duration)
-                    {
-                        row._accumulatedDuration = app.Duration;
-                        row.RaiseDurationChanged();
-                    }
-                    if (app.Record.WindowHandle != IntPtr.Zero &&
-                        (row.WindowHandle != app.Record.WindowHandle || row.ProcessId != app.Record.ProcessId))
-                    {
-                        row.WindowHandle = app.Record.WindowHandle;
-                        row.ProcessId = app.Record.ProcessId;
-                        row.LoadAppIconIfNeeded();
-                    }
-                }
-                index++;
-            }
-            while (displayed.Count > index) displayed.RemoveAt(displayed.Count - 1);
-        }
-
-        private void DoIconRetry()
-        {
-            if (MostUsedAppIcon?.DataContext is AppUsageRecord displayed)
-                displayed.LoadAppIconIfNeeded();
-
-            foreach (var rec in _viewModel.ListedRecords)
-                rec.LoadAppIconIfNeeded();
-        }
-
-        private void TrackingService_UsageRecordUpdated(object? sender, AppUsageRecord record)
-        {
-            var revision = _usageViewRevision;
-            if (_disposed || !_dashboardVisible) return;
-            if (record.EndTime.HasValue)
-                Interlocked.Increment(ref _finalizedReportRevision);
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (!IsCurrentUsageView(revision) || !CanRefreshHistory) return;
-
-                try
-                {
-                    var (start, end) = GetCurrentViewDateRange();
-                    var today = DateTime.Today;
-                    if (today < start || today > end || record.Date.Date < start || record.Date.Date > end) return;
-
-                    if (ProcessFilter.ShouldIgnoreProcess(record.ProcessName)) return;
-
-                    if (_viewModel.IsDateRangeSelected)
-                        UpdateOrAddLiveRecord(record);
-                    else
-                        _isChartDirty = true;
-                }
-                catch (Exception ex)
-                {
-                    App.LogException("Updating a live usage row failed", ex);
-                }
-            });
-        }
-
-        // Helper: update or insert a live record without rebuilding the entire list (reduces flicker)
-        private void UpdateOrAddLiveRecord(AppUsageRecord record)
-        {
-            ApplicationProcessingHelper.ProcessApplicationRecord(record);
-
-            var existing = _usageRecords.FirstOrDefault(r =>
-                r.ProcessName.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase) &&
-                r.StartTime == record.StartTime);
-            if (existing is { Id: not 0 }) return;
-            bool isFocused = record.IsFocused && _trackingService?.IsTracking == true;
-            var finalized = record.FinalizedForReport;
-            record.FinalizedForReport = null;
-            bool focusChanged = existing != null && existing.IsFocused != isFocused;
-            bool contributes = existing == null || focusChanged;
-            if (finalized != null && _listedOpenVisit is { } listed &&
-                listed.Start == record.StartTime && listed.Process.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase))
-            {
-                contributes = true;
-                _listedOpenVisit = null;
-            }
-            if (isFocused)
-            {
-                foreach (var row in _usageRecords)
-                    if (row.IsFocused && !ReferenceEquals(row, existing))
-                        row.IsFocused = false;
-            }
-
-            if (existing == null && DashboardUsage.IsListed(record))
-            {
-                record.IsFocused = isFocused;
-                record.LoadAppIconIfNeeded();
-                _usageRecords.Add(record);
-            }
-            else if (existing != null)
-            {
-                var oldDuration = existing.Duration;
-                contributes |= record.EndTime.HasValue &&
-                    (oldDuration != record.Duration || existing.EndTime != record.EndTime);
-                existing._accumulatedDuration = record.Duration;
-                existing.EndTime = record.EndTime;
-
-                existing.IsFocused = isFocused;
-                if (isFocused) existing.LoadAppIconIfNeeded(record);
-                if (existing.Duration != oldDuration) existing.RaiseDurationChanged();
-            }
-
-            if (!record.EndTime.HasValue && contributes)
-                _listedOpenVisit = (record.ProcessName, record.StartTime);
-
-            _isChartDirty = true;
-            if (_reconcilingReport && (existing == null || focusChanged || (finalized != null && contributes)))
-                _chartRefreshRequested = true;
-            if (finalized != null && contributes)
-            {
-                _unconfirmedReportSlices.Add(finalized.StorageKey);
-                if (_sliceWriter.WasTerminallyRefused(finalized) && _terminalReportSlices.Add(finalized.StorageKey) &&
-                    !_viewModel.IsTracking && !_reconcilingReport && CanRefreshAfterDrain)
-                    DoChartRefresh();
-            }
-        }
-
-        private void TrackingService_UsageSliceFinalized(object? sender, UsageSlice slice)
-        {
-            _sliceWriter.Enqueue(slice);
-            if (_disposed || !_dashboardVisible) return;
-            var revision = _usageViewRevision;
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (!IsCurrentUsageView(revision) || !_dashboardVisible || !CanRefreshAfterDrain) return;
-                var (start, end) = GetCurrentViewDateRange();
-                if (slice.Date < start || slice.Date > end || slice.Date == DateTime.Today) return;
-
-                _historicalReportDirty = true;
-                DoChartRefresh();
-            });
-        }
-
-        private void ReportPersistenceHealth(PersistenceHealthStatus health, bool drained, UsageSlice? refused)
-        {
-            var revision = _usageViewRevision;
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (_disposed) return;
-
-                try
-                {
-                    if (_viewModel.PersistenceHealth != health &&
-                        _viewModel.PersistenceHealth != PersistenceHealthStatus.DamagedHistory)
-                    {
-                        if (health == PersistenceHealthStatus.HistoryIncomplete)
-                            App.WriteToLog("One or more finalized usage slices could not be saved.");
-                        _viewModel.PersistenceHealth = health;
-                    }
-
-                    bool wasShown = refused != null && _unconfirmedReportSlices.Contains(refused.StorageKey);
-                    bool shownLoss = wasShown && _terminalReportSlices.Add(refused!.StorageKey);
-                    if (IsCurrentUsageView(revision) && CanRefreshAfterDrain)
-                    {
-                        bool refreshForLoss = shownLoss;
-                        if (!wasShown && _reconcilingReport && refused != null)
-                        {
-                            var (start, end) = GetCurrentViewDateRange();
-                            refreshForLoss = refused.Date >= start && refused.Date <= end;
-                        }
-                        if (refreshForLoss || (drained && !_viewModel.IsTracking))
-                            DoChartRefresh();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    App.LogException("Reporting persistence health failed", ex);
-                }
-            });
+            if (axis.LabelsPaint is not SolidColorPaint paint || paint.Color != ink)
+                axis.LabelsPaint = new SolidColorPaint(ink);
         }
     }
-} 
+
+    private void CleanupSystemProcesses()
+    {
+        foreach (var rec in _viewModel.Records.Where(DashboardUsage.IsShortIgnoredRow).ToList())
+            _viewModel.Records.Remove(rec);
+    }
+
+    private void ShowHistory(HistoryState state)
+    {
+        _isReloading = state == HistoryState.Loading;
+        HistoryDashboard.Visibility = state == HistoryState.Ready ? Visibility.Visible : Visibility.Collapsed;
+        HistoryStatusPanel.Visibility = state == HistoryState.Ready ? Visibility.Collapsed : Visibility.Visible;
+        LoadingIndicator.IsActive = _isReloading;
+        LoadingIndicator.Visibility = _isReloading ? Visibility.Visible : Visibility.Collapsed;
+        HistoryStatus.Text = state switch
+        {
+            HistoryState.Loading => "Loading history…",
+            HistoryState.Failed when _viewModel.PersistenceHealth == PersistenceHealthStatus.DamagedHistory
+                => "Screeny kept your damaged history file. Quit Screeny before moving the file or restoring a backup.",
+            HistoryState.Failed => "Couldn’t load history. Choose the date again to retry.",
+            _ => string.Empty
+        };
+        if (state == HistoryState.Failed)
+            FrameworkElementAutomationPeer.CreatePeerForElement(HistoryStatus)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+    }
+
+    private void UpdateChartViewMode(List<AppUsageRecord> visits)
+    {
+        var today = DateTime.Today;
+        var date = _viewModel.SelectedDate;
+        ViewModeLabel.Text = _viewModel.ChartViewModeLabel;
+        ViewModePanel.Visibility = _viewModel.IsDateRangeSelected || date == today || date == today.AddDays(-1)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+        UpdateUsageChart(visits);
+    }
+
+    private void UpdatePeriodCaptions()
+    {
+        var today = DateTime.Today;
+        _dateLabelsDay = today;
+        var start = _viewModel.SelectedDate.Date;
+        var end = _viewModel.SelectedEndDate?.Date;
+        var dates = DatePickerPopup.FormatPeriod(start, end);
+
+        DatePickerButton.Content = DatePickerPopup.GetPresetLabel(start, end, today, _datePickerPopup.CommittedPreset) ?? dates;
+        SummaryTitle.Text = end.HasValue ? "Screen Time Summary" : "Daily Screen Time Summary";
+        DateDisplay.Text = dates;
+    }
+
+    private void RefreshPeriodCaptionsForNewDay()
+    {
+        if (_dateLabelsDay == DateTime.Today) return;
+        UpdatePeriodCaptions();
+        if (_viewModel.IsDateRangeSelected && CanRefreshHistory && _loadedDashboardVisits != null)
+            UpdateUsageChart();
+    }
+
+    private (DateTime Start, DateTime End) GetCurrentViewDateRange() =>
+        _viewModel.SelectedEndDate is { } end
+            ? (_viewModel.SelectedDate.Date, end.Date)
+            : (_viewModel.SelectedDate.Date, _viewModel.SelectedDate.Date);
+
+    private void UpdateSummaryTab(DashboardUsage usage, string total)
+    {
+        try
+        {
+            TotalScreenTime.Text = total;
+            if (usage.IdleTotal.TotalSeconds >= 5)
+            {
+                IdleRow.Visibility = Visibility.Visible;
+                IdleTimeValue.Text = TimeFormatter.FormatTimeSpan(usage.IdleTotal);
+            }
+            else
+            {
+                IdleRow.Visibility = Visibility.Collapsed;
+            }
+
+            if (_viewModel.ShowAppTotals)
+                UpdateAppTotals(_viewModel.RankedApps, DashboardUsage.ListedApps(usage.Visits));
+
+            var mostUsed = DashboardUsage.RankApps(usage.ActiveVisits).FirstOrDefault();
+            if (mostUsed.Record is { } mostUsedApp)
+            {
+                MostUsedApp.Text = mostUsedApp.DisplayName;
+                MostUsedAppTime.Text = TimeFormatter.FormatTimeSpan(mostUsed.Duration);
+
+                if (MostUsedAppIcon.DataContext is AppUsageRecord displayed &&
+                    string.Equals(ApplicationNameNormalizer.NormalizeProcessName(displayed.ProcessName),
+                        mostUsed.ProcessName, StringComparison.OrdinalIgnoreCase))
+                {
+                    displayed.LoadAppIconIfNeeded(mostUsedApp);
+                }
+                else
+                {
+                    mostUsedApp.LoadAppIconIfNeeded();
+                    MostUsedAppIcon.DataContext = mostUsedApp;
+                }
+                MostUsedPlaceholderIcon.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                MostUsedApp.Text = "None";
+                MostUsedAppTime.Text = TimeFormatter.FormatTimeSpan(TimeSpan.Zero);
+                MostUsedAppIcon.DataContext = null;
+                MostUsedPlaceholderIcon.Visibility = Visibility.Visible;
+            }
+        }
+        catch (Exception ex)
+        {
+            App.LogException("Updating the usage summary failed", ex);
+        }
+    }
+
+    private void UpdateDashboardTimer()
+    {
+        bool shouldRun = _dashboardVisible || _trackingService.IsTracking;
+        if (_updateTimer.IsEnabled == shouldRun) return;
+        if (shouldRun) _updateTimer.Start();
+        else _updateTimer.Stop();
+    }
+
+    private async void UpdateTimer_Tick(object? sender, object e)
+    {
+        try
+        {
+            if (_disposed) return;
+            if (_dashboardVisible && IsDashboardVisible) RefreshPeriodCaptionsForNewDay();
+            if (!_trackingService.IsTracking) return;
+
+            _tickCount++;
+            if (CanRefreshHistory)
+            {
+                int chartRefreshInterval = _viewModel.IsDateRangeSelected ? 10 : 5;
+                if (_tickCount % chartRefreshInterval == 0 && _isChartDirty) DoChartRefresh();
+                if (_tickCount % 30 == 0) DoIconRetry();
+            }
+
+            if (_tickCount % 300 == 0) await DoPeriodicMaintenanceAsync();
+        }
+        catch (Exception ex)
+        {
+            App.LogException("Updating the dashboard timer failed", ex);
+        }
+    }
+
+    private async Task DoPeriodicMaintenanceAsync()
+    {
+        if (++_autoSaveCycleCount >= 12)
+        {
+            _autoSaveCycleCount = 0;
+            _ = Task.Run(() =>
+            {
+                try { _databaseService.PerformDatabaseMaintenance(); }
+                catch (Exception ex) { App.LogException("Database maintenance failed", ex); }
+            });
+        }
+
+        if (!CanRefreshHistory) return;
+        CleanupSystemProcesses();
+        if (_viewModel.SelectedDate.Date == DateTime.Today && !_viewModel.IsDateRangeSelected)
+        {
+            ++_usageViewRevision;
+            await LoadCurrentSelectionAsync(restoring: true);
+        }
+        else
+        {
+            UpdateUsageChart();
+        }
+    }
+
+    private async Task LoadCurrentSelectionAsync(bool restoring)
+    {
+        var revision = _usageViewRevision;
+        var chartRevision = _chartRevision;
+        var (start, end) = GetCurrentViewDateRange();
+        var isRange = _viewModel.IsDateRangeSelected;
+        var hasPreviousView = restoring && _loadedDashboardVisits != null;
+        var includeLive = !isRange || restoring;
+        var today = DateTime.Today;
+        var readLive = includeLive && today >= start && today <= end;
+
+        try
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
+                var evidence = new UsageReportEvidence();
+                var report = await Task.Run(() => ReadSelectedReport(start, end, isRange, includeLive, evidence))
+                    ?? throw new InvalidOperationException("History storage is unavailable.");
+                if (!IsCurrentUsageView(revision)) return;
+                if (hasPreviousView && _chartRevision != chartRevision) return;
+                if (readLive && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
+                {
+                    _isChartDirty = true;
+                    if (hasPreviousView) return;
+                    if (attempt == 0) continue;
+                }
+
+                PublishReportRows(report.Rows!, evidence, isRange);
+                if (hasPreviousView) UpdateUsageChart(report.Visits);
+                else UpdateChartViewMode(report.Visits);
+                ShowHistory(HistoryState.Ready);
+                if (_historicalReportDirty) DoChartRefresh();
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            App.LogException("Loading the selected usage report failed", ex);
+            if (!IsCurrentUsageView(revision)) return;
+            if (hasPreviousView) RestoreCachedDashboard();
+            else ShowHistory(HistoryState.Failed);
+        }
+    }
+
+    private (List<AppUsageRecord>? Rows, List<AppUsageRecord> Visits)? ReadSelectedReport(
+        DateTime start, DateTime end, bool isRange, bool includeLive, UsageReportEvidence evidence, bool onlyListIfMissing = false)
+    {
+        var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, end, includeLive, evidence);
+        List<AppUsageRecord> visits = [];
+        var records = isRange
+            ? _databaseService.GetDashboardRecordsWithLive(start, end, snapshot, includeAllStoredRows: true, onlyListIfMissing: onlyListIfMissing)
+            : _databaseService.GetDetailRecordsWithLive(start, snapshot, visits, requireHistory: true, onlyListIfMissing: onlyListIfMissing);
+        if (isRange && records == null) return null;
+        if (onlyListIfMissing && !evidence.HasMissing)
+            return (null, isRange ? records! : visits);
+        if (records == null) return null;
+        if (isRange)
+            foreach (var record in records)
+                ApplicationProcessingHelper.ProcessApplicationRecord(record);
+        return (records, isRange ? records.Select(record => record.CreateSnapshot()).ToList() : visits);
+    }
+
+    private void PublishReportRows(List<AppUsageRecord> records, UsageReportEvidence evidence, bool isRange, bool preserveDayRows = false)
+    {
+        var displayed = _viewModel.Records;
+        if (preserveDayRows)
+        {
+            UpdateAppTotals(displayed, records.Select(row => (row.ProcessName, row, row.Duration)));
+        }
+        else
+        {
+            displayed.Clear();
+            foreach (var record in records.Where(r => !isRange || (DashboardUsage.IsListed(r) && (r.Id == 0 || r.EndTime.HasValue))).OrderByDescending(r => r.Duration))
+            {
+                if (isRange && record.Id == 0 && record.IsFocused)
+                    record.EndTime = null;
+                record.LoadAppIconIfNeeded();
+                displayed.Add(record);
+            }
+        }
+
+        CleanupSystemProcesses();
+        _unconfirmedReportSlices.Clear();
+        _terminalReportSlices.Clear();
+        _listedOpenVisit = evidence.ListedOpenVisit;
+        foreach (var row in isRange || preserveDayRows ? records.AsEnumerable() : displayed)
+        {
+            if (row.PendingReportKeys is not { } keys) continue;
+            if (!isRange || DashboardUsage.GetReportableProcessName(row.ProcessName) != null)
+                _unconfirmedReportSlices.UnionWith(keys);
+            row.PendingReportKeys = null;
+        }
+    }
+
+    private void DoChartRefresh()
+    {
+        if (_disposed || !_dashboardVisible || !CanRefreshHistory) return;
+
+        _isChartDirty = false;
+        if (_chartRefreshPending)
+        {
+            _chartRefreshRequested = true;
+            return;
+        }
+
+        _chartRefreshPending = true;
+        _chartRefreshRequested = false;
+        var revision = _usageViewRevision;
+        var chartRevision = _chartRevision;
+        var (start, end) = GetCurrentViewDateRange();
+        var mode = _viewModel.CurrentChartViewMode;
+
+        if (DispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Low, async () =>
+        {
+            try
+            {
+                if (!IsCurrentUsageView(revision) || !CanRefreshHistory || _chartRefreshRequested ||
+                    _chartRevision != chartRevision || GetCurrentViewDateRange() != (start, end) ||
+                    _viewModel.CurrentChartViewMode != mode)
+                    return;
+
+                var refused = _terminalReportSlices.ToArray();
+                var isRange = _viewModel.IsDateRangeSelected;
+                var refreshDay = !isRange && start == DateTime.Today;
+                var refreshHistory = _historicalReportDirty;
+                var refreshRows = refreshDay || refreshHistory;
+                var evidence = refreshRows || _unconfirmedReportSlices.Count > 0
+                    ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
+                var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
+                var reconcile = refreshHistory || refused.Length > 0;
+                if (reconcile && !CanRefreshAfterDrain) return;
+                _reconcilingReport = reconcile;
+                var readEnd = mode == ChartViewMode.Hourly ? start : end;
+                var report = await Task.Run<(List<AppUsageRecord>? Rows, List<AppUsageRecord>? Visits)>(() =>
+                {
+                    if (!_dashboardVisible || !IsCurrentUsageView(revision))
+                        return (null, null);
+                    if (refreshRows || reconcile)
+                    {
+                        var full = ReadSelectedReport(start, end, isRange, includeLive: true, evidence!, onlyListIfMissing: !refreshRows);
+                        return full is { } present ? (present.Rows, present.Visits) : (null, null);
+                    }
+                    var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, readEnd, evidence: evidence);
+                    return (null, _databaseService.GetDashboardRecordsWithLive(start, readEnd, snapshot));
+                });
+
+                if (!IsCurrentUsageView(revision) || !CanRefreshHistory || _chartRefreshRequested ||
+                    (reconcile && !CanRefreshAfterDrain) ||
+                    _chartRevision != chartRevision || GetCurrentViewDateRange() != (start, end) ||
+                    _viewModel.CurrentChartViewMode != mode)
+                    return;
+
+                if (report.Visits == null) return;
+                if (refreshDay && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
+                {
+                    _chartRefreshRequested = true;
+                    return;
+                }
+                _historicalReportDirty = false;
+                _terminalReportSlices.ExceptWith(refused);
+                if (report.Rows != null)
+                    PublishReportRows(report.Rows, evidence!, isRange, preserveDayRows: !isRange && refreshRows);
+                else if (evidence != null)
+                    _unconfirmedReportSlices.ExceptWith(evidence.Committed);
+                UpdateUsageChart(report.Visits);
+            }
+            catch (Exception ex)
+            {
+                App.LogException("Refreshing the usage chart failed", ex);
+            }
+            finally
+            {
+                _reconcilingReport = false;
+                _chartRefreshPending = false;
+                if (_chartRefreshRequested && !_disposed)
+                    DoChartRefresh();
+            }
+        }) != true)
+            _chartRefreshPending = false;
+    }
+
+    private void RangeListMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_viewModel.IsDateRangeSelected || !CanRefreshHistory) return;
+        bool ranked = ((ComboBox)sender).SelectedIndex == 0;
+        if (ranked && _loadedDashboardVisits is { } loaded && GetCurrentViewDateRange() == (loaded.Start, loaded.End))
+        {
+            var usage = DashboardUsage.Calculate(loaded.Records, loaded.Start, loaded.End, DateTime.Now);
+            UpdateAppTotals(_viewModel.RankedApps, DashboardUsage.ListedApps(usage.Visits));
+        }
+        _viewModel.ShowAppTotals = ranked;
+    }
+
+    private static void UpdateAppTotals(ObservableCollection<AppUsageRecord> displayed,
+        IEnumerable<(string ProcessName, AppUsageRecord Record, TimeSpan Duration)> apps)
+    {
+        var existing = displayed.ToDictionary(row => row.ProcessName, StringComparer.OrdinalIgnoreCase);
+        int index = 0;
+        foreach (var app in apps)
+        {
+            if (!existing.TryGetValue(app.ProcessName, out var row))
+            {
+                row = new AppUsageRecord
+                {
+                    ProcessName = app.ProcessName,
+                    ApplicationName = app.Record.ApplicationName,
+                    ProcessId = app.Record.ProcessId,
+                    WindowHandle = app.Record.WindowHandle,
+                    IsAggregate = true,
+                    _accumulatedDuration = app.Duration
+                };
+                row.LoadAppIconIfNeeded();
+                displayed.Insert(index, row);
+            }
+            else
+            {
+                if (!ReferenceEquals(displayed[index], row))
+                    displayed.Move(displayed.IndexOf(row), index);
+                if (row.Duration != app.Duration)
+                {
+                    row._accumulatedDuration = app.Duration;
+                    row.RaiseDurationChanged();
+                }
+                if (app.Record.WindowHandle != IntPtr.Zero &&
+                    (row.WindowHandle != app.Record.WindowHandle || row.ProcessId != app.Record.ProcessId))
+                {
+                    row.WindowHandle = app.Record.WindowHandle;
+                    row.ProcessId = app.Record.ProcessId;
+                    row.LoadAppIconIfNeeded();
+                }
+            }
+            index++;
+        }
+        while (displayed.Count > index) displayed.RemoveAt(displayed.Count - 1);
+    }
+
+    private void DoIconRetry()
+    {
+        if (MostUsedAppIcon.DataContext is AppUsageRecord displayed)
+            displayed.LoadAppIconIfNeeded();
+        foreach (var rec in _viewModel.ListedRecords)
+            rec.LoadAppIconIfNeeded();
+    }
+
+    private void TrackingService_UsageRecordUpdated(object? sender, AppUsageRecord record)
+    {
+        var revision = _usageViewRevision;
+        if (_disposed || !_dashboardVisible) return;
+        if (record.EndTime.HasValue)
+            Interlocked.Increment(ref _finalizedReportRevision);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!IsCurrentUsageView(revision) || !CanRefreshHistory) return;
+
+            try
+            {
+                var (start, end) = GetCurrentViewDateRange();
+                var today = DateTime.Today;
+                if (today < start || today > end || record.Date.Date < start || record.Date.Date > end) return;
+                if (ProcessFilter.ShouldIgnoreProcess(record.ProcessName)) return;
+
+                if (_viewModel.IsDateRangeSelected)
+                    UpdateOrAddLiveRecord(record);
+                else
+                    _isChartDirty = true;
+            }
+            catch (Exception ex)
+            {
+                App.LogException("Updating a live usage row failed", ex);
+            }
+        });
+    }
+
+    private void UpdateOrAddLiveRecord(AppUsageRecord record)
+    {
+        ApplicationProcessingHelper.ProcessApplicationRecord(record);
+
+        var displayed = _viewModel.Records;
+        var existing = displayed.FirstOrDefault(r =>
+            r.ProcessName.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase) &&
+            r.StartTime == record.StartTime);
+        if (existing is { Id: not 0 }) return;
+        bool isFocused = record.IsFocused && _trackingService.IsTracking;
+        var finalized = record.FinalizedForReport;
+        record.FinalizedForReport = null;
+        bool focusChanged = existing != null && existing.IsFocused != isFocused;
+        bool contributes = existing == null || focusChanged;
+        if (finalized != null && _listedOpenVisit is { } listed &&
+            listed.Start == record.StartTime && listed.Process.Equals(record.ProcessName, StringComparison.OrdinalIgnoreCase))
+        {
+            contributes = true;
+            _listedOpenVisit = null;
+        }
+        if (isFocused)
+        {
+            foreach (var row in displayed)
+                if (row.IsFocused && !ReferenceEquals(row, existing))
+                    row.IsFocused = false;
+        }
+
+        if (existing == null && DashboardUsage.IsListed(record))
+        {
+            record.IsFocused = isFocused;
+            record.LoadAppIconIfNeeded();
+            displayed.Add(record);
+        }
+        else if (existing != null)
+        {
+            var oldDuration = existing.Duration;
+            contributes |= record.EndTime.HasValue &&
+                (oldDuration != record.Duration || existing.EndTime != record.EndTime);
+            existing._accumulatedDuration = record.Duration;
+            existing.EndTime = record.EndTime;
+            existing.IsFocused = isFocused;
+            if (isFocused) existing.LoadAppIconIfNeeded(record);
+            if (existing.Duration != oldDuration) existing.RaiseDurationChanged();
+        }
+
+        if (!record.EndTime.HasValue && contributes)
+            _listedOpenVisit = (record.ProcessName, record.StartTime);
+
+        _isChartDirty = true;
+        if (_reconcilingReport && (existing == null || focusChanged || (finalized != null && contributes)))
+            _chartRefreshRequested = true;
+        if (finalized != null && contributes)
+        {
+            _unconfirmedReportSlices.Add(finalized.StorageKey);
+            if (_sliceWriter.WasTerminallyRefused(finalized) && _terminalReportSlices.Add(finalized.StorageKey) &&
+                !_viewModel.IsTracking && !_reconcilingReport && CanRefreshAfterDrain)
+                DoChartRefresh();
+        }
+    }
+
+    private void TrackingService_UsageSliceFinalized(object? sender, UsageSlice slice)
+    {
+        _sliceWriter.Enqueue(slice);
+        if (_disposed || !_dashboardVisible) return;
+        var revision = _usageViewRevision;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!IsCurrentUsageView(revision) || !_dashboardVisible || !CanRefreshAfterDrain) return;
+            var (start, end) = GetCurrentViewDateRange();
+            if (slice.Date < start || slice.Date > end || slice.Date == DateTime.Today) return;
+
+            _historicalReportDirty = true;
+            DoChartRefresh();
+        });
+    }
+
+    private void ReportPersistenceHealth(PersistenceHealthStatus health, bool drained, UsageSlice? refused)
+    {
+        var revision = _usageViewRevision;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_disposed) return;
+
+            try
+            {
+                if (_viewModel.PersistenceHealth != health &&
+                    _viewModel.PersistenceHealth != PersistenceHealthStatus.DamagedHistory)
+                {
+                    if (health == PersistenceHealthStatus.HistoryIncomplete)
+                        App.WriteToLog("One or more finalized usage slices could not be saved.");
+                    _viewModel.PersistenceHealth = health;
+                }
+
+                bool wasShown = refused != null && _unconfirmedReportSlices.Contains(refused.StorageKey);
+                bool shownLoss = wasShown && _terminalReportSlices.Add(refused!.StorageKey);
+                if (IsCurrentUsageView(revision) && CanRefreshAfterDrain)
+                {
+                    bool refreshForLoss = shownLoss;
+                    if (!wasShown && _reconcilingReport && refused != null)
+                    {
+                        var (start, end) = GetCurrentViewDateRange();
+                        refreshForLoss = refused.Date >= start && refused.Date <= end;
+                    }
+                    if (refreshForLoss || (drained && !_viewModel.IsTracking))
+                        DoChartRefresh();
+                }
+            }
+            catch (Exception ex)
+            {
+                App.LogException("Reporting persistence health failed", ex);
+            }
+        });
+    }
+}

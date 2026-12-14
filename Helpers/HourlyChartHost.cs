@@ -1,8 +1,6 @@
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
-using System.Collections.Generic;
-using System.Linq;
 
 namespace ScreenTimeTracker.Helpers;
 

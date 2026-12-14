@@ -3,128 +3,78 @@
     x:Class="ScreenTimeTracker.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:ScreenTimeTracker"
     xmlns:helpers="using:ScreenTimeTracker.Helpers"
-    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
-    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:models="using:ScreenTimeTracker.Models"
     xmlns:lvc="using:LiveChartsCore.SkiaSharpView.WinUI"
-    mc:Ignorable="d"
     Closed="Window_Closed">
 
     <Window.SystemBackdrop>
         <MicaBackdrop Kind="Base"/>
     </Window.SystemBackdrop>
 
-    <!-- Main container with fixed header and scrollable content -->
     <Grid Margin="20,20,20,0">
         <Grid.RowDefinitions>
-            <!-- Fixed header area -->
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="20"/>
-            <!-- Scrollable content area -->
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
 
-        <!-- FIXED HEADER: Title Bar -->
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Height="40" Margin="0,0,0,0" Background="Transparent">
+        <Grid x:Name="AppTitleBar" Grid.Row="0" Height="40" Background="Transparent">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            
-            <Image Width="26" 
-                   Height="26"
-                   Margin="0,0,8,0" 
-                   VerticalAlignment="Center">
+
+            <Image Width="26" Height="26" Margin="0,0,8,0" VerticalAlignment="Center">
                 <Image.Source>
-                    <SvgImageSource UriSource="/Assets/screeny.svg" />
+                    <SvgImageSource UriSource="/Assets/screeny.svg"/>
                 </Image.Source>
             </Image>
-            
-            <TextBlock Text="Screeny" 
-                     Grid.Column="1"
-                     VerticalAlignment="Center"
-                     FontSize="14" 
-                     Style="{ThemeResource CaptionTextBlockStyle}"/>
+
+            <TextBlock Text="Screeny"
+                       Grid.Column="1"
+                       VerticalAlignment="Center"
+                       FontSize="14"
+                       Style="{ThemeResource CaptionTextBlockStyle}"/>
         </Grid>
 
-        <!-- FIXED HEADER: Date Selection and Control Buttons -->
         <Grid Grid.Row="1" Margin="0,0,0,10">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto"/> <!-- Date Label -->
-                <ColumnDefinition Width="*"/>    <!-- Spacer -->
-                <ColumnDefinition Width="Auto"/> <!-- Buttons -->
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
             </Grid.ColumnDefinitions>
 
-            <!-- Date Section (Left) -->
-            <StackPanel Grid.Column="0" 
-                        Orientation="Horizontal" 
-                        Spacing="8"
-                        VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock Text="Select Date:" VerticalAlignment="Center"/>
                 <Button x:Name="DatePickerButton"
-                       Content="Today"
-                       Command="{Binding PickDateCommand}"/>
+                        Content="Today"
+                        Click="DatePickerButton_Click"/>
             </StackPanel>
 
-            <!-- Tracking indicator & hidden control buttons (Right) -->
-            <StackPanel Grid.Column="2"
-                        Orientation="Horizontal"
-                        Spacing="8"
-                        HorizontalAlignment="Right"
-                        VerticalAlignment="Center">
-                <!-- Hidden control buttons to preserve existing logic -->
-                <Button x:Name="StartButton"
-                        Content="Start Tracking"
-                        Command="{Binding StartTrackingCommand}"
-                        Visibility="Collapsed"/>
-                <Button x:Name="StopButton"
-                        Content="Stop Tracking"
-                        Command="{Binding StopTrackingCommand}"
-                        IsEnabled="False"
-                        Visibility="Collapsed"/>
-
-                <!-- Visible status indicator as a button -->
-                <Button x:Name="TrackingStatusButton"
-                        Padding="12,4"
-                        MinHeight="32"
-                        Command="{Binding ToggleTrackingCommand}"
-                        AutomationProperties.Name="{Binding TrackingStatusText}"
-                        AutomationProperties.LiveSetting="Polite"
-                        VerticalAlignment="Center">
-                    <Button.Resources>
-                        <!-- Slow pulse storyboard for dot (scale only) -->
-                        <Storyboard x:Name="PulseStoryboard" RepeatBehavior="Forever" AutoReverse="True">
-                            <DoubleAnimation Storyboard.TargetName="DotTransform"
-                                             Storyboard.TargetProperty="ScaleX"
-                                             From="1" To="1.3" Duration="0:0:2" />
-                            <DoubleAnimation Storyboard.TargetName="DotTransform"
-                                             Storyboard.TargetProperty="ScaleY"
-                                             From="1" To="1.3" Duration="0:0:2" />
-                        </Storyboard>
-                    </Button.Resources>
-                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                        <Ellipse x:Name="PulseDot"
-                                 Width="6" Height="6"
-                                 Fill="{ThemeResource AccentFillColorDefaultBrush}"
-                                 RenderTransformOrigin="0.5,0.5">
-                            <Ellipse.RenderTransform>
-                                <ScaleTransform x:Name="DotTransform" ScaleX="1" ScaleY="1" />
-                            </Ellipse.RenderTransform>
-                        </Ellipse>
-                        <TextBlock x:Name="TrackingStatusText"
-                                   Text="{Binding TrackingStatusText}"
-                                   VerticalAlignment="Center"
-                                   Style="{ThemeResource CaptionTextBlockStyle}"/>
-                    </StackPanel>
-                </Button>
-            </StackPanel>
+            <Button x:Name="TrackingStatusButton"
+                    Grid.Column="2"
+                    HorizontalAlignment="Right"
+                    Padding="12,4"
+                    MinHeight="32"
+                    Click="TrackingStatusButton_Click"
+                    AutomationProperties.Name="{Binding TrackingStatusText}"
+                    AutomationProperties.LiveSetting="Polite"
+                    VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Ellipse x:Name="PulseDot"
+                             Width="6" Height="6"
+                             Fill="{ThemeResource AccentFillColorDefaultBrush}"/>
+                    <TextBlock x:Name="TrackingStatusText"
+                               Text="{Binding TrackingStatusText}"
+                               VerticalAlignment="Center"
+                               Style="{ThemeResource CaptionTextBlockStyle}"/>
+                </StackPanel>
+            </Button>
         </Grid>
 
-        <!-- SCROLLABLE CONTENT AREA -->
         <StackPanel x:Name="HistoryStatusPanel" Grid.Row="3" Spacing="8"
                     Margin="16,24" VerticalAlignment="Top" Visibility="Collapsed">
             <ProgressRing x:Name="LoadingIndicator" Width="24" Height="24"
@@ -132,67 +82,47 @@
             <TextBlock x:Name="HistoryStatus" TextWrapping="Wrap" TextAlignment="Center"
                        AutomationProperties.LiveSetting="Polite"/>
         </StackPanel>
+
         <ScrollViewer x:Name="HistoryDashboard" Grid.Row="3"
                       VerticalScrollBarVisibility="Auto"
                       VerticalScrollMode="Enabled"
                       HorizontalScrollBarVisibility="Disabled"
                       HorizontalScrollMode="Disabled"
                       ZoomMode="Disabled">
-            <Grid Margin="0,0,0,20">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="8"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="8"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="8"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="8"/>
-                    <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                
-                <!-- Chart Section -->
-                <Grid Grid.Row="0" 
-                      Grid.RowSpan="1"
-                      Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+            <StackPanel Spacing="8" Margin="0,0,0,20">
+                <Grid Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                       BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                       BorderThickness="1"
-                      CornerRadius="8"
-                      Margin="0,0,0,0">
+                      CornerRadius="8">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    
-                    <!-- Chart Header with Toggle Options -->
-                    <Grid Grid.Row="0" Margin="16,12,16,12">
+
+                    <Grid Margin="16,12">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        
-                        <StackPanel Orientation="Horizontal" 
-                                   Grid.Column="0"
-                                   VerticalAlignment="Center"
-                                   Spacing="8">
-                            <TextBlock x:Name="ChartTitleLabel" 
-                                      Text="Usage Time:"
-                                      Style="{ThemeResource BodyTextBlockStyle}"
-                                      FontSize="14"
-                                      Opacity="0.8"
-                                      VerticalAlignment="Center"/>
-                            <TextBlock x:Name="ChartTimeValue" 
-                                      Text="0h 0m 0s"
-                                      Style="{ThemeResource CaptionTextBlockStyle}"
-                                      FontSize="12"
-                                      Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                      VerticalAlignment="Center"/>
+
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+                            <TextBlock x:Name="ChartTitleLabel"
+                                       Text="Usage Time:"
+                                       Style="{ThemeResource BodyTextBlockStyle}"
+                                       FontSize="14"
+                                       Opacity="0.8"
+                                       VerticalAlignment="Center"/>
+                            <TextBlock x:Name="ChartTimeValue"
+                                       Text="0h 0m 0s"
+                                       Style="{ThemeResource CaptionTextBlockStyle}"
+                                       FontSize="12"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       VerticalAlignment="Center"/>
                         </StackPanel>
 
-                        <!-- View Toggle Buttons (similar to screenshot) -->
-                        <StackPanel x:Name="ViewModePanel" 
-                                    Orientation="Horizontal" 
+                        <StackPanel x:Name="ViewModePanel"
                                     Grid.Column="1"
+                                    Orientation="Horizontal"
                                     CornerRadius="4"
                                     Background="{ThemeResource CardBackgroundFillColorSecondaryBrush}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
@@ -200,216 +130,194 @@
                                     Padding="4"
                                     Visibility="Collapsed">
                             <TextBlock x:Name="ViewModeLabel"
-                                      Text="{Binding ChartViewModeLabel}" 
-                                      Padding="12,4"
-                                      VerticalAlignment="Center"/>
+                                       Text="Hourly View"
+                                       Padding="12,4"
+                                       VerticalAlignment="Center"/>
                         </StackPanel>
                     </Grid>
-                    
-                    <!-- LiveCharts Control -->
+
                     <helpers:HourlyChartHost Grid.Row="1">
                         <lvc:CartesianChart
                             x:Name="UsageChartLive"
                             Height="160"
-                            Loaded="Chart_Loaded" Unloaded="Chart_Unloaded"
+                            Loaded="Chart_Loaded"
+                            Unloaded="Chart_Unloaded"
                             TooltipPosition="Top"/>
                     </helpers:HourlyChartHost>
                 </Grid>
-                
-                <!-- Summary Section -->
-                <Grid Grid.Row="2" 
-                      Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+
+                <Grid Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                       BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                       BorderThickness="1"
-                      CornerRadius="8"
-                      Margin="0,0,0,0">
+                      CornerRadius="8">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
-                    
-                    <!-- Summary Title - Separated header like in screenshot -->
-                    <Grid Grid.Row="0" 
-                          Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+
+                    <Grid Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                           BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                           BorderThickness="0,0,0,1"
                           Padding="20,12">
-                        <TextBlock x:Name="SummaryTitle" 
-                                  Text="Daily Screen Time Summary" 
-                                  Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                  VerticalAlignment="Center"/>
+                        <TextBlock x:Name="SummaryTitle"
+                                   Text="Daily Screen Time Summary"
+                                   Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                   VerticalAlignment="Center"/>
                     </Grid>
-                    
-                    <!-- Summary Content -->
-                    <Grid Grid.Row="1" Padding="20,16">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="12"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="12"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="12"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="12"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
-                        
-                        <!-- Date Display (moved from header) -->
-                        <TextBlock Grid.Row="0"
-                                   x:Name="DateDisplay"
+
+                    <StackPanel Grid.Row="1" Padding="20,16" Spacing="12">
+                        <TextBlock x:Name="DateDisplay"
                                    Style="{ThemeResource CaptionTextBlockStyle}"
                                    VerticalAlignment="Center"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                        
-                        <!-- Total Screen Time -->
-                        <Grid Grid.Row="2">
+
+                        <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="100"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Total:" 
-                                      Style="{ThemeResource BodyTextBlockStyle}"
-                                      VerticalAlignment="Center"
-                                      Grid.Column="0"/>
-                            <TextBlock x:Name="TotalScreenTime" 
-                                      Text="0h 0m" 
-                                      Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                      Foreground="{ThemeResource AccentFillColorDefaultBrush}"
-                                      VerticalAlignment="Center"
-                                      Grid.Column="1"/>
+                            <TextBlock Text="Total:" Style="{ThemeResource BodyTextBlockStyle}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TotalScreenTime"
+                                       Grid.Column="1"
+                                       Text="0h 0m"
+                                       Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                       Foreground="{ThemeResource AccentFillColorDefaultBrush}"
+                                       VerticalAlignment="Center"/>
                         </Grid>
-                        
-                        <!-- Most Used App -->
-                        <Grid Grid.Row="4">
+
+                        <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="100"/>
                                 <ColumnDefinition Width="Auto"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Most Used:" 
-                                      Style="{ThemeResource BodyTextBlockStyle}"
-                                      VerticalAlignment="Center"
-                                      Grid.Column="0"/>
+                            <TextBlock Text="Most Used:" Style="{ThemeResource BodyTextBlockStyle}" VerticalAlignment="Center"/>
                             <Grid Grid.Column="1" Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,8,0">
                                 <FontIcon x:Name="MostUsedPlaceholderIcon"
                                           Glyph="&#xE700;"
                                           FontSize="16"
                                           HorizontalAlignment="Center"
                                           VerticalAlignment="Center"/>
-                                <Image x:Name="MostUsedAppIcon" Source="{Binding AppIcon}"
-                                       Width="20" Height="20" Stretch="Uniform"/>
+                                <Image x:Name="MostUsedAppIcon"
+                                       Source="{Binding AppIcon}"
+                                       Width="20" Height="20"
+                                       Stretch="Uniform"/>
                             </Grid>
-                            <TextBlock x:Name="MostUsedApp" Grid.Column="2"
+                            <TextBlock x:Name="MostUsedApp"
+                                       Grid.Column="2"
                                        Text="None"
                                        TextWrapping="NoWrap"
                                        TextTrimming="CharacterEllipsis"
                                        ToolTipService.ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                                        Style="{ThemeResource BodyStrongTextBlockStyle}"
                                        VerticalAlignment="Center"/>
-                            <TextBlock x:Name="MostUsedAppTime" Grid.Column="3"
+                            <TextBlock x:Name="MostUsedAppTime"
+                                       Grid.Column="3"
                                        Text="0h 0m"
                                        Margin="8,0,0,0"
                                        Style="{ThemeResource BodyTextBlockStyle}"
                                        VerticalAlignment="Center"/>
                         </Grid>
-                        
-                        <!-- Idle/Away Time -->
-                        <Grid Grid.Row="6" x:Name="IdleRow" Visibility="Collapsed">
+
+                        <Grid x:Name="IdleRow" Visibility="Collapsed">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="100"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Idle:" Style="{ThemeResource BodyTextBlockStyle}" VerticalAlignment="Center" Grid.Column="0"/>
-                            <TextBlock x:Name="IdleTimeValue" Text="0h 0m" Style="{ThemeResource BodyStrongTextBlockStyle}" VerticalAlignment="Center" Grid.Column="1"/>
+                            <TextBlock Text="Idle:" Style="{ThemeResource BodyTextBlockStyle}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="IdleTimeValue"
+                                       Grid.Column="1"
+                                       Text="0h 0m"
+                                       Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                       VerticalAlignment="Center"/>
                         </Grid>
-                        
-                        <!-- Daily Average (for weekly/monthly views) -->
-                        <Grid Grid.Row="8"
-                              x:Name="AveragePanel"
-                              Visibility="Collapsed">
+
+                        <Grid x:Name="AveragePanel" Visibility="Collapsed">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="100"/>
                                 <ColumnDefinition Width="*"/>
                             </Grid.ColumnDefinitions>
-                            <TextBlock Text="Daily Average:" 
-                                      Style="{ThemeResource BodyTextBlockStyle}"
-                                      VerticalAlignment="Center"
-                                      Grid.Column="0"/>
-                            <TextBlock x:Name="DailyAverage" 
-                                      Text="0h 0m" 
-                                      Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                      VerticalAlignment="Center"
-                                      Grid.Column="1"/>
+                            <TextBlock Text="Daily Average:" Style="{ThemeResource BodyTextBlockStyle}" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="DailyAverage"
+                                       Grid.Column="1"
+                                       Text="0h 0m"
+                                       Style="{ThemeResource BodyStrongTextBlockStyle}"
+                                       VerticalAlignment="Center"/>
                         </Grid>
-                    </Grid>
+                    </StackPanel>
                 </Grid>
-                
-                <!-- App List -->
-                <ListView x:Name="UsageListView" 
+
+                <ListView x:Name="UsageListView"
                           ItemsSource="{x:Bind _viewModel.ListedRecords, Mode=OneWay}"
-                          Grid.Row="4"
                           Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                           BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                           BorderThickness="1"
                           CornerRadius="8"
                           MaxHeight="300">
-                <ListView.ItemContainerStyle>
-                    <Style TargetType="ListViewItem">
-                        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
-                        <Setter Property="Padding" Value="0"/>
-                    </Style>
-                </ListView.ItemContainerStyle>
-                <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="models:AppUsageRecord">
-                        <Grid Margin="12,6">
+                    <ListView.ItemContainerStyle>
+                        <Style TargetType="ListViewItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="Padding" Value="0"/>
+                        </Style>
+                    </ListView.ItemContainerStyle>
+                    <ListView.ItemTemplate>
+                        <DataTemplate x:DataType="models:AppUsageRecord">
+                            <Grid Margin="12,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="24"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="100"/>
+                                </Grid.ColumnDefinitions>
+                                <Image Source="{x:Bind AppIcon, Mode=OneWay}" Width="24" Height="24"/>
+                                <TextBlock Text="{x:Bind DisplayName}"
+                                           ToolTipService.ToolTip="{x:Bind DisplayName}"
+                                           Grid.Column="2"
+                                           Margin="0,0,12,0"
+                                           TextTrimming="CharacterEllipsis"
+                                           HorizontalAlignment="Left"/>
+                                <TextBlock Text="{x:Bind FormattedDuration, Mode=OneWay}"
+                                           Grid.Column="3"
+                                           HorizontalAlignment="Left"/>
+                            </Grid>
+                        </DataTemplate>
+                    </ListView.ItemTemplate>
+                    <ListView.Footer>
+                        <TextBlock x:Name="EmptyHistoryText"
+                                   Margin="12,6,12,12"
+                                   Text="No applications to list."
+                                   Visibility="{x:Bind EmptyListVisibility(_viewModel.ListedRecords.Count), Mode=OneWay}"/>
+                    </ListView.Footer>
+                    <ListView.Header>
+                        <Grid Margin="12,12,12,6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="24"/>
                                 <ColumnDefinition Width="12"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="100"/>
                             </Grid.ColumnDefinitions>
-                            
-                            <!-- Icon -->
-                            <Grid Grid.Column="0" Width="24" Height="24">
-                                    <Image Source="{x:Bind AppIcon, Mode=OneWay}"
-                                           Width="24" Height="24"/>
-                            </Grid>
-                            
-                                <TextBlock Text="{x:Bind DisplayName}" ToolTipService.ToolTip="{x:Bind DisplayName}" Grid.Column="2" Margin="0,0,12,0" TextTrimming="CharacterEllipsis" HorizontalAlignment="Left"/>
-                                <TextBlock Text="{x:Bind FormattedDuration, Mode=OneWay}" Grid.Column="3" HorizontalAlignment="Left"/>
+                            <ComboBox x:Name="RangeListMode"
+                                      Grid.ColumnSpan="4"
+                                      Margin="0,0,0,6"
+                                      HorizontalAlignment="Right"
+                                      AutomationProperties.Name="Application list view"
+                                      Visibility="Collapsed"
+                                      SelectedIndex="0"
+                                      SelectionChanged="RangeListMode_SelectionChanged">
+                                <ComboBoxItem Content="Time by app"/>
+                                <ComboBoxItem Content="Individual visits"/>
+                            </ComboBox>
+                            <TextBlock Text="Application" Grid.Row="1" Grid.Column="2" Style="{ThemeResource BodyStrongTextBlockStyle}" HorizontalAlignment="Left"/>
+                            <TextBlock Text="Duration" Grid.Row="1" Grid.Column="3" Style="{ThemeResource BodyStrongTextBlockStyle}" HorizontalAlignment="Left"/>
                         </Grid>
-                    </DataTemplate>
-                </ListView.ItemTemplate>
-                <ListView.Footer>
-                    <TextBlock x:Name="EmptyHistoryText" Margin="12,6,12,12"
-                               Text="No applications to list."
-                               Visibility="{x:Bind EmptyListVisibility(_viewModel.ListedRecords.Count), Mode=OneWay}"/>
-                </ListView.Footer>
-                <ListView.Header>
-                    <Grid Margin="12,12,12,6">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                        </Grid.RowDefinitions>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="24"/>
-                            <ColumnDefinition Width="12"/>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="100"/>
-                        </Grid.ColumnDefinitions>
-                        <ComboBox x:Name="RangeListMode" Grid.ColumnSpan="4" Margin="0,0,0,6" HorizontalAlignment="Right"
-                                  AutomationProperties.Name="Application list view" Visibility="Collapsed"
-                                  SelectedIndex="0" SelectionChanged="RangeListMode_SelectionChanged">
-                            <ComboBoxItem Content="Time by app"/>
-                            <ComboBoxItem Content="Individual visits"/>
-                        </ComboBox>
-                        <TextBlock Text="Application" Grid.Row="1" Grid.Column="2" Style="{ThemeResource BodyStrongTextBlockStyle}" HorizontalAlignment="Left"/>
-                        <TextBlock Text="Duration" Grid.Row="1" Grid.Column="3" Style="{ThemeResource BodyStrongTextBlockStyle}" HorizontalAlignment="Left"/>
-                    </Grid>
-                </ListView.Header>
-            </ListView>
-            </Grid>
+                    </ListView.Header>
+                </ListView>
+            </StackPanel>
         </ScrollViewer>
     </Grid>
 </Window>

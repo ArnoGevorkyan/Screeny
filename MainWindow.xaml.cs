@@ -1,682 +1,664 @@
+using System.Runtime.InteropServices;
+using LiveChartsCore;
+using LiveChartsCore.SkiaSharpView;
+using Microsoft.UI;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Controls.Primitives;
-using Microsoft.UI.Windowing;
-using Microsoft.UI.Xaml.Media;
-using WinRT.Interop;
-using System.Collections.ObjectModel;
-using ScreenTimeTracker.Services;
-using ScreenTimeTracker.Models;
-using System.Runtime.InteropServices;
-using System.Linq;
-using System.Collections.Generic;
-using Microsoft.UI; // Add this for Win32Interop
 using ScreenTimeTracker.Helpers;
-using Microsoft.UI.Dispatching;
-using System.Diagnostics; // Add for Debug.WriteLine
-using System.ComponentModel;
+using ScreenTimeTracker.Models;
+using ScreenTimeTracker.Services;
+using Windows.Graphics;
+using WinRT.Interop;
 
-namespace ScreenTimeTracker
+namespace ScreenTimeTracker;
+
+public sealed partial class MainWindow : Window, IDisposable
 {
-    /// <summary>
-    /// Interaction logic for MainWindow.xaml
-    /// </summary>
-    public sealed partial class MainWindow : Window, IDisposable
+    private const int WM_ENDSESSION = 0x0016;
+    private const int WM_GETMINMAXINFO = 0x0024;
+    private const int WM_POWERBROADCAST = 0x0218;
+    private const int PBT_APMSUSPEND = 0x0004;
+    private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+    private const int PBT_POWERSETTINGCHANGE = 0x8013;
+    private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
+    private const int GWLP_WNDPROC = -4;
+
+    private static readonly Guid GuidConsoleDisplayState = new(0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
+    private static readonly Guid GuidSystemAwayMode = new(0x98a7f580, 0x01f7, 0x48aa, 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct POWERBROADCAST_SETTING
     {
-        private readonly WindowTrackingService _trackingService;
-        private readonly DatabaseService? _databaseService;
-        private readonly UsageSliceWriter _sliceWriter;
-        private ObservableCollection<AppUsageRecord> _usageRecords;
-        private bool _disposed;
-        private bool _exitCommitted;
-        private bool _startupInitialized = false;
-        
-        // Static constructor to configure LiveCharts
-        static MainWindow()
+        public Guid PowerSetting;
+        public uint DataLength;
+        public byte Data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MINMAXINFO
+    {
+        public Win32Interop.POINT ptReserved;
+        public Win32Interop.POINT ptMaxSize;
+        public Win32Interop.POINT ptMaxPosition;
+        public Win32Interop.POINT ptMinTrackSize;
+        public Win32Interop.POINT ptMaxTrackSize;
+    }
+
+    private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true, EntryPoint = "RegisterPowerSettingNotification", CharSet = CharSet.Unicode)]
+    private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
+
+    [DllImport("user32.dll", SetLastError = true, EntryPoint = "UnregisterPowerSettingNotification", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", CharSet = CharSet.Auto)]
+    private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetDpiForWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [Flags]
+    private enum TrackingPauseReason
+    {
+        None = 0,
+        DisplayOff = 1,
+        AwayMode = 2,
+        Suspended = 4,
+        Resetting = 8,
+        Exiting = 16,
+        SessionEnding = 32
+    }
+
+    private readonly MainViewModel _viewModel = new();
+    private readonly WindowTrackingService _trackingService;
+    private readonly DatabaseService _databaseService;
+    private readonly UsageSliceWriter _sliceWriter;
+    private readonly DatePickerPopup _datePickerPopup;
+    private readonly DispatcherTimer _updateTimer;
+    private readonly IntPtr _hWnd;
+
+    private TrayIconHelper? _trayIconHelper;
+    private WndProcDelegate? _newWndProcDelegate;
+    private IntPtr _oldWndProc;
+    private IntPtr _hConsoleDisplayState;
+    private IntPtr _hSystemAwayMode;
+
+    private bool _disposed;
+    private bool _exitCommitted;
+    private bool _startupInitialized;
+    private bool _trackingRequested;
+    private TrackingPauseReason _trackingPauseReasons;
+    private bool _isChartDirty;
+    private bool _isReloading;
+    private bool _resetInProgress;
+    private int _tickCount;
+    private int _autoSaveCycleCount;
+
+    static MainWindow()
+    {
+        LiveCharts.Configure(config => config.AddSkiaSharp().AddDefaultMappers());
+    }
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        if (Content is FrameworkElement root)
         {
-            // Configure global LiveCharts settings
-            Helpers.TimeUtil.ConfigureCharts();
-        }
-
-        // Replace the old popup fields with a DatePickerPopup instance
-        private DatePickerPopup? _datePickerPopup;
-
-        // Add WindowControlHelper field
-        private readonly WindowControlHelper _windowHelper;
-        
-        // Counter for auto-save cycles to run database maintenance periodically
-        private int _autoSaveCycleCount = 0;
-        
-        private AppWindow _appWindow; // Field to hold the AppWindow
-
-        // P/Invoke constants and structures for power notifications
-        private const int WM_ENDSESSION = 0x0016;
-        private const int WM_POWERBROADCAST = 0x0218;
-        private const int PBT_APMSUSPEND = 0x0004;
-        private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
-        private const int PBT_POWERSETTINGCHANGE = 0x8013;
-        private const int DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
-
-        // GUID_CONSOLE_DISPLAY_STATE = {6FE69556-704A-47A0-8F24-C28D936FDA47}
-        private static readonly Guid GuidConsoleDisplayState = new Guid(0x6fe69556, 0x704a, 0x47a0, 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47);
-        // GUID_SYSTEM_AWAYMODE = {98A7F580-01F7-48AA-9C0F-44352C29E5C0}
-        private static readonly Guid GuidSystemAwayMode = new Guid(0x98a7f580, 0x01f7, 0x48aa, 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0);
-
-        [StructLayout(LayoutKind.Sequential, Pack = 4)]
-        private struct POWERBROADCAST_SETTING
-        {
-            public Guid PowerSetting;
-            public uint DataLength;
-            // Followed by DataLength bytes of data
-            // For the settings we are interested in, Data is typically a single byte or DWORD (uint)
-            public byte Data; // Simplified for single byte data (like display state)
-        }
-
-        [DllImport("User32.dll", SetLastError = true, EntryPoint = "RegisterPowerSettingNotification", CharSet = CharSet.Unicode)]
-        private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid PowerSettingGuid, int Flags);
-
-        [DllImport("User32.dll", SetLastError = true, EntryPoint = "UnregisterPowerSettingNotification", CharSet = CharSet.Unicode)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool UnregisterPowerSettingNotification(IntPtr handle); 
-
-        // P/Invoke for window subclassing
-        private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        private static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
-
-        // Add Win32 DPI helper – returns the DPI for the window (96 = 100 %)
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern uint GetDpiForWindow(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        private static extern bool SetForegroundWindow(IntPtr hWnd);
-
-        private const int GWLP_WNDPROC = -4;
-
-        // Fields for power notification handles
-        private IntPtr _hConsoleDisplayState = IntPtr.Zero; 
-        private IntPtr _hSystemAwayMode = IntPtr.Zero;
-
-        // Fields for window subclassing
-        private IntPtr _hWnd = IntPtr.Zero;
-        private WndProcDelegate? _newWndProcDelegate = null; // Keep delegate alive
-        private IntPtr _oldWndProc = IntPtr.Zero;
-
-        private TrayIconHelper? _trayIconHelper; // Add field for TrayIconHelper
-
-        // Initialised inline so property wrappers above can work immediately
-        private readonly MainViewModel _viewModel = new MainViewModel();
-
-
-
-
-        // Direct ViewModel access - no property wrappers needed
-
-        private DispatcherTimer _updateTimer;
-        private bool _isChartDirty = false; // set by events; consumed by unified timer
-        private bool _isReloading = false;  // true while usage records are being regenerated
-        private int _tickCount = 0; // unified tick counter for all periodic tasks
-        private bool _resetInProgress;
-
-        public MainWindow()
-        {
-            _disposed = false;
-            
-            // Ensure today's date is valid
-            DateTime todayDate = DateTime.Today;
-            
-            // Use today's date
-            _viewModel.SelectedDate = todayDate;
-            
-            InitializeComponent();
-
-            // After InitializeComponent, set DataContext
-            if (Content is FrameworkElement fe)
-            {
-                fe.DataContext = _viewModel;
-            }
-
-            // Alias local collection to ViewModel collection
-            _usageRecords = _viewModel.Records;
-
-            // Get window handle AFTER InitializeComponent
-            _hWnd = WindowNative.GetWindowHandle(this);
-            if (_hWnd == IntPtr.Zero)
-            {
-                 Debug.WriteLine("CRITICAL ERROR: Could not get window handle in constructor.");
-                 // Cannot proceed with power notifications or subclassing without HWND
-            }
-
-            // Initialize the WindowControlHelper
-            _windowHelper = new WindowControlHelper(this);
-
-            // Initialize services
-            _databaseService = new DatabaseService();
-            _sliceWriter = new UsageSliceWriter(_databaseService, ReportPersistenceHealth);
-            if (!_databaseService.IsDatabaseInitialized())
-            {
-                _viewModel.PersistenceHealth = _databaseService.HasDamagedHistory
-                    ? PersistenceHealthStatus.DamagedHistory : PersistenceHealthStatus.FatalIssue;
-            }
-            _trackingService = new WindowTrackingService();
-
-            // Set up tracking service events
-            _trackingService.UsageRecordUpdated += TrackingService_UsageRecordUpdated;
-            _trackingService.UsageSliceFinalized += TrackingService_UsageSliceFinalized;
-            
-
-
-            // In WinUI 3, use a loaded handler directly in the constructor
-            FrameworkElement root = (FrameworkElement)Content;
+            root.DataContext = _viewModel;
             root.Loaded += MainWindow_Loaded;
-            
-            System.Diagnostics.Debug.WriteLine("MainWindow constructor completed");
-
-            // Initialize the date picker popup
-            _datePickerPopup = new DatePickerPopup(this);
-            _datePickerPopup.SingleDateSelected += DatePickerPopup_SingleDateSelected;
-            _datePickerPopup.DateRangeSelected += DatePickerPopup_DateRangeSelected;
-
-            // Get the AppWindow and subscribe to Closing event
-            _appWindow = GetAppWindowForCurrentWindow();
-            _appWindow.Closing += AppWindow_Closing;
-
-            // Indicator visuals are data-bound; no imperative call needed
-
-            // ViewModel is already kept in sync via property wrappers.
-
-            // Initialize single unified timer
-            _updateTimer = new DispatcherTimer();
-            _updateTimer.Interval = TimeSpan.FromSeconds(1);
-            _updateTimer.Tick += UpdateTimer_Tick;
-
-            // Hook ViewModel command events
-            _viewModel.OnStartTrackingRequested    += (_, __) => SetTrackingRequested(true);
-            _viewModel.OnStopTrackingRequested     += (_, __) => SetTrackingRequested(false);
-            _viewModel.OnToggleTrackingRequested   += (_, __) => SetTrackingRequested(!_trackingRequested);
-            _viewModel.OnPickDateRequested         += (_, __) =>
-            {
-                _datePickerPopup?.ShowDatePicker(DatePickerButton, _viewModel.SelectedDate, _viewModel.SelectedEndDate, _viewModel.IsDateRangeSelected);
-            };
-
         }
 
-        private void SubclassWindow()
+        _hWnd = WindowNative.GetWindowHandle(this);
+
+        _databaseService = new DatabaseService();
+        _sliceWriter = new UsageSliceWriter(_databaseService, ReportPersistenceHealth);
+        if (!_databaseService.IsDatabaseInitialized())
         {
-            if (_hWnd == IntPtr.Zero)
+            _viewModel.PersistenceHealth = _databaseService.HasDamagedHistory
+                ? PersistenceHealthStatus.DamagedHistory
+                : PersistenceHealthStatus.FatalIssue;
+        }
+
+        _trackingService = new WindowTrackingService();
+        _trackingService.UsageRecordUpdated += TrackingService_UsageRecordUpdated;
+        _trackingService.UsageSliceFinalized += TrackingService_UsageSliceFinalized;
+
+        _datePickerPopup = new DatePickerPopup(this);
+        _datePickerPopup.SingleDateSelected += DatePickerPopup_SingleDateSelected;
+        _datePickerPopup.DateRangeSelected += DatePickerPopup_DateRangeSelected;
+
+        AppWindow.Closing += AppWindow_Closing;
+
+        _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _updateTimer.Tick += UpdateTimer_Tick;
+    }
+
+    private void DatePickerButton_Click(object sender, RoutedEventArgs e) =>
+        _datePickerPopup.ShowDatePicker(DatePickerButton, _viewModel.SelectedDate, _viewModel.SelectedEndDate, _viewModel.IsDateRangeSelected);
+
+    private void TrackingStatusButton_Click(object sender, RoutedEventArgs e) =>
+        SetTrackingRequested(!_trackingRequested);
+
+    private void SubclassWindow()
+    {
+        if (_hWnd == IntPtr.Zero) return;
+
+        _newWndProcDelegate = NewWindowProc;
+        _oldWndProc = SetWindowLongPtr(_hWnd, GWLP_WNDPROC, Marshal.GetFunctionPointerForDelegate(_newWndProcDelegate));
+        if (_oldWndProc == IntPtr.Zero)
+            _newWndProcDelegate = null;
+    }
+
+    private void RestoreWindowProc()
+    {
+        if (_hWnd == IntPtr.Zero || _oldWndProc == IntPtr.Zero) return;
+        SetWindowLongPtr(_hWnd, GWLP_WNDPROC, _oldWndProc);
+        _oldWndProc = IntPtr.Zero;
+        _newWndProcDelegate = null;
+    }
+
+    private IntPtr NewWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        const double MinWidthDip = 600;
+        const double MinHeightDip = 450;
+
+        try
+        {
+            if (msg == WM_ENDSESSION && wParam != IntPtr.Zero && !_disposed &&
+                (_trackingPauseReasons & TrackingPauseReason.SessionEnding) == 0)
             {
-                Debug.WriteLine("Cannot subclass window: HWND is zero.");
-                return;
+                _trackingPauseReasons |= TrackingPauseReason.SessionEnding;
+                _trackingService.StopTracking();
+                _updateTimer.Stop();
+                _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
             }
-            
-            // Ensure the delegate is kept alive
-            _newWndProcDelegate = new WndProcDelegate(NewWindowProc);
-            IntPtr newWndProcPtr = Marshal.GetFunctionPointerForDelegate(_newWndProcDelegate);
 
-            // Set the new window procedure
-             _oldWndProc = SetWindowLongPtr(_hWnd, GWLP_WNDPROC, newWndProcPtr);
-            if (_oldWndProc == IntPtr.Zero)
+            _trayIconHelper?.HandleWindowMessage(msg, wParam, lParam);
+
+            if (msg == WM_POWERBROADCAST)
             {
-                 int error = Marshal.GetLastWin32Error();
-                 Debug.WriteLine($"Failed to subclass window procedure. Error code: {error}");
-                 _newWndProcDelegate = null; // Clear delegate if failed
+                switch (wParam.ToInt32())
+                {
+                    case PBT_POWERSETTINGCHANGE:
+                        var setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(lParam);
+                        if (setting.Data is 0 or 1)
+                        {
+                            if (setting.PowerSetting == GuidConsoleDisplayState)
+                                SetTrackingPauseReason(TrackingPauseReason.DisplayOff, setting.Data == 0);
+                            else if (setting.PowerSetting == GuidSystemAwayMode)
+                                SetTrackingPauseReason(TrackingPauseReason.AwayMode, setting.Data == 1);
+                        }
+                        break;
+                    case PBT_APMSUSPEND:
+                        SetTrackingPauseReason(TrackingPauseReason.Suspended, true);
+                        break;
+                    case PBT_APMRESUMEAUTOMATIC:
+                        SetTrackingPauseReason(TrackingPauseReason.Suspended, false);
+                        break;
+                }
             }
-             else
-             {
-                 Debug.WriteLine("Successfully subclassed window procedure.");
-             }
+
+            if (msg == WM_GETMINMAXINFO)
+            {
+                var mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
+                uint dpi = GetDpiForWindow(hWnd);
+                double scale = dpi <= 0 ? 1.0 : dpi / 96.0;
+                mmi.ptMinTrackSize.X = Math.Max(mmi.ptMinTrackSize.X, (int)Math.Round(MinWidthDip * scale));
+                mmi.ptMinTrackSize.Y = Math.Max(mmi.ptMinTrackSize.Y, (int)Math.Round(MinHeightDip * scale));
+                Marshal.StructureToPtr(mmi, lParam, true);
+                return IntPtr.Zero;
+            }
+        }
+        catch (Exception ex)
+        {
+            App.LogException($"Handling window message 0x{msg:X} failed", ex);
         }
 
-        private void RestoreWindowProc()
+        return CallWindowProc(_oldWndProc, hWnd, msg, wParam, lParam);
+    }
+
+    private void SetUpWindow()
+    {
+        try
         {
-             if (_hWnd != IntPtr.Zero && _oldWndProc != IntPtr.Zero)
-             {
-                 SetWindowLongPtr(_hWnd, GWLP_WNDPROC, _oldWndProc);
-                 _oldWndProc = IntPtr.Zero;
-                 _newWndProcDelegate = null; // Allow delegate to be garbage collected
-                 Debug.WriteLine("Restored original window procedure.");
-             }
+            AppWindow.Title = "Screeny";
+            AppWindow.TitleBar.ExtendsContentIntoTitleBar = true;
+            AppWindow.TitleBar.PreferredTheme = TitleBarTheme.UseDefaultAppMode;
+            AppWindow.TitleBar.ButtonBackgroundColor = Colors.Transparent;
+            AppWindow.TitleBar.ButtonInactiveBackgroundColor = Colors.Transparent;
+
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "screeny icon.ico");
+            if (File.Exists(iconPath))
+                AppWindow.SetIcon(iconPath);
+
+            if (AppWindow.Presenter is OverlappedPresenter presenter)
+            {
+                presenter.IsResizable = true;
+                presenter.IsMaximizable = true;
+                presenter.IsMinimizable = true;
+            }
+
+            var scale = Content?.XamlRoot?.RasterizationScale ?? 1.0;
+            AppWindow.Resize(new SizeInt32 { Width = (int)(1000 * scale), Height = (int)(600 * scale) });
+        }
+        catch (Exception ex)
+        {
+            App.LogException("Window setup failed", ex);
+        }
+    }
+
+    private void RegisterPowerNotifications()
+    {
+        if (_hWnd == IntPtr.Zero)
+        {
+            App.WriteToLog("Power notification registration failed: no window handle.");
+            return;
         }
 
-        // The new window procedure
-        private IntPtr NewWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        _hConsoleDisplayState = RegisterPowerNotification(GuidConsoleDisplayState, "display state");
+        _hSystemAwayMode = RegisterPowerNotification(GuidSystemAwayMode, "away mode");
+    }
+
+    private IntPtr RegisterPowerNotification(Guid setting, string name)
+    {
+        var handle = RegisterPowerSettingNotification(_hWnd, ref setting, DEVICE_NOTIFY_WINDOW_HANDLE);
+        if (handle == IntPtr.Zero)
+            App.WriteToLog($"Power notification registration failed for {name} (Win32 error {Marshal.GetLastWin32Error()}).");
+        return handle;
+    }
+
+    private static void UnregisterPowerNotification(ref IntPtr handle, string name)
+    {
+        if (handle == IntPtr.Zero) return;
+        if (!UnregisterPowerSettingNotification(handle))
+            App.WriteToLog($"Power notification unregistration failed for {name} (Win32 error {Marshal.GetLastWin32Error()}).");
+        handle = IntPtr.Zero;
+    }
+
+    internal void EnsureStartupInitialized()
+    {
+        if (_startupInitialized) return;
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _startupInitialized = true;
+
+        if (_hWnd != IntPtr.Zero)
         {
-            const int WM_GETMINMAXINFO = 0x0024;
-            // Minimum window size expressed in logical units (device-independent pixels)
-            const double MIN_WIDTH_DIP  = 600; // ~600 DIP ≈ 8.3 in at 96 DPI
-            const double MIN_HEIGHT_DIP = 450; // ~450 DIP
+            SubclassWindow();
+            _trayIconHelper = new TrayIconHelper(_hWnd);
+            _trayIconHelper.ShowClicked += TrayIcon_ShowClicked;
+            _trayIconHelper.ExitClicked += TrayIcon_ExitClicked;
+            _trayIconHelper.ResetClicked += OnResetDataRequested;
+        }
+
+        SetUpWindow();
+        SetTitleBar(AppTitleBar);
+
+        _viewModel.SelectedDate = DateTime.Today;
+        UpdatePeriodCaptions();
+        RegisterPowerNotifications();
+
+        _trayIconHelper?.AddIcon(App.StartedFromWindowsStartup ? "Screeny - Running in background" : "Screeny");
+
+        SetTrackingRequested(true);
+        TrackingStatusButton.RegisterPropertyChangedCallback(AutomationProperties.NameProperty, (_, _) =>
+        {
+            if (_dashboardVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+                FrameworkElementAutomationPeer.CreatePeerForElement(TrackingStatusButton)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        });
+        AppWindow.Changed += AppWindow_Changed;
+        UpdateDashboardVisibility();
+    }
+
+    private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            EnsureStartupInitialized();
+        }
+        catch (ObjectDisposedException ex)
+        {
+            App.LogException("Loading the main window after disposal failed", ex);
+        }
+        catch (Exception ex)
+        {
+            App.LogException("Loading the main window failed", ex);
+            if (_disposed || Content?.XamlRoot is not { } xamlRoot) return;
 
             try
             {
-                if (msg == WM_ENDSESSION && wParam != IntPtr.Zero && !_disposed &&
-                    (_trackingPauseReasons & TrackingPauseReason.SessionEnding) == 0)
-                {
-                    _trackingPauseReasons |= TrackingPauseReason.SessionEnding;
-                    _trackingService.StopTracking();
-                    _updateTimer.Stop();
-                    _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
-                }
+                await ShowDialogAsync("Application Load Error",
+                    $"The application encountered a critical error during startup and may not function correctly.
 
-                _trayIconHelper?.HandleWindowMessage(msg, wParam, lParam);
-                if (msg == WM_POWERBROADCAST)
-                {
-                    switch (wParam.ToInt32())
-                    {
-                        case PBT_POWERSETTINGCHANGE:
-                            POWERBROADCAST_SETTING setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(lParam);
-                            HandlePowerSettingChange(setting.PowerSetting, setting.Data);
-                            break;
-                        case PBT_APMSUSPEND:
-                            SetTrackingPauseReason(TrackingPauseReason.Suspended, true);
-                            break;
-                        case PBT_APMRESUMEAUTOMATIC:
-                            SetTrackingPauseReason(TrackingPauseReason.Suspended, false);
-                            break;
-                    }
-                }
-
-                if (msg == WM_GETMINMAXINFO)
-                {
-                    MINMAXINFO mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
-
-                    // Convert the DIP minimums to physical pixels based on current DPI
-                    uint dpi = GetDpiForWindow(hWnd);
-                    double scale = dpi <= 0 ? 1.0 : dpi / 96.0; // 96 DPI = 100 %
-                    int minWidthPx  = (int)Math.Round(MIN_WIDTH_DIP  * scale);
-                    int minHeightPx = (int)Math.Round(MIN_HEIGHT_DIP * scale);
-
-                    if (mmi.ptMinTrackSize.x < minWidthPx)
-                        mmi.ptMinTrackSize.x = minWidthPx;
-                    if (mmi.ptMinTrackSize.y < minHeightPx)
-                        mmi.ptMinTrackSize.y = minHeightPx;
-                    Marshal.StructureToPtr(mmi, lParam, true);
-                    return IntPtr.Zero; // handled
-                }
+Details: {ex.Message}",
+                    xamlRoot: xamlRoot);
             }
-            catch (Exception ex)
+            catch (Exception dialogEx)
             {
-                App.LogException($"Handling window message 0x{msg:X} failed", ex);
-            }
-
-            // Call the original window procedure for all other messages
-            return CallWindowProc(_oldWndProc, hWnd, msg, wParam, lParam);
-        }
-
-        private void HandlePowerSettingChange(Guid settingGuid, byte data)
-        {
-            if (data is not (0 or 1)) return;
-
-            if (settingGuid == GuidConsoleDisplayState)
-            {
-                SetTrackingPauseReason(TrackingPauseReason.DisplayOff, data == 0);
-            }
-            else if (settingGuid == GuidSystemAwayMode)
-            {
-                SetTrackingPauseReason(TrackingPauseReason.AwayMode, data == 1);
+                App.LogException("Showing the application load error dialog failed", dialogEx);
             }
         }
+    }
 
-        private void ThrowIfDisposed()
+    private void SetTrackingRequested(bool requested)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _trackingRequested = requested;
+        ToolTipService.SetToolTip(TrackingStatusButton, requested ? "Pause tracking" : "Resume tracking");
+
+        try
         {
-            if (_disposed)
-            {
-                throw new ObjectDisposedException(nameof(MainWindow));
-            }
+            UpdateTrackingState();
+        }
+        catch (Exception ex) when (requested)
+        {
+            App.LogException("Starting tracking failed", ex);
+            if (!_disposed && Content?.XamlRoot is { } xamlRoot)
+                _ = ShowDialogAsync("Error", $"Failed to start tracking: {ex.Message}", xamlRoot: xamlRoot);
+        }
+    }
+
+    private void SetTrackingPauseReason(TrackingPauseReason reason, bool paused)
+    {
+        if (_disposed) return;
+        if (paused) _trackingPauseReasons |= reason;
+        else _trackingPauseReasons &= ~reason;
+        UpdateTrackingState();
+    }
+
+    private void UpdateTrackingState()
+    {
+        bool trackingBlocked = _trackingPauseReasons != TrackingPauseReason.None;
+        AutomationProperties.SetHelpText(TrackingStatusButton, (_trackingRequested, trackingBlocked) switch
+        {
+            (true, false) => "Pause tracking",
+            (false, false) => "Resume tracking",
+            (true, true) => "Cancel pending tracking resume",
+            (false, true) => "Resume tracking when available"
+        });
+
+        bool shouldTrack = _trackingRequested && !trackingBlocked;
+        if (shouldTrack == _trackingService.IsTracking) return;
+
+        try
+        {
+            if (shouldTrack) _trackingService.StartTracking();
+            else _trackingService.StopTracking(displayOff: (_trackingPauseReasons & TrackingPauseReason.DisplayOff) != 0);
+        }
+        finally
+        {
+            UpdateDashboardTimer();
+            _viewModel.IsTracking = _trackingService.IsTracking;
         }
 
-        internal void EnsureStartupInitialized()
+        if ((_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) != 0) return;
+
+        if (!_trackingService.IsTracking && CanRefreshHistory) CleanupSystemProcesses();
+        DoChartRefresh();
+    }
+
+    private async void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate) =>
+        await LoadSelectedUsageAsync(selectedDate.Date <= DateTime.Today ? selectedDate.Date : DateTime.Today, null);
+
+    private async void DatePickerPopup_DateRangeSelected(object? sender, (DateTime Start, DateTime End) dateRange)
+    {
+        var today = DateTime.Today;
+        var start = dateRange.Start.Date <= today ? dateRange.Start.Date : today;
+        var end = dateRange.End.Date <= today ? dateRange.End.Date : today;
+        if (start > end) start = end.AddDays(-1);
+        await LoadSelectedUsageAsync(start, end);
+    }
+
+    private async Task LoadSelectedUsageAsync(DateTime start, DateTime? end)
+    {
+        if (_disposed) return;
+
+        var revision = InvalidateUsageView();
+        try
         {
-            if (_startupInitialized)
-            {
-                System.Diagnostics.Debug.WriteLine("MainWindow startup initialization already completed; skipping.");
-                return;
-            }
+            ShowHistory(HistoryState.Loading);
+            _viewModel.SelectedDate = start;
+            _viewModel.SelectedEndDate = end;
+            RangeListMode.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            _viewModel.ShowAppTotals = end.HasValue && RangeListMode.SelectedIndex == 0;
+            _viewModel.RankedApps.Clear();
+            AveragePanel.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
 
-            ThrowIfDisposed();
-            _startupInitialized = true;
-
-            // Setup subclassing and tray icon here so hidden startup does not depend on Loaded firing.
-            if (_hWnd != IntPtr.Zero)
-            {
-                SubclassWindow();
-                _trayIconHelper = new TrayIconHelper(_hWnd);
-                Debug.WriteLine("TrayIconHelper initialized.");
-
-                _trayIconHelper.ShowClicked += TrayIcon_ShowClicked;
-                _trayIconHelper.ExitClicked += TrayIcon_ExitClicked;
-                _trayIconHelper.ResetClicked += OnResetDataRequested;
-            }
-            else
-            {
-                Debug.WriteLine("WARNING: Skipping SubclassWindow/TrayIcon init due to missing HWND.");
-            }
-
-            _windowHelper.SetUpWindow();
-
-            if (AppTitleBar != null)
-            {
-                this.SetTitleBar(AppTitleBar);
-                Debug.WriteLine("Set AppTitleBar as the custom title bar using Window.SetTitleBar.");
-            }
-            else
-            {
-                Debug.WriteLine("WARNING: Could not set custom title bar (AppTitleBar XAML element is null).");
-            }
-
-            _viewModel.SelectedDate = DateTime.Today;
-            _viewModel.CurrentTimePeriod = TimePeriod.Daily;
             UpdatePeriodCaptions();
 
-            CleanupSystemProcesses();
-
-            RegisterPowerNotifications();
-
-            string trayTooltip = App.StartedFromWindowsStartup ?
-                "Screeny - Running in background" :
-                "Screeny";
-            _trayIconHelper?.AddIcon(trayTooltip);
-
-            SetTrackingRequested(true);
-            TrackingStatusButton.RegisterPropertyChangedCallback(AutomationProperties.NameProperty, (_, _) =>
-            {
-                if (_dashboardVisible && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
-                    FrameworkElementAutomationPeer.CreatePeerForElement(TrackingStatusButton)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
-            });
-            _appWindow.Changed += AppWindow_Changed;
-            UpdateDashboardVisibility();
-
-            if (App.StartedFromWindowsStartup)
-            {
-                System.Diagnostics.Debug.WriteLine("MainWindow initialized - Started from Windows startup, running in background");
-            }
-            else
-            {
-                System.Diagnostics.Debug.WriteLine("MainWindow initialized - Normal startup");
-            }
+            await Task.Delay(50);
+            if (IsCurrentUsageView(revision) && IsDashboardVisible)
+                await LoadCurrentSelectionAsync(restoring: false);
         }
-
-        private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
+        catch (Exception ex)
         {
-            try
-            {
-                ThrowIfDisposed();
-                EnsureStartupInitialized();
-            }
-            catch (ObjectDisposedException ex)
-            {
-                App.LogException("Loading the main window after disposal failed", ex);
-            }
-            catch (Exception ex)
-            {
-                App.LogException("Loading the main window failed", ex);
-                if (_disposed || Content?.XamlRoot is not { } xamlRoot) return;
-
-                try
-                {
-                    await new ContentDialog
-                    {
-                        Title = "Application Load Error",
-                        Content = $"The application encountered a critical error during startup and may not function correctly.\n\nDetails: {ex.Message}",
-                        CloseButtonText = "OK",
-                        XamlRoot = xamlRoot
-                    }.ShowAsync();
-                }
-                catch (Exception dialogEx)
-                {
-                    App.LogException("Showing the application load error dialog failed", dialogEx);
-                }
-            }
+            App.LogException("Changing the selected usage period failed", ex);
+            if (IsCurrentUsageView(revision))
+                ShowHistory(HistoryState.Failed);
         }
+    }
 
-        // Event handlers for DatePickerPopup events
-        private async void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate)
+    internal void ShowFromRelaunch()
+    {
+        if (_disposed || _exitCommitted) return;
+
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+            presenter.Restore();
+
+        AppWindow.Show();
+        Activate();
+        SetForegroundWindow(_hWnd);
+        UpdateDashboardVisibility();
+    }
+
+    private void TrayIcon_ShowClicked(object? sender, EventArgs e)
+    {
+        DispatcherQueue?.TryEnqueue(() =>
         {
-            await LoadSelectedUsageAsync(selectedDate.Date <= DateTime.Today ? selectedDate.Date : DateTime.Today, null);
-        }
+            try { ShowFromRelaunch(); }
+            catch (Exception ex) { App.LogException("Showing the window from the tray failed", ex); }
+        });
+    }
 
-        private async void DatePickerPopup_DateRangeSelected(object? sender, (DateTime Start, DateTime End) dateRange)
+    private void TrayIcon_ExitClicked(object? sender, EventArgs e)
+    {
+        DispatcherQueue.TryEnqueue(async () =>
         {
-            var today = DateTime.Today;
-            var start = dateRange.Start.Date <= today ? dateRange.Start.Date : today;
-            var end = dateRange.End.Date <= today ? dateRange.End.Date : today;
-            if (start > end) start = end.AddDays(-1);
-
-            await LoadSelectedUsageAsync(start, end);
-        }
-
-        private async Task LoadSelectedUsageAsync(DateTime start, DateTime? end)
-        {
-            if (_disposed) return;
-
-            var revision = InvalidateUsageView();
-            try
-            {
-                ShowHistory(HistoryState.Loading);
-                _viewModel.SelectedDate = start;
-                _viewModel.SelectedEndDate = end;
-                _viewModel.IsDateRangeSelected = end.HasValue;
-                RangeListMode.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
-                _viewModel.ShowAppTotals = end.HasValue && RangeListMode.SelectedIndex == 0;
-                _viewModel.RankedApps.Clear();
-                _viewModel.CurrentTimePeriod = end.HasValue ? TimePeriod.Weekly : TimePeriod.Daily;
-                _viewModel.CurrentChartViewMode = end.HasValue ? ChartViewMode.Daily : ChartViewMode.Hourly;
-                AveragePanel.Visibility = end.HasValue ? Visibility.Visible : Visibility.Collapsed;
-
-                UpdatePeriodCaptions();
-
-                await Task.Delay(50);
-                if (IsCurrentUsageView(revision) && IsDashboardVisible)
-                    await LoadCurrentSelectionAsync(restoring: false);
-            }
-            catch (Exception ex)
-            {
-                App.LogException("Changing the selected usage period failed", ex);
-                if (IsCurrentUsageView(revision))
-                    ShowHistory(HistoryState.Failed);
-            }
-        }
-
-        internal void ShowFromRelaunch()
-        {
-            if (_disposed || _exitCommitted)
-            {
+            if (_disposed || (_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.Resetting)) != 0)
                 return;
-            }
 
-            if (_appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+            try
             {
-                presenter.Restore();
+                SetTrackingPauseReason(TrackingPauseReason.Exiting, true);
+                bool saved = await _sliceWriter.WaitForDrainAsync();
+                if (_disposed) return;
+                if (!saved)
+                {
+                    AppWindow.Show();
+                    Activate();
+                    var choice = await ShowDialogAsync(
+                        "Usage hasn’t been saved yet",
+                        "Screeny is still waiting for the database. Exiting now can lose unsaved usage.",
+                        "Keep Screeny open",
+                        "Exit without saving");
+                    if (choice != ContentDialogResult.Primary || _disposed) return;
+                }
+
+                _exitCommitted = true;
+                Dispose();
+                Application.Current.Exit();
             }
+            catch (Exception ex)
+            {
+                App.LogException("Exiting from the tray failed", ex);
+            }
+            finally
+            {
+                if (!_disposed)
+                {
+                    _exitCommitted = false;
+                    SetTrackingPauseReason(TrackingPauseReason.Exiting, false);
+                    if (!_viewModel.IsTracking) DoChartRefresh();
+                }
+            }
+        });
+    }
 
-            _appWindow.Show();
-            Activate();
-            SetForegroundWindow(_hWnd);
-            UpdateDashboardVisibility();
-        }
+    private async void OnResetDataRequested(object? sender, EventArgs e)
+    {
+        if (_disposed || _resetInProgress || (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0)
+            return;
 
-        // Event Handlers for Tray Icon Clicks
-        private void TrayIcon_ShowClicked(object? sender, EventArgs e)
+        _resetInProgress = true;
+        try
         {
-            Debug.WriteLine("Tray Icon Show Clicked");
-            // Ensure we run this on the UI thread
-            DispatcherQueue?.TryEnqueue(() =>
+            ShowFromRelaunch();
+            var xamlRoot = await WaitForResetXamlRootAsync();
+            if (xamlRoot == null || _disposed || (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0)
+                return;
+
+            var confirmed = await ShowDialogAsync(
+                "Delete current usage history?",
+                "You can't undo this. Screeny keeps its diagnostic logs.",
+                "Cancel",
+                "Delete",
+                xamlRoot);
+            if (confirmed != ContentDialogResult.Primary || _disposed || (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0)
+                return;
+
+            string title;
+            string message;
+            try
             {
+                bool ok;
                 try
                 {
-                    ShowFromRelaunch();
-                }
-                catch (Exception ex)
-                {
-                    App.LogException("Showing the window from the tray failed", ex);
-                }
-            });
-        }
-
-        private void TrayIcon_ExitClicked(object? sender, EventArgs e)
-        {
-            DispatcherQueue.TryEnqueue(async () =>
-            {
-                if (_disposed || (_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.Resetting)) != 0)
-                    return;
-
-                try
-                {
-                    SetTrackingPauseReason(TrackingPauseReason.Exiting, true);
-                    bool saved = await _sliceWriter.WaitForDrainAsync();
-                    if (_disposed) return;
-                    if (!saved)
+                    SetTrackingPauseReason(TrackingPauseReason.Resetting, true);
+                    ok = await Task.Run(_sliceWriter.Reset);
+                    if (ok)
                     {
-                        _appWindow.Show();
-                        Activate();
-                        var choice = await new ContentDialog
-                        {
-                            Title = "Usage hasn’t been saved yet",
-                            Content = "Screeny is still waiting for the database. Exiting now can lose unsaved usage.",
-                            PrimaryButtonText = "Exit without saving",
-                            CloseButtonText = "Keep Screeny open",
-                            DefaultButton = ContentDialogButton.Close,
-                            XamlRoot = Content.XamlRoot
-                        }.ShowAsync();
-                        if (choice != ContentDialogResult.Primary || _disposed) return;
+                        InvalidateUsageView();
+                        _viewModel.Records.Clear();
+                        UpdateChartViewMode([]);
+                        ShowHistory(HistoryState.Ready);
                     }
-
-                    _exitCommitted = true;
-                    Dispose();
-                    Application.Current.Exit();
-                }
-                catch (Exception ex)
-                {
-                    App.LogException("Exiting from the tray failed", ex);
                 }
                 finally
                 {
-                    if (!_disposed)
-                    {
-                        _exitCommitted = false;
-                        SetTrackingPauseReason(TrackingPauseReason.Exiting, false);
-                        if (!_viewModel.IsTracking) DoChartRefresh();
-                    }
-                }
-            });
-        }
-
-        private async void OnResetDataRequested(object? sender, EventArgs e)
-        {
-            if (_disposed || _resetInProgress ||
-                (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0) return;
-
-            _resetInProgress = true;
-            try
-            {
-                ShowFromRelaunch();
-                var xamlRoot = await WaitForResetXamlRootAsync();
-                if (xamlRoot == null || _disposed ||
-                    (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0) return;
-
-                var res = await new ContentDialog
-                {
-                    Title = "Delete current usage history?",
-                    Content = "You can't undo this. Screeny keeps its diagnostic logs.",
-                    PrimaryButtonText = "Delete",
-                    CloseButtonText = "Cancel",
-                    DefaultButton = ContentDialogButton.Close,
-                    XamlRoot = xamlRoot
-                }.ShowAsync();
-                if (res != ContentDialogResult.Primary || _disposed ||
-                    (_trackingPauseReasons & TrackingPauseReason.Exiting) != 0) return;
-
-                var result = new ContentDialog
-                {
-                    CloseButtonText = "OK",
-                    XamlRoot = xamlRoot
-                };
-                try
-                {
-                    bool ok;
-                    try
-                    {
-                        SetTrackingPauseReason(TrackingPauseReason.Resetting, true);
-                        ok = await Task.Run(_sliceWriter.Reset);
-
-                        if (ok)
-                        {
-                            InvalidateUsageView();
-                            _usageRecords.Clear();
-                            UpdateChartViewMode(new List<AppUsageRecord>());
-                            ShowHistory(HistoryState.Ready);
-                        }
-                    }
-                    finally
-                    {
-                        SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
-                    }
-
-                    result.Title = ok ? "Current usage history deleted" : "Deletion failed";
-                    result.Content = ok ? "Screeny kept its diagnostic logs." : "Could not clear the database.";
-                }
-                catch (Exception ex)
-                {
-                    App.LogException("Resetting usage history failed", ex);
-                    result.Title = "Error";
-                    result.Content = $"Could not delete data: {ex.Message}";
+                    SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
                 }
 
-                if (!_disposed) await result.ShowAsync();
+                title = ok ? "Current usage history deleted" : "Deletion failed";
+                message = ok ? "Screeny kept its diagnostic logs." : "Could not clear the database.";
             }
             catch (Exception ex)
             {
-                App.LogException("Showing the Reset dialog failed", ex);
+                App.LogException("Resetting usage history failed", ex);
+                title = "Error";
+                message = $"Could not delete data: {ex.Message}";
             }
-            finally
-            {
-                _resetInProgress = false;
-            }
-        }
 
-        private async Task<XamlRoot?> WaitForResetXamlRootAsync()
+            if (!_disposed)
+                await ShowDialogAsync(title, message, xamlRoot: xamlRoot);
+        }
+        catch (Exception ex)
         {
-            if (_disposed || Content is not FrameworkElement root) return null;
-            if (root.XamlRoot is { } xamlRoot) return xamlRoot;
-
-            var ready = new TaskCompletionSource<XamlRoot?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            void OnLoaded(object sender, RoutedEventArgs e) => ready.TrySetResult(root.XamlRoot);
-            void OnClosed(object sender, WindowEventArgs e) => ready.TrySetResult(null);
-            root.Loaded += OnLoaded;
-            Closed += OnClosed;
-            try
-            {
-                return await ready.Task;
-            }
-            finally
-            {
-                root.Loaded -= OnLoaded;
-                Closed -= OnClosed;
-            }
+            App.LogException("Showing the Reset dialog failed", ex);
         }
-
-        // Structures for WM_GETMINMAXINFO
-        [StructLayout(LayoutKind.Sequential)]
-        private struct POINT_WIN32
+        finally
         {
-            public int x;
-            public int y;
+            _resetInProgress = false;
         }
+    }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MINMAXINFO
+    private async Task<XamlRoot?> WaitForResetXamlRootAsync()
+    {
+        if (_disposed || Content is not FrameworkElement root) return null;
+        if (root.XamlRoot is { } xamlRoot) return xamlRoot;
+
+        var ready = new TaskCompletionSource<XamlRoot?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnLoaded(object sender, RoutedEventArgs e) => ready.TrySetResult(root.XamlRoot);
+        void OnClosed(object sender, WindowEventArgs e) => ready.TrySetResult(null);
+        root.Loaded += OnLoaded;
+        Closed += OnClosed;
+        try { return await ready.Task; }
+        finally
         {
-            public POINT_WIN32 ptReserved;
-            public POINT_WIN32 ptMaxSize;
-            public POINT_WIN32 ptMaxPosition;
-            public POINT_WIN32 ptMinTrackSize;
-            public POINT_WIN32 ptMaxTrackSize;
+            root.Loaded -= OnLoaded;
+            Closed -= OnClosed;
+        }
+    }
+
+    private async Task<ContentDialogResult> ShowDialogAsync(
+        string title, string content, string closeText = "OK", string? primaryText = null, XamlRoot? xamlRoot = null)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title,
+            Content = content,
+            CloseButtonText = closeText,
+            XamlRoot = xamlRoot ?? Content.XamlRoot
+        };
+        if (primaryText != null)
+        {
+            dialog.PrimaryButtonText = primaryText;
+            dialog.DefaultButton = ContentDialogButton.Close;
+        }
+        return await dialog.ShowAsync();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+
+        _trayIconHelper?.Dispose();
+        UnregisterPowerNotification(ref _hConsoleDisplayState, "display state");
+        UnregisterPowerNotification(ref _hSystemAwayMode, "away mode");
+        RestoreWindowProc();
+
+        AppWindow.Closing -= AppWindow_Closing;
+        AppWindow.Changed -= AppWindow_Changed;
+
+        _trackingService.StopTracking();
+        _updateTimer.Stop();
+        if ((_trackingPauseReasons & (TrackingPauseReason.Exiting | TrackingPauseReason.SessionEnding)) == 0)
+            _sliceWriter.WaitForDrainAsync().GetAwaiter().GetResult();
+
+        var (unsaved, lost) = _sliceWriter.Stop();
+        if (unsaved > 0)
+            App.WriteToLog($"Screeny closed with {unsaved} unsaved finalized usage slices.");
+        if (lost && _viewModel.PersistenceHealth != PersistenceHealthStatus.HistoryIncomplete)
+            App.WriteToLog("One or more finalized usage slices could not be saved.");
+
+        _viewModel.Records.Clear();
+        _trackingService.Dispose();
+        _databaseService.Dispose();
+
+        _updateTimer.Tick -= UpdateTimer_Tick;
+        _trackingService.UsageRecordUpdated -= TrackingService_UsageRecordUpdated;
+        _trackingService.UsageSliceFinalized -= TrackingService_UsageSliceFinalized;
+        _datePickerPopup.SingleDateSelected -= DatePickerPopup_SingleDateSelected;
+        _datePickerPopup.DateRangeSelected -= DatePickerPopup_DateRangeSelected;
+        if (Content is FrameworkElement root) root.Loaded -= MainWindow_Loaded;
+        if (_trayIconHelper != null)
+        {
+            _trayIconHelper.ShowClicked -= TrayIcon_ShowClicked;
+            _trayIconHelper.ExitClicked -= TrayIcon_ExitClicked;
+            _trayIconHelper.ResetClicked -= OnResetDataRequested;
         }
 
+        _disposed = true;
     }
 }
