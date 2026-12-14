@@ -62,7 +62,7 @@ internal static class Program
             using var stopping = new CancellationTokenSource();
             try
             {
-                Application.Start(_ =>
+                Application.Start(initialization =>
                 {
                     var dispatcher = DispatcherQueue.GetForCurrentThread();
                     SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(dispatcher));
