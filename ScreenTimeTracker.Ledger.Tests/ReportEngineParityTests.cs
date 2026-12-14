@@ -503,6 +503,104 @@ public sealed class ReportEngineParityTests : LedgerFixture
             trials: 40);
     }
 
+    [TestMethod]
+    public void GetRangeReportWithLive_PendingReportKeys_TracksOnlyUnmergedReportableInRangeSlices()
+    {
+        var day1 = new DateTime(2026, 7, 1);
+        var day2 = new DateTime(2026, 7, 2);
+        var futureDay = new DateTime(2026, 7, 3);
+        var now = day2.AddHours(12);
+        var offset = TimeSpan.Zero;
+
+        using var db = OpenDatabase();
+        var saved = MakeSlice("code", "VS Code", day1.AddHours(9), 60, offset);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(saved));
+
+        var pendingNew = MakeSlice("msedge", "Microsoft Edge", day2.AddHours(10), 40, offset);
+        var pendingIgnored = MakeSlice("dwm", "Desktop Window Manager", day2.AddHours(11), 30, offset);
+        var pendingFuture = MakeSlice("notepad", "Notepad", futureDay.AddHours(8), 25, offset);
+        var pending = new[] { saved, pendingNew, pendingNew, pendingIgnored, pendingFuture };
+
+        var evidence = new UsageReportEvidence([saved.StorageKey]);
+        var report = db.GetRangeReportWithLive(day1, futureDay, new UsageReportSnapshot(pending, null, evidence), now)!;
+
+        Assert.IsFalse(report.HasNoUsage);
+        Assert.IsNotNull(report.PendingReportKeys);
+        CollectionAssert.AreEquivalent(new[] { pendingNew.StorageKey }, report.PendingReportKeys);
+        Assert.IsTrue(evidence.Committed.Contains(saved.StorageKey));
+
+        var withoutEvidence = db.GetRangeReportWithLive(day1, day2, new UsageReportSnapshot(pending, null, null), now)!;
+        Assert.IsNull(withoutEvidence.PendingReportKeys);
+
+        var withoutPending = db.GetRangeReportWithLive(day1, day2, new UsageReportSnapshot([], null, new UsageReportEvidence()), now)!;
+        Assert.IsNull(withoutPending.PendingReportKeys);
+    }
+
+    [TestMethod]
+    public void GetDailyReportWithLive_OnlyListIfMissing_SkipsDetailRowsUntilEvidenceMissing()
+    {
+        var day = new DateTime(2026, 7, 10);
+        var now = day.AddHours(15);
+        using var db = OpenDatabase();
+        var saved = MakeSlice("code", "VS Code", day.AddHours(9), 120, TimeSpan.Zero);
+        var missing = MakeSlice("slack", "Slack", day.AddHours(10), 90, TimeSpan.Zero);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(saved));
+
+        var satisfied = new UsageReportEvidence([saved.StorageKey], [saved.StorageKey]);
+        var skipped = db.GetDailyReportWithLive(
+            day, new UsageReportSnapshot([], null, satisfied), now, TimeZoneInfo.Utc,
+            requireHistory: true, onlyListIfMissing: true, includeHourly: true)!;
+        Assert.IsNull(skipped.DetailRows);
+        Assert.AreEqual(TimeSpan.FromSeconds(120), skipped.Summary.Total);
+        Assert.AreEqual("code", skipped.MostUsed.ProcessName);
+        Assert.IsNotNull(skipped.HourlyHours);
+        Assert.IsTrue(skipped.HasHourlySlot![9 << 1]);
+        Assert.IsTrue(satisfied.Committed.Contains(saved.StorageKey));
+        Assert.IsFalse(satisfied.HasMissing);
+
+        var refused = new UsageReportEvidence([saved.StorageKey, missing.StorageKey], [missing.StorageKey]);
+        var rebuilt = db.GetDailyReportWithLive(
+            day, new UsageReportSnapshot([], null, refused), now, TimeZoneInfo.Utc,
+            requireHistory: true, onlyListIfMissing: true, includeHourly: true)!;
+        Assert.IsTrue(refused.HasMissing);
+        Assert.IsNotNull(rebuilt.DetailRows);
+        Assert.HasCount(1, rebuilt.DetailRows);
+        Assert.AreEqual("code", rebuilt.DetailRows[0].ProcessName);
+    }
+
+    [TestMethod]
+    public void LiveVisitCloneAndEmptyReport_KeepIndependentRepresentationAndZeroState()
+    {
+        Assert.IsTrue(DashboardReport.Empty.HasNoUsage);
+        Assert.AreEqual(TimeSpan.Zero, DashboardReport.Empty.Summary.Total);
+        Assert.IsEmpty(DashboardReport.Empty.ListedApps);
+        Assert.IsNull(DashboardReport.Empty.MostUsed.Record);
+
+        var tcs = new TaskCompletionSource<UsageSlice?>();
+        var record = new AppUsageRecord
+        {
+            ProcessName = "code",
+            ApplicationName = "VS Code",
+            Date = new DateTime(2026, 7, 12),
+            StartTime = new DateTime(2026, 7, 12, 9, 0, 0),
+            IsFocused = true,
+            _accumulatedDuration = TimeSpan.FromSeconds(15)
+        };
+        var original = new UsageReportSnapshot.LiveVisit(record, tcs.Task);
+        var clone = original.Clone()!;
+
+        original.MarkRepresented();
+        Assert.IsNull(original.UnrepresentedRecord);
+        Assert.IsNotNull(clone.UnrepresentedRecord);
+        Assert.AreNotSame(record, clone.UnrepresentedRecord);
+        Assert.AreEqual(TimeSpan.FromSeconds(15), clone.UnrepresentedRecord.Duration);
+
+        var finalized = MakeSlice("code", "VS Code", new DateTime(2026, 7, 12, 9, 0, 0), 15, TimeSpan.Zero);
+        tcs.SetResult(finalized);
+        Assert.AreEqual(finalized.StorageKey, original.FinalizedKey);
+        Assert.AreEqual(finalized.StorageKey, clone.FinalizedKey);
+    }
+
     private static UsageSlice MakeSlice(string process, string appName, DateTime startLocal, int seconds, TimeSpan offset)
     {
         var s = new DateTimeOffset(startLocal, offset);

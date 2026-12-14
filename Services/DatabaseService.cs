@@ -2694,6 +2694,7 @@ namespace ScreenTimeTracker.Services
             }
 
             var daySummaries = new FinalizedDaySummary[daysToShow];
+            List<StoredUsageSliceKey>? pendingReportKeys = null;
             int normCount;
             bool liveFolded = false;
 
@@ -2738,9 +2739,17 @@ namespace ScreenTimeTracker.Services
                         var summary = StreamSingleDayLocked(
                             db, new DateTime(d), snapshot.Pending, snapshot.Live, snapshot.Evidence,
                             hourlyZone: null, requirePositiveForLiveRep: true, cacheResult: false,
-                            out _, out _);
+                            out _, out var dayPendingKeys);
                         if (d <= maxDayTicks)
+                        {
                             daySummaries[idx] = summary;
+                            if (dayPendingKeys != null)
+                            {
+                                pendingReportKeys ??= [];
+                                foreach (var list in dayPendingKeys.Values)
+                                    pendingReportKeys.AddRange(list);
+                            }
+                        }
                     }
                     else if (d <= maxDayTicks)
                     {
@@ -2896,7 +2905,9 @@ namespace ScreenTimeTracker.Services
                 TimeSpan.FromTicks(totalTicks),
                 TimeSpan.FromTicks(totalTicks / Math.Max(1, activeDayCount)),
                 TimeSpan.FromTicks(idleTotalTicks));
-            return new DashboardReport(usage, listedApps, mostUsed, dailyHours: dailyHours);
+            return new DashboardReport(
+                usage, listedApps, mostUsed,
+                dailyHours: dailyHours, pendingReportKeys: pendingReportKeys);
         }
 
         internal DashboardReport? GetDailyReportWithLive(

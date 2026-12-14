@@ -521,7 +521,9 @@ public sealed partial class MainWindow : Window, IDisposable
                     {
                         InvalidateUsageView();
                         _viewModel.Records.Clear();
-                        UpdateUsageChart([]);
+                        _viewModel.RankedApps.Clear();
+                        _rangeVisitsLoaded = _viewModel.IsDateRangeSelected;
+                        UpdateUsageChart(DashboardReport.Empty);
                         ShowHistory(HistoryState.Ready);
                     }
                 }
@@ -620,7 +622,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if (lost && _viewModel.PersistenceHealth != PersistenceHealthStatus.HistoryIncomplete)
             App.WriteToLog("One or more finalized usage slices could not be saved.");
 
-        _loadedDashboardVisits = null;
+        _loadedDashboardReport = null;
         _viewModel.Records.Clear();
         _viewModel.RankedApps.Clear();
         SetLiveUpdatesSubscribed(false);

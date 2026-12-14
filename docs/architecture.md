@@ -48,7 +48,7 @@ The app list skips stored rows without an end time and never rewrites them. A ro
 
 The Idle subtotal matches the tracker's full `Idle / Away` process marker, ignoring case. Those visits stay in the history and app list but do not count toward Usage Time, the chart, Daily Average, or Most Used. Daily Average divides active usage by the number of days with active usage.
 
-The range list groups visits by process and orders them by duration. Switching to individual visits uses the loaded report; it doesn't reread SQLite or redraw the chart. Range rows and live overlay rows follow the daily list's rules in `DashboardUsage`: visits shorter than `ShortestListedVisit` (5 s), Screeny's own process, and filtered system processes are left out. A ranked app shows once its total reaches 5 s.
+The range list groups visits by process and orders them by duration using the streaming report engine. Switching to individual visits loads those rows on demand without redrawing the chart and reuses them on later toggles within the same selection. Range rows and live overlay rows follow the daily list's rules in `DashboardUsage`: visits shorter than `ShortestListedVisit` (5 s), Screeny's own process, and filtered system processes are left out. A ranked app shows once its total reaches 5 s.
 
 Hiding or minimizing the window pauses dashboard reads and redraws, but not tracking or history writes. Showing the window again reloads the selected dates once, unless a read error is waiting for the user to retry. While visible, the dashboard timer can update relative date labels at midnight without reading history or running periodic tracking work when paused.
 
