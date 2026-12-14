@@ -317,7 +317,8 @@ def control(parent):
                 (4, "SyntheticForeground", 2250, 875),
                 (5, "Explorer", 3125, 6500),
                 (6, "Idle / Away", 9625, 6500),
-                (7, "Screeny", 16125, 2000),
+                (7, "Screeny (x64)", 16125, 1000),
+                (10, "Screeny (x86)", 17125, 1000),
                 (8, "Windows Synthetic (x64)", 18125, 2000),
                 (9, "SyntheticForeground", 86_400_000, 10_000),
             ]:
@@ -330,13 +331,28 @@ def control(parent):
             paused = {"day": "2026-11-30", "date": "Nov 30, 2026", "expectedDate": "Nov 30, 2026",
                       "selection": "Today", "status": "Paused", "fixtureRow": True, "row": "11s", "headline": "14s"}
             assert observe(path, {"shortReturn": 2, "dashboard": paused}) == "MATCH row=11s headline=14s"
-            for field, wrong_value in [("row", "14s"), ("headline", "11s")]:
+            for field, wrong_value, mismatch in [
+                ("row", "14s", "row"),
+                ("headline", "11s", "headline"),
+                ("fixtureRow", False, "row"),
+                ("selection", "Last 7 Days", "date"),
+                ("date", "Nov 29, 2026", "date"),
+                ("status", "Active", "pause"),
+            ]:
                 result = observe(path, {"shortReturn": 2, "dashboard": {**paused, field: wrong_value}})
                 assert result.startswith("MISMATCH "), result
                 diagnostic = json.loads(result.removeprefix("MISMATCH "))
-                assert diagnostic["mismatches"] == [field]
+                assert diagnostic["mismatches"] == [mismatch]
                 assert diagnostic["ticks"] == dict(a=110_000_000, otherActive=31_250_000,
                                                    idle=65_000_000, ignored=105_000_000)
+            for row_id, start_text, end_text in [
+                (11, "2026-11-30T00:00:00.0000000+00:00", "2026-11-30T12:01:00.0000000+00:00"),
+                (12, "2026-11-30T11:59:00.0000000+00:00", "2026-12-01T00:00:00.0000000+00:00"),
+            ]:
+                db.execute("INSERT INTO app_usage VALUES (?,'2026-11-30','SyntheticForeground',?,?,?,43260000,0,NULL)",
+                           (row_id, FIXTURE_LABEL, start_text, end_text))
+            db.commit()
+            assert observe(path, {"shortReturn": 2, "dashboard": {**paused, "headline": "1d 0h 0m"}}) == "MATCH row=11s headline=1d 0h 0m"
             db.execute("DELETE FROM app_usage")
             db.commit()
             assert observe(path, {"shortReturn": 0}) == "SHORT 0s"

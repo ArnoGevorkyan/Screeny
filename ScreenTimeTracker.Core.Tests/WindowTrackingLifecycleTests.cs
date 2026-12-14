@@ -186,6 +186,23 @@ public sealed class WindowTrackingLifecycleTests
     }
 
     [TestMethod]
+    public void Dispose_WhileIdleWithoutStopTracking_ClearsIdleLiveState()
+    {
+        ObserveWindow(1, "fixture-editor");
+        _now = Start.AddSeconds(301);
+        _tracker.ApplyIdleStateForTest(true);
+        Assert.AreEqual(AppUsageRecord.IdleProcessName, _tracker.GetRecords().Single().ProcessName);
+        Assert.IsNotNull(_tracker.CaptureLiveVisit(Start.Date));
+
+        _tracker.Dispose();
+
+        Assert.IsFalse(_tracker.IsTracking);
+        Assert.IsEmpty(_tracker.GetRecords());
+        Assert.IsNull(_tracker.CaptureLiveVisit(Start.Date));
+        Assert.HasCount(1, _finalized);
+    }
+
+    [TestMethod]
     public void StopTracking_AfterLongUnobservedGap_StopsAtLastObservation()
     {
         ObserveWindow(1, "fixture-editor");
