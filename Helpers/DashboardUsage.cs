@@ -150,19 +150,14 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
 
     internal static DashboardUsage Calculate(IEnumerable<AppUsageRecord> records, DateTime start, DateTime end, DateTime now)
     {
-        start = start.Date;
-        end = end.Date;
-        var today = now.Date;
-        long startTicks = start.Ticks;
-        long endTicks = end.Ticks;
-        long todayTicks = today.Ticks;
-        long maxDayTicks = endTicks < todayTicks ? endTicks : todayTicks;
-        long daySpan = (end - start).Days + 1L;
+        long startTicks = start.Date.Ticks;
+        long endTicks = end.Date.Ticks;
+        long maxDayTicks = Math.Min(endTicks, now.Date.Ticks);
+        long daySpan = (endTicks - startTicks) / TimeSpan.TicksPerDay + 1L;
         var maxTotalTicks = daySpan * TimeSpan.TicksPerDay;
         int initialCapacity = records.TryGetNonEnumeratedCount(out int count) ? count : 0;
         var visits = new List<AppUsageRecord>(initialCapacity);
         List<AppUsageRecord>? activeVisits = null;
-        bool hasIdle = false;
 
         Span<ulong> activeDayBits = daySpan is > 0 and <= 4096 ? stackalloc ulong[((int)daySpan + 63) >> 6] : default;
         HashSet<DateTime>? overflowActiveDays = activeDayBits.IsEmpty ? new HashSet<DateTime>() : null;
@@ -199,7 +194,7 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
             TimeSpan.FromTicks(totalTicks),
             TimeSpan.FromTicks(totalTicks / Math.Max(1, activeDayCount)),
             TimeSpan.FromTicks(idleTotalTicks));
-        result._activeVisits = hasIdle ? activeVisits! : visits;
+        result._activeVisits = activeVisits ?? visits;
         return result;
 
         void ProcessRecord(AppUsageRecord record, Span<ulong> dayBits)
@@ -250,9 +245,8 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
             visits.Add(record);
             if ((flags & 2) != 0)
             {
-                if (!hasIdle)
+                if (activeVisits == null)
                 {
-                    hasIdle = true;
                     activeVisits = new List<AppUsageRecord>(Math.Max(initialCapacity, visits.Count));
                     for (int j = 0; j < visits.Count - 1; j++)
                         activeVisits.Add(visits[j]);

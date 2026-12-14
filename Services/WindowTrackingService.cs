@@ -1,18 +1,16 @@
+using ScreenTimeTracker.Helpers;
+using ScreenTimeTracker.Models;
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Timers;
 using System.Threading;
-using ScreenTimeTracker.Models;
-using System.Diagnostics;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using ScreenTimeTracker.Helpers;
 using System.Threading.Tasks;
+using System.Timers;
 using Windows.Media.Control;
-using Windows.Foundation;
 
 namespace ScreenTimeTracker.Services
 {
@@ -40,42 +38,30 @@ namespace ScreenTimeTracker.Services
         private static readonly TimeSpan EarlyPlaybackCheckInterval = TimeSpan.FromSeconds(5);
 
 #if !UNIT_TEST
-        // ---------- WinEvent hook fields ----------
         private IntPtr _focusHook = IntPtr.Zero;
         private WinEventDelegate? _winEventDelegate;
 
         private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
-        private const uint WINEVENT_OUTOFCONTEXT   = 0x0000;
+        private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
 
         private delegate void WinEventDelegate(
-            IntPtr hWinEventHook,
-            uint   eventType,
-            IntPtr hwnd,
-            int    idObject,
-            int    idChild,
-            uint   dwEventThread,
-            uint   dwmsEventTime);
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern IntPtr SetWinEventHook(
-            uint eventMin, uint eventMax,
-            IntPtr hmodWinEventProc,
-            WinEventDelegate lpfnWinEventProc,
+            uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc,
             uint idProcess, uint idThread, uint dwFlags);
 
         [DllImport("user32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
-#endif
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
         private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-
-        [DllImport("user32.dll")]
-        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -91,6 +77,7 @@ namespace ScreenTimeTracker.Services
             public uint cbSize;
             public uint dwTime;
         }
+#endif
 
         private TimeSpan? ReadInputAge()
         {
@@ -277,14 +264,8 @@ namespace ScreenTimeTracker.Services
 
         private static long ReadLocaltimeTicks()
         {
-            try
-            {
-                return File.Exists("/etc/localtime") ? File.GetLastWriteTimeUtc("/etc/localtime").Ticks : 0;
-            }
-            catch
-            {
-                return 0;
-            }
+            try { return File.Exists("/etc/localtime") ? File.GetLastWriteTimeUtc("/etc/localtime").Ticks : 0; }
+            catch { return 0; }
         }
 
         private static ClockReading ReadClock()
@@ -326,19 +307,13 @@ namespace ScreenTimeTracker.Services
 
         public WindowTrackingService()
         {
-
-            _timer = new System.Timers.Timer(500);
+            _timer = new System.Timers.Timer(500) { AutoReset = true };
             _timer.Elapsed += Timer_Elapsed;
-            _timer.AutoReset = true;
-            
-            IsTracking = false;
-            Debug.WriteLine("WindowTrackingService initialized.");
 
 #if !UNIT_TEST
-            // Register foreground-window change hook
             _winEventDelegate = OnWinEvent;
             _focusHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
-                                         IntPtr.Zero, _winEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT);
+                IntPtr.Zero, _winEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT);
 #endif
         }
 
@@ -347,7 +322,7 @@ namespace ScreenTimeTracker.Services
             int generation;
             lock (_lockObject)
             {
-                ThrowIfDisposed();
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (IsTracking) return;
 
 #if !UNIT_TEST
@@ -356,8 +331,7 @@ namespace ScreenTimeTracker.Services
                 IsTracking = true;
                 generation = _trackingGeneration;
             }
-            
-            // Call CheckActiveWindow outside of lock to avoid deadlock
+
             CheckActiveWindow(generation);
         }
 
@@ -365,7 +339,7 @@ namespace ScreenTimeTracker.Services
         {
             lock (_lockObject)
             {
-                ThrowIfDisposed();
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 if (!IsTracking) return;
 
                 _timer.Stop();
@@ -458,63 +432,44 @@ namespace ScreenTimeTracker.Services
             }
         }
 
-        private IntPtr ReadForegroundWindow()
-        {
+        private IntPtr ReadForegroundWindow() =>
 #if UNIT_TEST
-            return ForegroundWindowForTest;
+            ForegroundWindowForTest;
 #else
-            return GetForegroundWindow();
+            GetForegroundWindow();
 #endif
-        }
 
         private (uint ThreadId, uint ProcessId) ReadWindowOwner(IntPtr handle)
         {
 #if UNIT_TEST
-            if (ReadWindowOwnerForTest != null) return ReadWindowOwnerForTest(handle);
-#endif
-            var threadId = GetWindowThreadProcessId(handle, out var processId);
+            return ReadWindowOwnerForTest?.Invoke(handle) ?? default;
+#else
+            var threadId = Win32Interop.GetWindowThreadProcessId(handle, out var processId);
             return (threadId, processId);
+#endif
         }
 
-        private string GetActiveWindowTitle(IntPtr handle)
+        private static string GetActiveWindowTitle(IntPtr handle)
         {
 #if UNIT_TEST
-            if (ReadWindowOwnerForTest != null) return string.Empty;
-#endif
-            // Validate handle before using it
-            if (handle == IntPtr.Zero || !IsWindow(handle))
-            {
-                return string.Empty;
-            }
-            
-            const int nChars = 256;
-            StringBuilder buff = new StringBuilder(nChars);
-            if (GetWindowText(handle, buff, nChars) > 0)
-            {
-                return buff.ToString();
-            }
             return string.Empty;
+#else
+            if (handle == IntPtr.Zero || !IsWindow(handle)) return string.Empty;
+
+            var buff = new StringBuilder(256);
+            return GetWindowText(handle, buff, buff.Capacity) > 0 ? buff.ToString() : string.Empty;
+#endif
         }
 
-        private string GetProcessName(int processId)
+        private static string GetProcessName(int processId)
         {
             try
             {
-                using (var process = System.Diagnostics.Process.GetProcessById(processId))
-                {
-                    return process.ProcessName;
-                }
+                using var process = Process.GetProcessById(processId);
+                return process.ProcessName;
             }
-            catch (ArgumentException ex)
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
             {
-                // Process has exited
-                System.Diagnostics.Debug.WriteLine($"Process has exited: {ex.Message}");
-                return "Unknown";
-            }
-            catch (InvalidOperationException ex)
-            {
-                // Process has exited or access denied
-                System.Diagnostics.Debug.WriteLine($"Cannot access process: {ex.Message}");
                 return "Unknown";
             }
         }
@@ -550,12 +505,6 @@ namespace ScreenTimeTracker.Services
 
         private TimeSpan LiveElapsed => _lastRecordObservation > _segmentStart.MonotonicTime
             ? _lastRecordObservation - _segmentStart.MonotonicTime : TimeSpan.Zero;
-
-        private void PublishUsageRecord(AppUsageRecord record)
-        {
-            if (UsageRecordUpdated is { } handler)
-                handler.Invoke(this, record.CreateSnapshot(LiveElapsed));
-        }
 
         private void FinalizeRecord(AppUsageRecord record, ClockReading now)
         {
@@ -687,7 +636,7 @@ namespace ScreenTimeTracker.Services
             }
 
             _lastRecordObservation = now.MonotonicTime;
-            PublishUsageRecord(record);
+            UsageRecordUpdated?.Invoke(this, record.CreateSnapshot(LiveElapsed));
         }
 
         private DateTimeOffset StartSegment(ClockReading now)
@@ -818,57 +767,43 @@ namespace ScreenTimeTracker.Services
         internal void PollForTest() => Timer_Elapsed(null, null!);
 #endif
 
-        private void ThrowIfDisposed()
-        {
-            if (_disposed)
-            {
-                throw new ObjectDisposedException(nameof(WindowTrackingService));
-            }
-        }
-
         public void Dispose()
         {
             lock (_lockObject)
             {
-                if (!_disposed)
-                {
-                    // Stop and dispose timer first to prevent any more events
-                    _timer.Stop();
-                    _timer.Elapsed -= Timer_Elapsed;
-                    _timer.Dispose();
-                    
-                    IsTracking = false;
-                    _pendingForegroundAfterIdle = false;
-                    _currentRecord = null;
-                    _disposed = true;
+                if (_disposed) return;
+
+                _timer.Stop();
+                _timer.Elapsed -= Timer_Elapsed;
+                _timer.Dispose();
+
+                IsTracking = false;
+                _pendingForegroundAfterIdle = false;
+                _currentRecord = null;
+                _disposed = true;
 
 #if !UNIT_TEST
-                    if (_focusHook != IntPtr.Zero)
-                    {
-                        UnhookWinEvent(_focusHook);
-                        _focusHook = IntPtr.Zero;
-                        _winEventDelegate = null;
-                    }
-#endif
-
+                if (_focusHook != IntPtr.Zero)
+                {
+                    UnhookWinEvent(_focusHook);
+                    _focusHook = IntPtr.Zero;
+                    _winEventDelegate = null;
                 }
+#endif
             }
         }
 
 #if !UNIT_TEST
-        // ---------- WinEvent hook callback ----------
         private void OnWinEvent(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
         {
             if (eventType == EVENT_SYSTEM_FOREGROUND && hwnd != IntPtr.Zero && GetTrackingGeneration() is int generation)
             {
-                // Process on thread-pool to avoid blocking WinEvent thread
                 long observation = NextObservation();
                 Task.Run(() => CheckActiveWindow(generation, hwnd, observation));
             }
         }
 #endif
 
-        // Extracted shared logic from original CheckActiveWindow body starting after obtaining names
         private void ProcessWindowChange(IntPtr foregroundWindow, int processId, string processName, string windowTitle,
             int generation, long observation, bool requirePendingIdleResume = false)
         {
@@ -883,36 +818,32 @@ namespace ScreenTimeTracker.Services
 
                 if (_currentRecord != null &&
                     _currentRecord.WindowHandle == foregroundWindow &&
-                    _currentRecord.ProcessId   == processId        &&
+                    _currentRecord.ProcessId == processId &&
                     _currentRecord.WindowTitle == windowTitle)
                 {
                     UpdateLiveRecord(now, ReadInputAge());
                     return;
                 }
 
-                // Finalise previous slice
                 if (_currentRecord != null)
-                {
                     FinalizeRecord(_currentRecord, now);
-                }
 
-                // Start new slice
                 var started = StartSegment(now);
                 _currentRecord = new AppUsageRecord
                 {
-                    ProcessName    = processName,
-                    WindowTitle    = windowTitle,
-                    StartTime      = started.DateTime,
-                    ProcessId      = processId,
-                    WindowHandle   = foregroundWindow,
-                    Date           = started.Date,
-                    ApplicationName= processName,
-                    IsFocused      = true
+                    ProcessName = processName,
+                    WindowTitle = windowTitle,
+                    StartTime = started.DateTime,
+                    ProcessId = processId,
+                    WindowHandle = foregroundWindow,
+                    Date = started.Date,
+                    ApplicationName = processName,
+                    IsFocused = true
                 };
                 _pendingForegroundAfterIdle = false;
                 ApplicationProcessingHelper.ProcessApplicationRecord(_currentRecord);
-                PublishUsageRecord(_currentRecord);
+                UsageRecordUpdated?.Invoke(this, _currentRecord.CreateSnapshot(LiveElapsed));
             }
         }
     }
-} 
+}
