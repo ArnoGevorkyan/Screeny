@@ -313,29 +313,6 @@ namespace ScreenTimeTracker.Helpers
                 Name = "Usage"
             };
 
-        public static void UpdateUsageChart(
-            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
-            IEnumerable<AppUsageRecord> usageRecords,
-            DateTime selectedDate,
-            DateTime? selectedEndDate = null)
-        {
-            if (chart == null) return;
-
-            var now = DateTime.Now;
-            if (selectedEndDate is not { } endDate)
-            {
-                var hourlySlots = CalculateHourlyHours(usageRecords, TimeZoneInfo.Local, now, out var hasSlot);
-                ApplyHourlyChart(chart, hourlySlots, hasSlot, selectedDate, now);
-            }
-            else
-            {
-                var rangeStartDate = selectedDate.Date;
-                int daysToShow = Math.Max(1, (endDate.Date - rangeStartDate).Days + 1);
-                var dailyHours = CalculateDailyHours(usageRecords, rangeStartDate, daysToShow, now);
-                ApplyDailyChart(chart, dailyHours, rangeStartDate, now);
-            }
-        }
-
         internal static void UpdateUsageChart(
             LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
             DashboardReport report,

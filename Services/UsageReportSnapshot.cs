@@ -22,6 +22,9 @@ internal readonly record struct UsageReportSnapshot(UsageSlice[] Pending, UsageR
             finalization.IsCompletedSuccessfully ? finalization.Result?.StorageKey : null;
         public AppUsageRecord? UnrepresentedRecord { get; private set; } = record;
         public void MarkRepresented() => UnrepresentedRecord = null;
+        internal LiveVisit? Clone() => UnrepresentedRecord is { } current
+            ? new(current.CreateSnapshot(), finalization)
+            : null;
     }
 }
 

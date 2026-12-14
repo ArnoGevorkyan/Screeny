@@ -287,6 +287,11 @@ internal sealed record DashboardUsage(List<AppUsageRecord> Visits, TimeSpan Tota
 
 internal sealed class DashboardReport
 {
+    internal static readonly DashboardReport Empty = new(
+        new DashboardUsage([], TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero),
+        [],
+        default);
+
     public DashboardReport(
         DashboardUsage summary,
         (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] listedApps,
@@ -294,7 +299,8 @@ internal sealed class DashboardReport
         double[]? dailyHours = null,
         double[]? hourlyHours = null,
         bool[]? hasHourlySlot = null,
-        List<AppUsageRecord>? detailRows = null)
+        List<AppUsageRecord>? detailRows = null,
+        List<StoredUsageSliceKey>? pendingReportKeys = null)
     {
         Summary = summary;
         ListedApps = listedApps;
@@ -303,15 +309,18 @@ internal sealed class DashboardReport
         HourlyHours = hourlyHours;
         HasHourlySlot = hasHourlySlot;
         DetailRows = detailRows;
+        PendingReportKeys = pendingReportKeys;
     }
 
     public DashboardUsage Summary { get; }
+    public bool HasNoUsage => Summary.Total == TimeSpan.Zero && Summary.IdleTotal == TimeSpan.Zero;
     public (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] ListedApps { get; }
     public (string ProcessName, AppUsageRecord Record, TimeSpan Duration) MostUsed { get; }
     public double[]? DailyHours { get; }
     public double[]? HourlyHours { get; }
     public bool[]? HasHourlySlot { get; }
     public List<AppUsageRecord>? DetailRows { get; }
+    public List<StoredUsageSliceKey>? PendingReportKeys { get; }
 }
 
 internal static class UsageIntervalEngine
