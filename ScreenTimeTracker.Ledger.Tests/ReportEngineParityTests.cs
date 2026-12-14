@@ -1,0 +1,607 @@
+using System.Globalization;
+using Microsoft.Data.Sqlite;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Helpers;
+using ScreenTimeTracker.Models;
+using ScreenTimeTracker.Services;
+using ScreenTimeTracker.Tests;
+
+namespace ScreenTimeTracker.Ledger.Tests;
+
+[TestClass]
+public sealed class ReportEngineParityTests : LedgerFixture
+{
+    private static readonly TimeZoneInfo Eastern = TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+    private static readonly TimeZoneInfo Tokyo = TimeZoneInfo.FindSystemTimeZoneById("Asia/Tokyo");
+
+    [TestMethod]
+    public void RangeAndDailyReport_ColdAndWarm_MatchLegacyMaterializedPipelineBitForBit()
+    {
+        var day1 = new DateTime(2026, 5, 18);
+        var day2 = new DateTime(2026, 5, 19); // Empty gap day
+        var day3 = new DateTime(2026, 5, 20);
+        var day4 = new DateTime(2026, 5, 21);
+        var now = day4.AddDays(1);
+        var offset = TimeSpan.FromHours(-4);
+
+        using var db = OpenDatabase();
+
+        // Day 1: out-of-order rows with mixed casing/suffixes, generic app name, idle, ignored, and overlaps.
+        var d1Late = MakeSlice("Code (x64)", "VS Code 64", day1.AddHours(11), 40, offset);
+        var d1Early = MakeSlice("code", "Visual Studio Code", day1.AddHours(9), 30, offset);
+        var d1Overlap = MakeSlice("Code", "Visual Studio Code", day1.AddHours(9).AddSeconds(15), 30, offset);
+        var d1Idle = MakeSlice("Idle / Away", "Idle / Away", day1.AddHours(12), 120, offset);
+        var d1Ignored = MakeSlice("dwm", "Desktop Window Manager", day1.AddHours(13), 60, offset);
+        var d1Generic = MakeSlice("cmd", "Microsoft® Windows® Operating System", day1.AddHours(14), 25, offset);
+        foreach (var s in new[] { d1Late, d1Early, d1Overlap, d1Idle, d1Ignored, d1Generic })
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(s));
+
+        // Day 3: legacy space-separated timestamps, NULL app_name, unfinished open row, legacy focused-finished row.
+        using (var conn = new SqliteConnection($"Data Source={DatabasePath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused) VALUES
+                ('2026-05-20', 'notepad', NULL, '2026-05-20 10:00:00', '2026-05-20 10:01:00', 60000, 0),
+                ('2026-05-20', 'legacy-focused', 'Legacy Focused', '2026-05-20T11:00:00', '2026-05-20T11:00:45', 45000, 1),
+                ('2026-05-20', 'legacy-open', 'Legacy Open', '2026-05-20T12:00:00', NULL, 90000, 1),
+                ('2026-05-20', 'short-app', 'Short', '2026-05-20T13:00:00-04:00', '2026-05-20T13:00:03-04:00', 3000, 0);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        // Day 4: saved + pending (duplicate & already-saved & fresh) + unrepresented live visit with WindowHandle.
+        var d4Saved = MakeSlice("msedge", "Microsoft Edge", day4.AddHours(8), 50, offset);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(d4Saved));
+        var d4PendingNew = MakeSlice("msedge", "Microsoft Edge", day4.AddHours(9), 35, offset);
+        var d3PendingNew = MakeSlice("slack", "Slack", day3.AddHours(15), 20, offset);
+        var pending = new[] { d4Saved, d4PendingNew, d4PendingNew, d3PendingNew };
+
+        UsageReportSnapshot MakeSnap(UsageReportEvidence? ev) => new(
+            pending,
+            new UsageReportSnapshot.LiveVisit(
+                new AppUsageRecord
+                {
+                    ProcessName = "msedge",
+                    ApplicationName = "Microsoft Edge",
+                    WindowTitle = "Live Tab",
+                    WindowHandle = (IntPtr)99,
+                    ProcessId = 4321,
+                    Date = day4,
+                    StartTime = day4.AddHours(10),
+                    IsFocused = true,
+                    _accumulatedDuration = TimeSpan.FromSeconds(18)
+                },
+                new TaskCompletionSource<UsageSlice?>().Task),
+            ev);
+
+        // Compare Range: Legacy vs Cold vs Warm (with evidence observation).
+        var evLegacy = new UsageReportEvidence([d4Saved.StorageKey], [d4Saved.StorageKey, d4PendingNew.StorageKey]);
+        var legacyRows = db.GetDashboardRecordsWithLive(day1, day4, MakeSnap(evLegacy))!;
+        var legacyUsage = DashboardUsage.Calculate(legacyRows, day1, day4, now);
+        var legacyListed = DashboardUsage.ListedApps(legacyUsage.Visits).ToArray();
+        var legacyMost = DashboardUsage.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
+        var legacyDaily = ChartHelper.CalculateDailyHours(legacyUsage.ActiveVisits, day1, 4, now);
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var evNew = new UsageReportEvidence([d4Saved.StorageKey], [d4Saved.StorageKey, d4PendingNew.StorageKey]);
+            var report = db.GetRangeReportWithLive(day1, day4, MakeSnap(evNew), now)!;
+            AssertRangeParity(legacyUsage, legacyListed, legacyMost, legacyDaily, report);
+            Assert.IsTrue(evNew.Committed.SetEquals(evLegacy.Committed));
+            Assert.AreEqual(evLegacy.HasMissing, evNew.HasMissing);
+            Assert.AreEqual((IntPtr)99, report.MostUsed.Record.WindowHandle);
+            Assert.AreEqual(4321, report.MostUsed.Record.ProcessId);
+        }
+
+        // Compare Daily (Cold & Warm) on both finalized Day 1 and live+pending Day 4.
+        foreach (var targetDay in new[] { day1, day2, day3, day4 })
+        {
+            var legacyHourly = new List<AppUsageRecord>();
+            var evLegD = new UsageReportEvidence([d4Saved.StorageKey]);
+            var legDetail = db.GetDetailRecordsWithLive(targetDay, MakeSnap(evLegD), legacyHourly, requireHistory: true)!;
+            var legUsageD = DashboardUsage.Calculate(legacyHourly, targetDay, targetDay, now);
+            var legListedD = DashboardUsage.ListedApps(legUsageD.Visits).ToArray();
+            var legMostD = DashboardUsage.RankApps(legUsageD.ActiveVisits).FirstOrDefault();
+            var legHoursD = ChartHelper.CalculateHourlyHours(legUsageD.ActiveVisits, Eastern, now, out var legHasD);
+
+            for (int pass = 0; pass < 2; pass++)
+            {
+                var evNewD = new UsageReportEvidence([d4Saved.StorageKey]);
+                var rep = db.GetDailyReportWithLive(targetDay, MakeSnap(evNewD), now, Eastern, requireHistory: true)!;
+                AssertDailyParity(legUsageD, legListedD, legMostD, legHoursD, legHasD, legDetail, rep);
+                Assert.AreEqual(evLegD.ListedOpenVisit, evNewD.ListedOpenVisit);
+                Assert.IsTrue(evNewD.Committed.SetEquals(evLegD.Committed));
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task FinalizedDayCache_SaveSliceAndWriterDrain_InvalidatesOnlyAffectedDay()
+    {
+        var day1 = new DateTime(2026, 6, 1);
+        var day2 = new DateTime(2026, 6, 2);
+        var day3 = new DateTime(2026, 6, 3);
+        var now = day3.AddDays(1);
+        var snap = new UsageReportSnapshot([], null, null);
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice("appA", "App A", day1.AddHours(9), 60, TimeSpan.Zero)));
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice("appB", "App B", day2.AddHours(9), 120, TimeSpan.Zero)));
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice("appC", "App C", day3.AddHours(9), 180, TimeSpan.Zero)));
+
+        // Prime warm cache.
+        var initial = db.GetRangeReportWithLive(day1, day3, snap, now)!;
+        Assert.AreEqual(TimeSpan.FromSeconds(360), initial.Summary.Total);
+        Assert.AreEqual(TimeSpan.FromSeconds(120), db.GetDailyReportWithLive(day2, snap, now, TimeZoneInfo.Utc, requireHistory: true)!.Summary.Total);
+
+        // Save new slice on day2 (plus duplicate replay).
+        var added = MakeSlice("appB", "App B", day2.AddHours(11), 90, TimeSpan.Zero);
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(added));
+        Assert.AreEqual(PersistenceResult.DuplicateIgnored, db.SaveSliceWithResult(added));
+
+        var afterDirect = db.GetRangeReportWithLive(day1, day3, snap, now)!;
+        Assert.AreEqual(TimeSpan.FromSeconds(450), afterDirect.Summary.Total);
+        Assert.AreEqual(210.0 / 3600.0, afterDirect.DailyHours![1], 1e-9);
+        Assert.AreEqual(TimeSpan.FromSeconds(210), db.GetDailyReportWithLive(day2, snap, now, TimeZoneInfo.Utc, requireHistory: true)!.Summary.Total);
+
+        // Save via UsageSliceWriter on day3 and verify invalidation after drain.
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
+        try
+        {
+            writer.Enqueue(MakeSlice("appC", "App C", day3.AddHours(14), 30, TimeSpan.Zero));
+            Assert.IsTrue(await writer.WaitForDrainAsync());
+        }
+        finally
+        {
+            writer.Stop();
+        }
+
+        var afterDrain = db.GetRangeReportWithLive(day1, day3, snap, now)!;
+        Assert.AreEqual(TimeSpan.FromSeconds(480), afterDrain.Summary.Total);
+        Assert.AreEqual(210.0 / 3600.0, afterDrain.DailyHours![2], 1e-9);
+    }
+
+    [TestMethod]
+    public void FinalizedDayCache_ExternalDatabaseMutation_InvalidatesViaDataVersion()
+    {
+        var day = new DateTime(2026, 6, 10);
+        var now = day.AddDays(2);
+        var snap = new UsageReportSnapshot([], null, null);
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice("editor", "Editor", day.AddHours(9), 60, TimeSpan.Zero)));
+
+        // Prime both range and daily warm caches.
+        Assert.AreEqual(TimeSpan.FromSeconds(60), db.GetRangeReportWithLive(day, day, snap, now)!.Summary.Total);
+        Assert.AreEqual(TimeSpan.FromSeconds(60), db.GetDailyReportWithLive(day, snap, now, TimeZoneInfo.Utc, requireHistory: true)!.Summary.Total);
+
+        using var external = new SqliteConnection($"Data Source={DatabasePath};Mode=ReadWrite;Pooling=False");
+        external.Open();
+
+        // 1. External INSERT
+        using (var cmd = external.CreateCommand())
+        {
+            cmd.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused)
+                VALUES ('2026-06-10', 'browser', 'Browser', '2026-06-10T10:00:00Z', '2026-06-10T10:02:00Z', 120000, 0);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+        Assert.AreEqual(TimeSpan.FromSeconds(180), db.GetRangeReportWithLive(day, day, snap, now)!.Summary.Total);
+        Assert.AreEqual(TimeSpan.FromSeconds(180), db.GetDailyReportWithLive(day, snap, now, TimeZoneInfo.Utc, requireHistory: true)!.Summary.Total);
+
+        // 2. External UPDATE
+        using (var cmd = external.CreateCommand())
+        {
+            cmd.CommandText = "UPDATE app_usage SET duration = 30000 WHERE process_name = 'editor';";
+            cmd.ExecuteNonQuery();
+        }
+        Assert.AreEqual(TimeSpan.FromSeconds(150), db.GetRangeReportWithLive(day, day, snap, now)!.Summary.Total);
+
+        // 3. External DELETE
+        using (var cmd = external.CreateCommand())
+        {
+            cmd.CommandText = "DELETE FROM app_usage WHERE process_name = 'browser';";
+            cmd.ExecuteNonQuery();
+        }
+        var finalRange = db.GetRangeReportWithLive(day, day, snap, now)!;
+        Assert.AreEqual(TimeSpan.FromSeconds(30), finalRange.Summary.Total);
+        Assert.HasCount(1, finalRange.ListedApps);
+        Assert.AreEqual("editor", finalRange.MostUsed.ProcessName);
+    }
+
+    [TestMethod]
+    public void FinalizedDayCache_ResetAndRebuild_ClearsStaleSummariesAndRecoversCleanly()
+    {
+        var day = new DateTime(2026, 6, 15);
+        var now = day.AddDays(1);
+        var snap = new UsageReportSnapshot([], null, null);
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice("editor", "Editor", day.AddHours(9), 100, TimeSpan.Zero)));
+        Assert.AreEqual(TimeSpan.FromSeconds(100), db.GetRangeReportWithLive(day, day, snap, now)!.Summary.Total);
+        Assert.AreEqual(TimeSpan.FromSeconds(100), db.GetDailyReportWithLive(day, snap, now, TimeZoneInfo.Utc, requireHistory: true)!.Summary.Total);
+
+        var writer = new UsageSliceWriter(db, (_, _, _) => { });
+        try
+        {
+            Assert.IsTrue(writer.Reset());
+        }
+        finally
+        {
+            writer.Stop();
+        }
+
+        var emptyRange = db.GetRangeReportWithLive(day, day, snap, now)!;
+        Assert.AreEqual(TimeSpan.Zero, emptyRange.Summary.Total);
+        Assert.IsEmpty(emptyRange.ListedApps);
+        Assert.AreEqual(0.0, emptyRange.DailyHours![0], 1e-12);
+
+        var emptyDaily = db.GetDailyReportWithLive(day, snap, now, TimeZoneInfo.Utc, requireHistory: true)!;
+        Assert.AreEqual(TimeSpan.Zero, emptyDaily.Summary.Total);
+        Assert.IsEmpty(emptyDaily.DetailRows!);
+        Assert.AreEqual(0.0, emptyDaily.HourlyHours!.Sum(), 1e-12);
+
+        // Write fresh data after Reset and verify reports reflect it.
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice("terminal", "Terminal", day.AddHours(14), 45, TimeSpan.Zero)));
+        var rebuilt = db.GetRangeReportWithLive(day, day, snap, now)!;
+        Assert.AreEqual(TimeSpan.FromSeconds(45), rebuilt.Summary.Total);
+        Assert.AreEqual("terminal", rebuilt.MostUsed.ProcessName);
+    }
+
+    [TestMethod]
+    public void FinalizedDayCache_TimezoneSwitchAndClearCachedData_PreservesExactHourlyBins()
+    {
+        var day = new DateTime(2026, 12, 10);
+        var now = day.AddDays(2);
+        var snap = new UsageReportSnapshot([], null, null);
+        // 20:30..21:30 -05:00 = 01:30..02:30 UTC = 10:30..11:30 Asia/Tokyo
+        var start = new DateTimeOffset(2026, 12, 10, 20, 30, 0, TimeSpan.FromHours(-5));
+        var end = start.AddHours(1);
+        Assert.IsTrue(UsageSlice.TryCreate("editor", "Editor", "", start, end, TimeSpan.FromHours(1), out var slice));
+
+        using var db = OpenDatabase();
+        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice!));
+
+        foreach (var zone in new[] { Eastern, TimeZoneInfo.Utc, Tokyo, Eastern })
+        {
+            var raw = db.GetRawRecordsForDateRange(day, day);
+            var expectedHours = ChartHelper.CalculateHourlyHours(raw, zone, now, out var expectedHas);
+            var rep = db.GetDailyReportWithLive(day, snap, now, zone, requireHistory: true)!;
+            AssertHourlyParity(expectedHours, expectedHas, rep.HourlyHours!, rep.HasHourlySlot!);
+        }
+
+        // Clearing TimeZoneInfo cache replaces TimeZoneInfo.Local instance and must cleanly invalidate.
+        TimeZoneInfo.ClearCachedData();
+        var afterClear = db.GetDailyReportWithLive(day, snap, now, TimeZoneInfo.Local, requireHistory: true)!;
+        var expectedLocal = ChartHelper.CalculateHourlyHours(db.GetRawRecordsForDateRange(day, day), TimeZoneInfo.Local, now, out var expectedLocalHas);
+        AssertHourlyParity(expectedLocal, expectedLocalHas, afterClear.HourlyHours!, afterClear.HasHourlySlot!);
+    }
+
+    [TestMethod]
+    public void ReportEngine_DstFallBackSpringForwardAndSkewedLive_MatchesLegacyExact()
+    {
+        var springDay = new DateTime(2026, 3, 8);
+        var fallDay = new DateTime(2026, 11, 1);
+        var now = fallDay.AddDays(2);
+
+        using var db = OpenDatabase();
+        // Spring-forward: 01:50 EST -> 03:10 EDT (20 min)
+        var springSlice = MakeExactSlice("editor", "Editor",
+            new DateTimeOffset(2026, 3, 8, 1, 50, 0, TimeSpan.FromHours(-5)),
+            new DateTimeOffset(2026, 3, 8, 3, 10, 0, TimeSpan.FromHours(-4)));
+        // Fall-back: 01:50 EDT -> 01:10 EST (20 min), plus disjoint 1st/2nd occurrences and overlap
+        var fallCross = MakeExactSlice("editor", "Editor",
+            new DateTimeOffset(2026, 11, 1, 1, 50, 0, TimeSpan.FromHours(-4)),
+            new DateTimeOffset(2026, 11, 1, 1, 10, 0, TimeSpan.FromHours(-5)));
+        var fallFirstA = MakeExactSlice("browser", "Browser",
+            new DateTimeOffset(2026, 11, 1, 1, 10, 0, TimeSpan.FromHours(-4)),
+            new DateTimeOffset(2026, 11, 1, 1, 30, 0, TimeSpan.FromHours(-4)));
+        var fallFirstB = MakeExactSlice("browser", "Browser",
+            new DateTimeOffset(2026, 11, 1, 1, 15, 0, TimeSpan.FromHours(-4)),
+            new DateTimeOffset(2026, 11, 1, 1, 35, 0, TimeSpan.FromHours(-4)));
+        var fallSecond = MakeExactSlice("browser", "Browser",
+            new DateTimeOffset(2026, 11, 1, 1, 20, 0, TimeSpan.FromHours(-5)),
+            new DateTimeOffset(2026, 11, 1, 1, 40, 0, TimeSpan.FromHours(-5)));
+
+        foreach (var s in new[] { springSlice, fallCross, fallFirstA, fallFirstB, fallSecond })
+            Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(s));
+
+        // Legacy offset-less fall-back row
+        using (var conn = new SqliteConnection($"Data Source={DatabasePath};Pooling=False"))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO app_usage (date, process_name, app_name, start_time, end_time, duration, is_focused)
+                VALUES ('2026-11-01', 'legacy-dst', 'Legacy DST', '2026-11-01T04:00:00', '2026-11-01T05:00:00', 3600000, 0);
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        // Verify range parity Cold & Warm across spring -> fall
+        var emptySnap = new UsageReportSnapshot([], null, null);
+        var legRows = db.GetDashboardRecordsWithLive(springDay, fallDay, emptySnap)!;
+        var legUsage = DashboardUsage.Calculate(legRows, springDay, fallDay, now);
+        var legListed = DashboardUsage.ListedApps(legUsage.Visits).ToArray();
+        var legMost = DashboardUsage.RankApps(legUsage.ActiveVisits).FirstOrDefault();
+        var legDaily = ChartHelper.CalculateDailyHours(legUsage.ActiveVisits, springDay, (fallDay - springDay).Days + 1, now);
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var rep = db.GetRangeReportWithLive(springDay, fallDay, emptySnap, now)!;
+            AssertRangeParity(legUsage, legListed, legMost, legDaily, rep);
+        }
+
+        // Verify fall-back day hourly parity in Eastern (repeated 1 AM hour!) Cold & Warm
+        var legFallHourly = new List<AppUsageRecord>();
+        var legFallDetail = db.GetDetailRecordsWithLive(fallDay, emptySnap, legFallHourly, requireHistory: true)!;
+        var legFallUsage = DashboardUsage.Calculate(legFallHourly, fallDay, fallDay, now);
+        var legFallHours = ChartHelper.CalculateHourlyHours(legFallUsage.ActiveVisits, Eastern, now, out var legFallHas);
+        Assert.IsTrue(legFallHas[(1 << 1) | 1], "Expected repeated 1 AM slot on fall-back day.");
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            var rep = db.GetDailyReportWithLive(fallDay, emptySnap, now, Eastern, requireHistory: true)!;
+            AssertDailyParity(
+                legFallUsage,
+                DashboardUsage.ListedApps(legFallUsage.Visits).ToArray(),
+                DashboardUsage.RankApps(legFallUsage.ActiveVisits).FirstOrDefault(),
+                legFallHours, legFallHas, legFallDetail, rep);
+        }
+
+        // Short (<5s) open live visit with non-zero WindowHandle must NOT overwrite an existing app's DisplayName/WindowHandle.
+        var shortLiveSnap = new UsageReportSnapshot([],
+            new UsageReportSnapshot.LiveVisit(
+                new AppUsageRecord
+                {
+                    ProcessName = "browser",
+                    ApplicationName = "Should Not Overwrite",
+                    Date = fallDay,
+                    StartTime = fallDay.AddHours(10),
+                    IsFocused = true,
+                    WindowHandle = (IntPtr)777,
+                    _accumulatedDuration = TimeSpan.FromSeconds(2)
+                },
+                new TaskCompletionSource<UsageSlice?>().Task),
+            null);
+        var shortRange = db.GetRangeReportWithLive(fallDay, fallDay, shortLiveSnap, fallDay.AddHours(11))!;
+        Assert.AreEqual("Browser", shortRange.ListedApps.Single(a => a.ProcessName == "browser").Record.DisplayName);
+        Assert.AreEqual(IntPtr.Zero, shortRange.ListedApps.Single(a => a.ProcessName == "browser").Record.WindowHandle);
+
+        // ARN-303: Skewed backward-clock live visit (EndTime > now while Date == today)
+        var skewedToday = fallDay;
+        var skewedNow = fallDay.AddHours(10); // wall clock stepped back before live EndTime (10:05)
+        var skewedSnap = new UsageReportSnapshot([],
+            new UsageReportSnapshot.LiveVisit(
+                new AppUsageRecord
+                {
+                    ProcessName = "skewed-app",
+                    ApplicationName = "Skewed App",
+                    Date = skewedToday,
+                    StartTime = fallDay.AddHours(10).AddMinutes(4),
+                    IsFocused = true,
+                    _accumulatedDuration = TimeSpan.FromMinutes(1)
+                },
+                new TaskCompletionSource<UsageSlice?>().Task),
+            null);
+
+        var legSkewRows = db.GetDashboardRecordsWithLive(fallDay, fallDay, skewedSnap)!;
+        var legSkewUsage = DashboardUsage.Calculate(legSkewRows, fallDay, fallDay, skewedNow);
+        var legSkewDaily = ChartHelper.CalculateDailyHours(legSkewUsage.ActiveVisits, fallDay, 1, skewedNow);
+        var repSkewRange = db.GetRangeReportWithLive(fallDay, fallDay, skewedSnap, skewedNow)!;
+        AssertRangeParity(
+            legSkewUsage,
+            DashboardUsage.ListedApps(legSkewUsage.Visits).ToArray(),
+            DashboardUsage.RankApps(legSkewUsage.ActiveVisits).FirstOrDefault(),
+            legSkewDaily,
+            repSkewRange);
+        Assert.IsTrue(repSkewRange.ListedApps.Any(a => a.ProcessName == "skewed-app"));
+    }
+
+    [TestMethod]
+    public void ReportEngine_RandomizedLedgersAndOverlays_MatchesLegacyPipeline()
+    {
+        var processes = new[] { "Code", "Code (x64)", "msedge", "Idle / Away", "dwm", "cmd", "notepad" };
+
+        PropertyCheck.ForAll(
+            generate: rng =>
+            {
+                int seed = rng.NextInt(1, 100_000);
+                int days = rng.NextInt(1, 6);
+                int rows = rng.NextInt(1, 25);
+                int pendingCount = rng.NextInt(0, 4);
+                bool hasLive = rng.NextBool(0.6);
+                return (seed, days, rows, pendingCount, hasLive);
+            },
+            property: spec =>
+            {
+                string dbPath = CreateTrialDbPath();
+                try
+                {
+                    var rng = new Random(spec.seed);
+                    var startDay = new DateTime(2026, 8, 1);
+                    var endDay = startDay.AddDays(spec.days - 1);
+                    var now = endDay.AddHours(20);
+                    var offset = TimeSpan.FromHours(-4);
+
+                    using var db = OpenDatabaseAt(dbPath);
+                    var pending = new List<UsageSlice>();
+                    for (int i = 0; i < spec.rows; i++)
+                    {
+                        var day = startDay.AddDays(rng.Next(spec.days));
+                        var proc = processes[rng.Next(processes.Length)];
+                        var start = day.AddHours(8).AddSeconds(rng.Next(0, 36000));
+                        int sec = rng.Next(1, 180);
+                        var slice = MakeSlice(proc, proc == "cmd" ? "Microsoft® Windows® Operating System" : proc + " App", start, sec, offset);
+                        Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
+                        if (pending.Count < spec.pendingCount && rng.NextDouble() < 0.3)
+                            pending.Add(slice);
+                    }
+                    while (pending.Count < spec.pendingCount)
+                    {
+                        var day = startDay.AddDays(rng.Next(spec.days));
+                        var proc = processes[rng.Next(processes.Length)];
+                        pending.Add(MakeSlice(proc, proc + " Pending", day.AddHours(19).AddMinutes(pending.Count), 15, offset));
+                    }
+
+                    UsageReportSnapshot MakeSnap() => new(
+                        [.. pending],
+                        spec.hasLive ? new UsageReportSnapshot.LiveVisit(
+                            new AppUsageRecord
+                            {
+                                ProcessName = processes[rng.Next(processes.Length)],
+                                ApplicationName = "Live App",
+                                Date = endDay,
+                                StartTime = endDay.AddHours(19).AddMinutes(30),
+                                IsFocused = true,
+                                WindowHandle = (IntPtr)7,
+                                _accumulatedDuration = TimeSpan.FromSeconds(12)
+                            },
+                            new TaskCompletionSource<UsageSlice?>().Task) : null,
+                        null);
+
+                    // Snapshot live proc deterministically before comparing
+                    var snapForLegacy = MakeSnap();
+                    var liveProc = snapForLegacy.Live?.UnrepresentedRecord?.ProcessName;
+                    UsageReportSnapshot CloneSnap() => new(
+                        [.. pending],
+                        liveProc != null ? new UsageReportSnapshot.LiveVisit(
+                            new AppUsageRecord
+                            {
+                                ProcessName = liveProc,
+                                ApplicationName = "Live App",
+                                Date = endDay,
+                                StartTime = endDay.AddHours(19).AddMinutes(30),
+                                IsFocused = true,
+                                WindowHandle = (IntPtr)7,
+                                _accumulatedDuration = TimeSpan.FromSeconds(12)
+                            },
+                            new TaskCompletionSource<UsageSlice?>().Task) : null,
+                        null);
+
+                    var legRows = db.GetDashboardRecordsWithLive(startDay, endDay, CloneSnap())!;
+                    var legUsage = DashboardUsage.Calculate(legRows, startDay, endDay, now);
+                    var legListed = DashboardUsage.ListedApps(legUsage.Visits).ToArray();
+                    var legMost = DashboardUsage.RankApps(legUsage.ActiveVisits).FirstOrDefault();
+                    var legDaily = ChartHelper.CalculateDailyHours(legUsage.ActiveVisits, startDay, spec.days, now);
+
+                    // Cold then Warm
+                    for (int pass = 0; pass < 2; pass++)
+                    {
+                        var rep = db.GetRangeReportWithLive(startDay, endDay, CloneSnap(), now)!;
+                        AssertRangeParity(legUsage, legListed, legMost, legDaily, rep);
+                    }
+                }
+                finally
+                {
+                    CleanupTrialDb(dbPath);
+                }
+            },
+            trials: 40);
+    }
+
+    private static UsageSlice MakeSlice(string process, string appName, DateTime startLocal, int seconds, TimeSpan offset)
+    {
+        var s = new DateTimeOffset(startLocal, offset);
+        Assert.IsTrue(UsageSlice.TryCreate(process, appName, "", s, s.AddSeconds(seconds), TimeSpan.FromSeconds(seconds), out var slice));
+        return slice!;
+    }
+
+    private static UsageSlice MakeExactSlice(string process, string appName, DateTimeOffset start, DateTimeOffset end)
+    {
+        Assert.IsTrue(UsageSlice.TryCreate(process, appName, "", start, end, end - start, out var slice));
+        return slice!;
+    }
+
+    private string CreateTrialDbPath() => Path.Combine(Path.GetDirectoryName(DatabasePath)!, $"trial_{Guid.NewGuid():N}.db");
+
+    private static DatabaseService OpenDatabaseAt(string path)
+    {
+        var db = new DatabaseService(path);
+        Assert.IsTrue(db.IsDatabaseInitialized());
+        return db;
+    }
+
+    private static void CleanupTrialDb(string path)
+    {
+        SqliteConnection.ClearAllPools();
+        foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" })
+        {
+            var f = path + suffix;
+            if (File.Exists(f)) File.Delete(f);
+        }
+    }
+
+    private static void AssertRangeParity(
+        DashboardUsage legUsage,
+        (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] legListed,
+        (string ProcessName, AppUsageRecord Record, TimeSpan Duration) legMost,
+        double[] legDaily,
+        DashboardReport rep)
+    {
+        Assert.AreEqual(legUsage.Total, rep.Summary.Total);
+        Assert.AreEqual(legUsage.DailyAverage, rep.Summary.DailyAverage);
+        Assert.AreEqual(legUsage.IdleTotal, rep.Summary.IdleTotal);
+        Assert.AreEqual(legMost.ProcessName, rep.MostUsed.ProcessName);
+        Assert.AreEqual(legMost.Duration, rep.MostUsed.Duration);
+        Assert.AreEqual(legMost.Record?.DisplayName, rep.MostUsed.Record?.DisplayName);
+        Assert.HasCount(legListed.Length, rep.ListedApps);
+        for (int i = 0; i < legListed.Length; i++)
+        {
+            Assert.AreEqual(legListed[i].ProcessName, rep.ListedApps[i].ProcessName);
+            Assert.AreEqual(legListed[i].Duration, rep.ListedApps[i].Duration);
+            Assert.AreEqual(legListed[i].Record.DisplayName, rep.ListedApps[i].Record.DisplayName);
+        }
+        Assert.IsNotNull(rep.DailyHours);
+        Assert.HasCount(legDaily.Length, rep.DailyHours);
+        for (int i = 0; i < legDaily.Length; i++)
+            Assert.AreEqual(legDaily[i], rep.DailyHours[i], 1e-12);
+    }
+
+    private static void AssertDailyParity(
+        DashboardUsage legUsage,
+        (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] legListed,
+        (string ProcessName, AppUsageRecord Record, TimeSpan Duration) legMost,
+        double[] legHours,
+        bool[] legHas,
+        List<AppUsageRecord> legDetail,
+        DashboardReport rep)
+    {
+        Assert.AreEqual(legUsage.Total, rep.Summary.Total);
+        Assert.AreEqual(legUsage.DailyAverage, rep.Summary.DailyAverage);
+        Assert.AreEqual(legUsage.IdleTotal, rep.Summary.IdleTotal);
+        Assert.AreEqual(legMost.ProcessName, rep.MostUsed.ProcessName);
+        Assert.AreEqual(legMost.Duration, rep.MostUsed.Duration);
+        Assert.HasCount(legListed.Length, rep.ListedApps);
+        for (int i = 0; i < legListed.Length; i++)
+        {
+            Assert.AreEqual(legListed[i].ProcessName, rep.ListedApps[i].ProcessName);
+            Assert.AreEqual(legListed[i].Duration, rep.ListedApps[i].Duration);
+        }
+        AssertHourlyParity(legHours, legHas, rep.HourlyHours!, rep.HasHourlySlot!);
+        Assert.IsNotNull(rep.DetailRows);
+        Assert.HasCount(legDetail.Count, rep.DetailRows);
+        for (int i = 0; i < legDetail.Count; i++)
+        {
+            Assert.AreEqual(legDetail[i].ProcessName, rep.DetailRows[i].ProcessName);
+            Assert.AreEqual(legDetail[i].DisplayName, rep.DetailRows[i].DisplayName);
+            Assert.AreEqual(legDetail[i].Duration, rep.DetailRows[i].Duration);
+            Assert.AreEqual(legDetail[i].WindowHandle, rep.DetailRows[i].WindowHandle);
+            Assert.AreEqual(legDetail[i].WindowTitle, rep.DetailRows[i].WindowTitle);
+        }
+    }
+
+    private static void AssertHourlyParity(double[] expectedHours, bool[] expectedHas, double[] actualHours, bool[] actualHas)
+    {
+        Assert.HasCount(48, actualHours);
+        Assert.HasCount(48, actualHas);
+        for (int i = 0; i < 48; i++)
+        {
+            Assert.AreEqual(expectedHas[i], actualHas[i], $"Slot {i} presence mismatch");
+            Assert.AreEqual(expectedHours[i], actualHours[i], 1e-12, $"Slot {i} hours mismatch");
+        }
+    }
+}
