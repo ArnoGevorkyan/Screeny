@@ -2,8 +2,6 @@
 using LiveChartsCore;
 using LiveChartsCore.SkiaSharpView;
 using LiveChartsCore.SkiaSharpView.Painting;
-using LiveChartsCore.Defaults;
-using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using SkiaSharp;
 #endif
@@ -18,9 +16,6 @@ using System.Runtime.InteropServices;
 
 namespace ScreenTimeTracker.Helpers
 {
-    /// <summary>
-    /// Helper class for chart visualization and time formatting
-    /// </summary>
     public class ChartHelper
     {
         private struct IntervalSlot
@@ -31,6 +26,15 @@ namespace ScreenTimeTracker.Helpers
             public long CurEnd;
             public long MergedTicks;
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static ReadOnlySpan<AppUsageRecord> AsSpan(IEnumerable<AppUsageRecord> records) =>
+            records switch
+            {
+                List<AppUsageRecord> list => CollectionsMarshal.AsSpan(list),
+                AppUsageRecord[] array => array,
+                _ => CollectionsMarshal.AsSpan(records.ToList())
+            };
 
         internal static double[] CalculateDailyHours(
             IEnumerable<AppUsageRecord> usageRecords,
@@ -43,16 +47,7 @@ namespace ScreenTimeTracker.Helpers
 
             long rangeStartTicks = rangeStartDate.Date.Ticks;
             long rangeEndTicks = rangeStartTicks + (long)daysToShow * TimeSpan.TicksPerDay;
-            long nowTicks = now.Ticks;
-
-            ReadOnlySpan<AppUsageRecord> span = usageRecords switch
-            {
-                List<AppUsageRecord> list => CollectionsMarshal.AsSpan(list),
-                AppUsageRecord[] array => array,
-                _ => CollectionsMarshal.AsSpan(usageRecords.ToList())
-            };
-
-            ComputeDailyFromSpan(span, rangeStartTicks, rangeEndTicks, nowTicks, values);
+            ComputeDailyFromSpan(AsSpan(usageRecords), rangeStartTicks, rangeEndTicks, now.Ticks, values);
             return values;
         }
 
@@ -106,17 +101,11 @@ namespace ScreenTimeTracker.Helpers
             startTicks = record.StartTime.Ticks;
             long wallDurTicks = record.Duration.Ticks;
             if (record.EndTime is { } end)
-            {
                 endTicks = wallDurTicks > 0 ? startTicks + wallDurTicks : end.Ticks;
-            }
             else if (record.IsFocused)
-            {
                 endTicks = nowTicks > startTicks ? nowTicks : startTicks + wallDurTicks;
-            }
             else
-            {
                 endTicks = startTicks + wallDurTicks;
-            }
 
             isCaptured = false;
             return endTicks > startTicks;
@@ -125,6 +114,29 @@ namespace ScreenTimeTracker.Helpers
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static long FinalizeSlotTicks(in IntervalSlot slot) =>
             slot.Count == 0 ? 0 : slot.MergedTicks + (slot.CurEnd - slot.CurStart);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static long ResolveSlotTicks(in IntervalSlot slot, int bucket, int[] offsets, long[] startBuf, long[] endBuf) =>
+            slot.OutOfOrder
+                ? MergeAndSumTicks(startBuf.AsSpan(offsets[bucket], slot.Count), endBuf.AsSpan(offsets[bucket], slot.Count))
+                : FinalizeSlotTicks(in slot);
+
+        private static void AssignOutOfOrderOffsets(
+            IntervalSlot[] slots,
+            int baseBucket,
+            int[] offsets,
+            int[] cursors,
+            ref int totalOutOfOrder)
+        {
+            for (int i = 0; i < slots.Length; i++)
+            {
+                if (!slots[i].OutOfOrder) continue;
+                int bucket = baseBucket + i;
+                offsets[bucket] = totalOutOfOrder;
+                cursors[bucket] = totalOutOfOrder;
+                totalOutOfOrder += slots[i].Count;
+            }
+        }
 
         private static void ComputeDailyFromSpan(
             ReadOnlySpan<AppUsageRecord> records,
@@ -189,22 +201,9 @@ namespace ScreenTimeTracker.Helpers
             int totalOutOfOrder = 0;
             var offsets = ArrayPool<int>.Shared.Rent(bucketCount);
             var cursors = ArrayPool<int>.Shared.Rent(bucketCount);
-            for (int i = 0; i < daysToShow; i++)
-            {
-                if (capturedSlots[i].OutOfOrder)
-                {
-                    offsets[i] = totalOutOfOrder;
-                    cursors[i] = totalOutOfOrder;
-                    totalOutOfOrder += capturedSlots[i].Count;
-                }
-                if (wallSlots != null && wallSlots[i].OutOfOrder)
-                {
-                    int wallBucket = daysToShow + i;
-                    offsets[wallBucket] = totalOutOfOrder;
-                    cursors[wallBucket] = totalOutOfOrder;
-                    totalOutOfOrder += wallSlots[i].Count;
-                }
-            }
+            AssignOutOfOrderOffsets(capturedSlots, 0, offsets, cursors, ref totalOutOfOrder);
+            if (wallSlots != null)
+                AssignOutOfOrderOffsets(wallSlots, daysToShow, offsets, cursors, ref totalOutOfOrder);
 
             var startBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
             var endBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
@@ -251,16 +250,9 @@ namespace ScreenTimeTracker.Helpers
 
                 for (int i = 0; i < daysToShow; i++)
                 {
-                    long totalTicks = capturedSlots[i].OutOfOrder
-                        ? MergeAndSumTicks(startBuf.AsSpan(offsets[i], capturedSlots[i].Count), endBuf.AsSpan(offsets[i], capturedSlots[i].Count), sortRequired: true)
-                        : FinalizeSlotTicks(in capturedSlots[i]);
+                    long totalTicks = ResolveSlotTicks(in capturedSlots[i], i, offsets, startBuf, endBuf);
                     if (wallSlots != null)
-                    {
-                        int wallBucket = daysToShow + i;
-                        totalTicks += wallSlots[i].OutOfOrder
-                            ? MergeAndSumTicks(startBuf.AsSpan(offsets[wallBucket], wallSlots[i].Count), endBuf.AsSpan(offsets[wallBucket], wallSlots[i].Count), sortRequired: true)
-                            : FinalizeSlotTicks(in wallSlots[i]);
-                    }
+                        totalTicks += ResolveSlotTicks(in wallSlots[i], daysToShow + i, offsets, startBuf, endBuf);
                     if (totalTicks > 0)
                         values[i] = Math.Min(24.0, totalTicks / (double)TimeSpan.TicksPerHour);
                 }
@@ -285,18 +277,11 @@ namespace ScreenTimeTracker.Helpers
             var slots = new IntervalSlot[48];
             bool anyOutOfOrder = false;
             bool supportsDst = zone.SupportsDaylightSavingTime;
-            long fixedOffsetTicks = supportsDst ? 0 : zone.BaseUtcOffset.Ticks;
             long cachedUtcDay = long.MinValue;
             bool cachedDayConstant = !supportsDst;
-            long cachedDayOffsetTicks = fixedOffsetTicks;
+            long cachedDayOffsetTicks = supportsDst ? 0 : zone.BaseUtcOffset.Ticks;
             long nowTicks = now.Ticks;
-
-            ReadOnlySpan<AppUsageRecord> span = records switch
-            {
-                List<AppUsageRecord> list => CollectionsMarshal.AsSpan(list),
-                AppUsageRecord[] array => array,
-                _ => CollectionsMarshal.AsSpan(records.ToList())
-            };
+            var span = AsSpan(records);
 
             for (int i = 0; i < span.Length; i++)
                 ProcessHourlyRecord(span[i], zone, supportsDst, nowTicks, ref cachedUtcDay, ref cachedDayConstant, ref cachedDayOffsetTicks, slots, ref anyOutOfOrder, null, null, null);
@@ -305,11 +290,9 @@ namespace ScreenTimeTracker.Helpers
             {
                 for (int i = 0; i < 48; i++)
                 {
-                    ref readonly var slot = ref slots[i];
-                    if (slot.Count == 0) continue;
+                    if (slots[i].Count == 0) continue;
                     hasSlot[i] = true;
-                    long totalTicks = slot.MergedTicks + (slot.CurEnd - slot.CurStart);
-                    hours[i] = Math.Clamp(totalTicks / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
+                    hours[i] = Math.Clamp(FinalizeSlotTicks(in slots[i]) / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
                 }
                 return hours;
             }
@@ -317,15 +300,7 @@ namespace ScreenTimeTracker.Helpers
             int totalOutOfOrder = 0;
             var offsets = ArrayPool<int>.Shared.Rent(48);
             var cursors = ArrayPool<int>.Shared.Rent(48);
-            for (int i = 0; i < 48; i++)
-            {
-                if (slots[i].OutOfOrder)
-                {
-                    offsets[i] = totalOutOfOrder;
-                    cursors[i] = totalOutOfOrder;
-                    totalOutOfOrder += slots[i].Count;
-                }
-            }
+            AssignOutOfOrderOffsets(slots, 0, offsets, cursors, ref totalOutOfOrder);
 
             var startBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
             var endBuf = ArrayPool<long>.Shared.Rent(totalOutOfOrder);
@@ -336,12 +311,9 @@ namespace ScreenTimeTracker.Helpers
 
                 for (int i = 0; i < 48; i++)
                 {
-                    ref readonly var slot = ref slots[i];
-                    if (slot.Count == 0) continue;
+                    if (slots[i].Count == 0) continue;
                     hasSlot[i] = true;
-                    long totalTicks = slot.OutOfOrder
-                        ? MergeAndSumTicks(startBuf.AsSpan(offsets[i], slot.Count), endBuf.AsSpan(offsets[i], slot.Count), sortRequired: true)
-                        : slot.MergedTicks + (slot.CurEnd - slot.CurStart);
+                    long totalTicks = ResolveSlotTicks(in slots[i], i, offsets, startBuf, endBuf);
                     hours[i] = Math.Clamp(totalTicks / (double)TimeSpan.TicksPerHour, 0.0, 1.0);
                 }
             }
@@ -532,10 +504,10 @@ namespace ScreenTimeTracker.Helpers
             return false;
         }
 
-        private static long MergeAndSumTicks(Span<long> starts, Span<long> ends, bool sortRequired)
+        private static long MergeAndSumTicks(Span<long> starts, Span<long> ends)
         {
             if (starts.Length == 0) return 0;
-            if (sortRequired && starts.Length > 1)
+            if (starts.Length > 1)
                 SortIntervalsByStart(starts, ends);
 
             long curStart = starts[0];
@@ -563,8 +535,6 @@ namespace ScreenTimeTracker.Helpers
 
         private static void SortIntervalsByStart(Span<long> starts, Span<long> ends)
         {
-            // Bounded insertion sort handles nearly-sorted days (scattered legacy rows or appended pending slices)
-            // in O(N), falling back to O(N log N) IntroSort if inversions exceed budget.
             int budget = starts.Length * 4;
             int shifts = 0;
             for (int i = 1; i < starts.Length; i++)
@@ -613,58 +583,77 @@ namespace ScreenTimeTracker.Helpers
         }
 
 #if !UNIT_TEST
-        /// <summary>
-        /// Updates the usage chart with hourly data
-        /// </summary>
-        /// <param name="chart">The chart control to update</param>
-        /// <param name="usageRecords">Collection of usage records to visualize</param>
-        /// <param name="viewMode">The chart view mode (Hourly or Daily)</param>
-        /// <param name="timePeriod">The time period (Daily, Weekly, etc.)</param>
-        /// <param name="selectedDate">The selected date for filtering</param>
-        /// <param name="selectedEndDate">Optional end date for range selection</param>
+        private static SKColor GetSeriesColor()
+        {
+            try
+            {
+                if (Application.Current.Resources.TryGetValue("SystemAccentColor", out object? accentColorObj) &&
+                    accentColorObj is Windows.UI.Color accentColor)
+                    return new SKColor(accentColor.R, accentColor.G, accentColor.B);
+            }
+            catch { }
+            return SKColors.DodgerBlue;
+        }
+
+        private static SolidColorPaint CreateSeparatorPaint() => new(SKColors.LightGray.WithAlpha(100));
+
+        private static Axis[] CreateXAxes(IList<string> labels, double rotation, double minStep) =>
+        [
+            new Axis
+            {
+                Labels = labels,
+                LabelsRotation = rotation,
+                ForceStepToMin = true,
+                MinStep = minStep,
+                TextSize = 11,
+                SeparatorsPaint = CreateSeparatorPaint()
+            }
+        ];
+
+        private static Axis[] CreateYAxes(double maxLimit, double minStep) =>
+        [
+            new Axis
+            {
+                Name = string.Empty,
+                NamePaint = null,
+                NameTextSize = 12,
+                TextSize = 11,
+                MinLimit = 0,
+                MaxLimit = maxLimit,
+                ForceStepToMin = true,
+                MinStep = minStep,
+                Labeler = TimeUtil.FormatHoursForYAxis,
+                SeparatorsPaint = CreateSeparatorPaint()
+            }
+        ];
+
+        private static ColumnSeries<double> CreateColumnSeries(List<double> values, SKColor seriesColor) =>
+            new()
+            {
+                Values = values,
+                Fill = new SolidColorPaint(seriesColor),
+                Stroke = null,
+                Name = "Usage"
+            };
+
         public static void UpdateUsageChart(
-            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart, 
+            LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
             IEnumerable<AppUsageRecord> usageRecords,
             ChartViewMode viewMode,
             TimePeriod timePeriod,
             DateTime selectedDate,
             DateTime? selectedEndDate = null)
         {
-            if (chart == null)
-            {
-                return;
-            }
+            if (chart == null) return;
 
-            // Get system accent color for chart series
-            SKColor seriesColor;
-            
-            // Try to get the system accent color
-            try
-            {
-                if (Application.Current.Resources.TryGetValue("SystemAccentColor", out object? accentColorObj) && 
-                    accentColorObj is Windows.UI.Color accentColor)
-                {
-                    seriesColor = new SKColor(accentColor.R, accentColor.G, accentColor.B);
-                }
-                else
-                {
-                    // Default fallback color if system accent color isn't available
-                    seriesColor = SKColors.DodgerBlue;
-                }
-            }
-            catch
-            {
-                // Fallback color if anything goes wrong
-                seriesColor = SKColors.DodgerBlue;
-            }
-
+            var seriesColor = GetSeriesColor();
             var now = DateTime.Now;
             var today = now.Date;
             var accessibleBars = new List<(string Hour, string Duration)>();
+
             if (viewMode == ChartViewMode.Hourly)
             {
                 var hourlySlots = CalculateHourlyHours(usageRecords, TimeZoneInfo.Local, now, out var hasSlot);
-
                 var nonZeroHours = new List<int>(24);
                 for (int hr = 0; hr < 24; hr++)
                 {
@@ -680,60 +669,45 @@ namespace ScreenTimeTracker.Helpers
                     nonZeroHours.Add(now.Hour);
                 }
 
-                // Determine if we should show a compact view (no empty bars)
                 bool showCompact = selectedEndDate == null &&
                                    (selectedDate.Date == today || selectedDate.Date == today.AddDays(-1));
 
                 List<int> displayHours;
-                int filteredStartHour = 0;
-                int filteredEndHour   = 23;
-
                 if (showCompact)
                 {
-                    // Show only hours that actually have usage
                     displayHours = nonZeroHours;
                 }
                 else
                 {
-                    // Original padding/min-range logic ----------------------
                     int earliestHour = nonZeroHours[0];
-                    int latestHour   = nonZeroHours[^1];
+                    int latestHour = nonZeroHours[^1];
+                    int filteredStartHour;
+                    int filteredEndHour;
 
                     if (nonZeroHours.Count <= 3)
                     {
-                        int middleHour       = (earliestHour + latestHour) / 2;
-                        filteredStartHour    = Math.Clamp(middleHour - 3, 0, earliestHour);
-                        filteredEndHour      = Math.Clamp(middleHour + 3, latestHour, 23);
+                        int middleHour = (earliestHour + latestHour) / 2;
+                        filteredStartHour = Math.Clamp(middleHour - 3, 0, earliestHour);
+                        filteredEndHour = Math.Clamp(middleHour + 3, latestHour, 23);
                     }
                     else
                     {
-                        filteredStartHour    = Math.Max(0, earliestHour - 1);
-                        filteredEndHour      = Math.Min(23, latestHour + 1);
+                        filteredStartHour = Math.Max(0, earliestHour - 1);
+                        filteredEndHour = Math.Min(23, latestHour + 1);
                     }
 
-                    // Ensure at least 6 visible hours
                     while (filteredEndHour - filteredStartHour < 5 && (filteredStartHour > 0 || filteredEndHour < 23))
                     {
                         if (filteredStartHour > 0) filteredStartHour--; else filteredEndHour++;
                     }
 
-                    // For today, never show future hours
-                    if (selectedDate.Date == today)
-                    {
-                        int nowHour = now.Hour;
-                        if (filteredEndHour > nowHour) filteredEndHour = nowHour;
-                    }
-
-                    int spanCount = Math.Max(0, filteredEndHour - filteredStartHour + 1);
-                    displayHours = new List<int>(spanCount);
+                    displayHours = new List<int>(Math.Max(0, filteredEndHour - filteredStartHour + 1));
                     for (int h = filteredStartHour; h <= filteredEndHour; h++)
                         displayHours.Add(h);
                 }
 
-                // Build values + labels ---------------------------------------------------
                 var values = new List<double>(displayHours.Count + 1);
                 var labels = new List<string>(displayHours.Count + 1);
-
                 bool useShortLabels = chart.ActualWidth < 500;
                 bool useMediumLabels = !useShortLabels && chart.ActualWidth < 700;
 
@@ -754,9 +728,7 @@ namespace ScreenTimeTracker.Helpers
                             hasRepeatedHour ? $"{hour} (first occurrence)" : hour);
                     }
                     if (hasRepeatedHour)
-                    {
                         AddBar(hourlySlots[secondIdx], $"{label} (2nd)", $"{hour} (second occurrence)");
-                    }
                 }
 
                 void AddBar(double hours, string axisLabel, string hour)
@@ -770,81 +742,36 @@ namespace ScreenTimeTracker.Helpers
                     }
                 }
 
-                // To avoid the visual "jump" each second, keep the same series instance if one already
-                // exists; otherwise assign the new one.  This prevents LiveCharts from animating in a
-                // fresh collection every tick.
+                // Reuse existing series to avoid visual jump animations on every live tick.
                 if (chart.Series?.FirstOrDefault() is ColumnSeries<double> existingSeries)
                 {
                     existingSeries.Values = values;
                 }
                 else
                 {
-                    chart.Series = new ISeries[]
-                    {
-                        new ColumnSeries<double>
-                        {
-                            Values = values,
-                            Fill = new SolidColorPaint(seriesColor),
-                            Stroke = null,
-                            Padding = 0,
-                            Name = "Usage",
-                            AnimationsSpeed = TimeSpan.Zero,
-                            EasingFunction = null
-                        }
-                    };
+                    var series = CreateColumnSeries(values, seriesColor);
+                    series.Padding = 0;
+                    series.AnimationsSpeed = TimeSpan.Zero;
+                    series.EasingFunction = null;
+                    chart.Series = [series];
                 }
 
-                // Ensure the chart itself does not animate property changes.
                 chart.AnimationsSpeed = TimeSpan.Zero;
-
-                // Category X-axis using hour labels
-                chart.XAxes = new Axis[]
-                {
-                    new Axis
-                    {
-                        Labels = labels,
-                        LabelsRotation = useShortLabels ? 0 : 45,
-                        ForceStepToMin = true,
-                        MinStep        = 1,
-                        TextSize       = 11,
-                        SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100))
-                    }
-                };
-
-                // Set up Y-axis fixed from 0 to 1 hour
-                chart.YAxes = new Axis[]
-                {
-                    new Axis
-                    {
-                        Name            = string.Empty,
-                        NamePaint       = null,
-                        NameTextSize    = 12,
-                        TextSize        = 11,
-                        MinLimit        = 0,
-                        MaxLimit        = 1,
-                        ForceStepToMin  = true,
-                        MinStep         = 0.25,
-                        Labeler         = TimeUtil.FormatHoursForYAxis,
-                        SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100))
-                    }
-                };
+                chart.XAxes = CreateXAxes(labels, useShortLabels ? 0 : 45, 1);
+                chart.YAxes = CreateYAxes(1, 0.25);
             }
-            else // Daily view
+            else
             {
                 int daysToShow;
-                DateTime rangeStartDate; // Use a specific variable for the range start
-
+                DateTime rangeStartDate;
                 if (selectedEndDate.HasValue && selectedDate.Date <= selectedEndDate.Value.Date)
                 {
-                    // Handle custom date range or "Last 7 Days" selection
                     rangeStartDate = selectedDate.Date;
                     daysToShow = (selectedEndDate.Value.Date - selectedDate.Date).Days + 1;
                 }
-                else // Single date or standard weekly view based on selectedDate
+                else
                 {
-                    // Determine days based on time period (defaulting to daily if unsure)
-                    daysToShow = (timePeriod == TimePeriod.Weekly) ? 7 : 1;
-                    // Calculate start date based on the END date (selectedDate) for standard views
+                    daysToShow = timePeriod == TimePeriod.Weekly ? 7 : 1;
                     rangeStartDate = selectedDate.Date.AddDays(-(daysToShow - 1));
                 }
 
@@ -883,54 +810,22 @@ namespace ScreenTimeTracker.Helpers
 
                 if (allZero || maxValue < 0.001)
                 {
-                    // Only add the tiny value to today or the last day if today isn't in range
-                    if (todayIndex >= 0)
-                    {
-                        values[todayIndex] = 0.001;
-                    }
-                    else
-                    {
-                        values[values.Count - 1] = 0.001;
-                    }
+                    values[todayIndex >= 0 ? todayIndex : values.Count - 1] = 0.001;
                     maxValue = 0.001;
                 }
 
-                // Determine a good Y-axis maximum based on the actual data
-                double yAxisMax = maxValue;
-                if (yAxisMax < 0.005) yAxisMax = 0.01;  // Very small values
-                else if (yAxisMax < 0.05) yAxisMax = 0.1;  // Small values
-                else if (yAxisMax < 0.5) yAxisMax = 1;  // Medium values
-                else yAxisMax = Math.Ceiling(yAxisMax * 1.2);  // Large values
-                
-                // Для недельного режима: округляем максимум до ближайшего чётного часа
-                if (timePeriod == TimePeriod.Weekly)
+                double yAxisMax = maxValue switch
                 {
-                    yAxisMax = Math.Ceiling(yAxisMax / 2) * 2;
-                }
-
-                // Create the column series with system accent color
-                var columnSeries = new ColumnSeries<double>
-                {
-                    Values = values,
-                    Fill = new SolidColorPaint(seriesColor), // Use system accent color
-                    Stroke = null, // No border
-                    MaxBarWidth = 30, // Limit maximum width for better appearance with few columns
-                    Name = "Usage"
+                    < 0.005 => 0.01,
+                    < 0.05 => 0.1,
+                    < 0.5 => 1,
+                    _ => Math.Ceiling(maxValue * 1.2)
                 };
+                if (timePeriod == TimePeriod.Weekly)
+                    yAxisMax = Math.Ceiling(yAxisMax / 2) * 2;
 
-                // Set up the axes with improved contrast
-                // --- Improve X-axis label readability for long ranges ---
-                // Dynamically choose a step (how many labels to skip) based on the
-                // number of points to display.  Also tilt the text to avoid overlap.
-
-                int labelCount = labels.Count;
-                // Aim to render ~ 10-12 labels maximum for readability
-                double targetLabelCount = 12;
-                double minStep = Math.Max(1, Math.Ceiling(labelCount / targetLabelCount));
-
-                // Rotate labels only up to 45° for readability
-                bool rotateDateLabels = labelCount > 12;
-                double rotation = rotateDateLabels ? 45 : 0;
+                bool rotateDateLabels = labels.Count > 12;
+                double minStep = Math.Max(1, Math.Ceiling(labels.Count / 12.0));
 
                 const double baseHourStep = 2;
                 const int standardMaxYAxisIntervals = 6;
@@ -941,47 +836,18 @@ namespace ScreenTimeTracker.Helpers
                     yAxisStep = baseHourStep * Math.Ceiling(yAxisMax / (baseHourStep * maxYAxisIntervals));
                 }
 
-                chart.XAxes = new Axis[]
-                {
-                    new Axis
-                    {
-                        Labels         = labels,
-                        LabelsRotation = rotation,
-                        ForceStepToMin = true,
-                        MinStep        = minStep,
-                        TextSize       = 11,
-                        SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100))
-                    }
-                };
-
-                chart.YAxes = new Axis[]
-                {
-                    new Axis
-                    {
-                        Name            = string.Empty,
-                        NamePaint       = null,
-                        NameTextSize    = 12,
-                        TextSize        = 11,
-                        MinLimit        = 0,
-                        MaxLimit        = yAxisMax,
-                        ForceStepToMin  = true,
-                        MinStep         = yAxisStep,
-                        Labeler         = TimeUtil.FormatHoursForYAxis,
-                        SeparatorsPaint = new SolidColorPaint(SKColors.LightGray.WithAlpha(100)) // Subtle grid lines
-                    }
-                };
-
-                // Update the chart with new series
-                chart.Series = new ISeries[] { columnSeries };
+                var series = CreateColumnSeries(values, seriesColor);
+                series.MaxBarWidth = 30;
+                chart.XAxes = CreateXAxes(labels, rotateDateLabels ? 45 : 0, minStep);
+                chart.YAxes = CreateYAxes(yAxisMax, yAxisStep);
+                chart.Series = [series];
             }
-            
-            // Set additional chart properties for better appearance
+
             chart.LegendPosition = LiveChartsCore.Measure.LegendPosition.Hidden;
-            
+
             if (chart.Parent is HourlyChartHost host)
                 host.SetBars(accessibleBars);
         }
 #endif
-
     }
 }
