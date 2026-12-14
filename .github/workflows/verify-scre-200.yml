@@ -1,0 +1,68 @@
+name: SCRE-200 daily adversarial dogfood
+on:
+  push:
+    branches: [verify-scre-200]
+permissions:
+  contents: read
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+jobs:
+  observe:
+    name: ${{ matrix.case }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        case: [rangelist-tray, cache-invalidation, ui-a11y-edges]
+    env:
+      SCENARIO: ${{ matrix.case }}
+      PRODUCT_SHA: 3dc9dae443e7956c33d566a1a54fc774c0a47ba1
+      PRODUCT_TREE: 4f0fad3826b571da5cd87b1e6d315bfd916830f8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: observer
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.PRODUCT_SHA }}
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build unmodified unsigned x64 Screeny
+        working-directory: source
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sha = git rev-parse HEAD
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($sha -ne $env:PRODUCT_SHA -or $tree -ne $env:PRODUCT_TREE) { throw "Unexpected pin $sha $tree" }
+          Write-Host "SCREENY source=$sha tree=$tree"
+          dotnet new globaljson --sdk-version 10.0.404 --roll-forward disable
+          dotnet build ScreenTimeTracker.csproj -c Release -p:Platform=x64 -p:GenerateAppxPackageOnBuild=false -p:AppxPackageSigningEnabled=false
+          $apps = @(Get-ChildItem bin/x64/Release -Filter Screeny.exe -Recurse -File)
+          if ($apps.Count -ne 1) { throw "Expected one Screeny.exe, found $($apps.Count)" }
+          "SCREENY_EXE=$($apps[0].FullName)" >> $env:GITHUB_ENV
+      - name: Run isolated adversarial dogfood observer
+        id: probe
+        run: observer/.github/verify-scre-200/run.ps1 -App $env:SCREENY_EXE -Scenario $env:SCENARIO -Output "$env:RUNNER_TEMP/scre200/$env:SCENARIO"
+      - name: Allowlisted Screeny fault metadata
+        if: ${{ !cancelled() }}
+        run: |
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1026 } -MaxEvents 40 -ErrorAction SilentlyContinue |
+            Where-Object { $_.Message -match 'Screeny\.exe' } |
+            ForEach-Object {
+              $m = $_.Message
+              $module = [regex]::Match($m, 'Faulting module name: ([^,\r\n]+)').Groups[1].Value
+              $code = [regex]::Match($m, 'Exception code: (0x[0-9a-fA-F]+)').Groups[1].Value
+              Write-Host "FAULT id=$($_.Id) module=$module code=$code at=$($_.TimeCreated.ToString('o'))"
+            }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: scre200-${{ matrix.case }}
+          path: ${{ runner.temp }}/scre200/${{ matrix.case }}
+          retention-days: 7
+          if-no-files-found: ignore
