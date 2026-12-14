@@ -12,6 +12,15 @@ public static class ApplicationNameNormalizer
             : processName.Replace(" (x86)", "").Replace(" (x64)", "").Trim();
 }
 
+public static class AppIconIdentity
+{
+    public static string CreateProcessCacheKey(AppUsageRecord record)
+    {
+        ArgumentNullException.ThrowIfNull(record);
+        return ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName).Trim().ToLowerInvariant();
+    }
+}
+
 internal static class ExecutableFilePath
 {
     internal static DriveType? GetDriveType(string path, Func<string, DriveType>? readDriveType = null)

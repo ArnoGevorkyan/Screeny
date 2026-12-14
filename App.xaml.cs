@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.UI.Xaml;
+using ScreenTimeTracker.Models;
 using SQLitePCL;
 
 namespace ScreenTimeTracker;
@@ -89,7 +90,7 @@ public partial class App : Application
             mainWindow.EnsureStartupInitialized();
 
             bool isFirstRun = IsFirstRun();
-            if (_showOnRelaunch || !StartedFromWindowsStartup || isFirstRun)
+            if (_showOnRelaunch || StartupLaunchPolicy.ShouldShowWindow(StartedFromWindowsStartup, isFirstRun))
                 m_window.Activate();
         }
         catch (Exception ex)

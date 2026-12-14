@@ -29,7 +29,7 @@ public sealed class IconLoader
     {
         ArgumentNullException.ThrowIfNull(record);
 
-        string cacheKey = ApplicationNameNormalizer.NormalizeProcessName(record.ProcessName);
+        string cacheKey = AppIconIdentity.CreateProcessCacheKey(record);
         if (_iconCache.TryGetValue(cacheKey, out var cached))
             return cached;
 
