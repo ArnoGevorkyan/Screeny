@@ -463,6 +463,10 @@ public sealed class BackgroundFootprintTests
         Assert.IsTrue(cache.IsNegativelyCached("oldapp", (IntPtr)42, 700, t + 20_000));
         Assert.IsFalse(cache.IsNegativelyCached("oldapp", (IntPtr)42, 700, t + 40_000));
 
+        cache.RecordMiss("samewindow", (IntPtr)42, 700, t);
+        Assert.IsFalse(cache.IsNegativelyCached("samewindow", (IntPtr)42, 701, t + 1),
+            "A new PID behind the same window must bypass the negative cache.");
+
         // Negative cache remains bounded
         for (int i = 0; i < 20; i++)
             cache.RecordMiss($"miss-{i}", IntPtr.Zero, 0, t + 50_000 + i);

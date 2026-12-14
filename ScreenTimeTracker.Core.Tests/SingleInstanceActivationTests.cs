@@ -107,6 +107,37 @@ public class SingleInstanceActivationTests
     }
 
     [TestMethod]
+    public void AcquireOrActivate_LeaseReleasedDuringRetryDelay_ClaimsWithoutAnotherActivation()
+    {
+        var clock = TimeSpan.Zero;
+        var leaseReleased = false;
+        var takeoverLease = new FakeLease();
+        int attempts = 0;
+
+        var outcome = SingleInstanceActivation.AcquireOrActivate(
+            startupRequested: false,
+            () => leaseReleased ? takeoverLease : null,
+            (_, _) =>
+            {
+                attempts++;
+                return ActivationAttemptResult.Rejected;
+            },
+            TimeSpan.FromSeconds(5),
+            TimeSpan.FromMilliseconds(200),
+            TimeSpan.FromMilliseconds(50),
+            elapsed: () => clock,
+            sleep: d =>
+            {
+                clock += d;
+                leaseReleased = true;
+            });
+
+        Assert.AreSame(takeoverLease, outcome.Lease);
+        Assert.IsFalse(outcome.ActivatedOwner);
+        Assert.AreEqual(1, attempts);
+    }
+
+    [TestMethod]
     public void AcquireOrActivate_OwnerLookupFails_StopsImmediatelyWithoutTimeout()
     {
         int attempts = 0;
