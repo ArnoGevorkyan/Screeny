@@ -640,8 +640,6 @@ namespace ScreenTimeTracker.Helpers
         public static void UpdateUsageChart(
             LiveChartsCore.SkiaSharpView.WinUI.CartesianChart chart,
             IEnumerable<AppUsageRecord> usageRecords,
-            ChartViewMode viewMode,
-            TimePeriod timePeriod,
             DateTime selectedDate,
             DateTime? selectedEndDate = null)
         {
@@ -652,7 +650,7 @@ namespace ScreenTimeTracker.Helpers
             var today = now.Date;
             var accessibleBars = new List<(string Hour, string Duration)>();
 
-            if (viewMode == ChartViewMode.Hourly)
+            if (selectedEndDate is not { } endDate)
             {
                 var hourlySlots = CalculateHourlyHours(usageRecords, TimeZoneInfo.Local, now, out var hasSlot);
                 var nonZeroHours = new List<int>(24);
@@ -670,8 +668,7 @@ namespace ScreenTimeTracker.Helpers
                     nonZeroHours.Add(now.Hour);
                 }
 
-                bool showCompact = selectedEndDate == null &&
-                                   (selectedDate.Date == today || selectedDate.Date == today.AddDays(-1));
+                bool showCompact = selectedDate.Date == today || selectedDate.Date == today.AddDays(-1);
 
                 List<int> displayHours;
                 if (showCompact)
@@ -763,18 +760,8 @@ namespace ScreenTimeTracker.Helpers
             }
             else
             {
-                int daysToShow;
-                DateTime rangeStartDate;
-                if (selectedEndDate.HasValue && selectedDate.Date <= selectedEndDate.Value.Date)
-                {
-                    rangeStartDate = selectedDate.Date;
-                    daysToShow = (selectedEndDate.Value.Date - selectedDate.Date).Days + 1;
-                }
-                else
-                {
-                    daysToShow = timePeriod == TimePeriod.Weekly ? 7 : 1;
-                    rangeStartDate = selectedDate.Date.AddDays(-(daysToShow - 1));
-                }
+                var rangeStartDate = selectedDate.Date;
+                int daysToShow = Math.Max(1, (endDate.Date - rangeStartDate).Days + 1);
 
                 var yesterday = today.AddDays(-1);
                 var culture = CultureInfo.CurrentCulture;
@@ -815,22 +802,20 @@ namespace ScreenTimeTracker.Helpers
                     maxValue = 0.001;
                 }
 
-                double yAxisMax = maxValue switch
+                double yAxisMax = Math.Ceiling((maxValue switch
                 {
                     < 0.005 => 0.01,
                     < 0.05 => 0.1,
                     < 0.5 => 1,
                     _ => Math.Ceiling(maxValue * 1.2)
-                };
-                if (timePeriod == TimePeriod.Weekly)
-                    yAxisMax = Math.Ceiling(yAxisMax / 2) * 2;
+                }) / 2) * 2;
 
                 bool rotateDateLabels = labels.Count > 12;
                 double minStep = Math.Max(1, Math.Ceiling(labels.Count / 12.0));
 
                 const double baseHourStep = 2;
                 const int standardMaxYAxisIntervals = 6;
-                double yAxisStep = timePeriod == TimePeriod.Weekly || yAxisMax > 4 ? baseHourStep : (yAxisMax < 0.1 ? 0.05 : 0.5);
+                double yAxisStep = baseHourStep;
                 if (yAxisMax > baseHourStep * standardMaxYAxisIntervals)
                 {
                     int maxYAxisIntervals = rotateDateLabels ? 4 : standardMaxYAxisIntervals;

@@ -192,14 +192,17 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="Most Used:" Style="{ThemeResource BodyTextBlockStyle}" VerticalAlignment="Center"/>
-                            <Grid Grid.Column="1" Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,8,0">
+                            <Grid x:Name="MostUsedIconHost" Grid.Column="1" Width="20" Height="20" VerticalAlignment="Center" Margin="0,0,8,0">
                                 <FontIcon x:Name="MostUsedPlaceholderIcon"
                                           Glyph="&#xE700;"
                                           FontSize="16"
+                                          Visibility="{Binding PlaceholderIconVisibility}"
+                                          AutomationProperties.AccessibilityView="Raw"
                                           HorizontalAlignment="Center"
                                           VerticalAlignment="Center"/>
                                 <Image x:Name="MostUsedAppIcon"
                                        Source="{Binding AppIcon}"
+                                       AutomationProperties.AccessibilityView="Raw"
                                        Width="20" Height="20"
                                        Stretch="Uniform"/>
                             </Grid>
@@ -269,7 +272,16 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="100"/>
                                 </Grid.ColumnDefinitions>
-                                <Image Source="{x:Bind AppIcon, Mode=OneWay}" Width="24" Height="24"/>
+                                <FontIcon Glyph="&#xE700;"
+                                          FontSize="16"
+                                          Visibility="{x:Bind PlaceholderIconVisibility, Mode=OneWay}"
+                                          AutomationProperties.AccessibilityView="Raw"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"/>
+                                <Image Source="{x:Bind AppIcon, Mode=OneWay}"
+                                       AutomationProperties.AccessibilityView="Raw"
+                                       Width="24" Height="24"
+                                       Stretch="Uniform"/>
                                 <TextBlock Text="{x:Bind DisplayName}"
                                            ToolTipService.ToolTip="{x:Bind DisplayName}"
                                            Grid.Column="2"
