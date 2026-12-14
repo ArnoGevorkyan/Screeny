@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 #if !UNIT_TEST
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media.Imaging;
 #endif
 using ScreenTimeTracker.Helpers;
@@ -44,8 +45,11 @@ public class AppUsageRecord : INotifyPropertyChanged
             if (_appIcon == value) return;
             _appIcon = value;
             NotifyPropertyChanged();
+            NotifyPropertyChanged(nameof(PlaceholderIconVisibility));
         }
     }
+
+    public Visibility PlaceholderIconVisibility => _appIcon == null ? Visibility.Visible : Visibility.Collapsed;
 #endif
 
     private DateTime _startTime;
@@ -119,10 +123,12 @@ public class AppUsageRecord : INotifyPropertyChanged
         _loadingIcon = true;
         try
         {
-            var loader = Services.IconLoader.Instance;
-            var icon = await loader.GetIconAsync(liveRecord ?? this);
-            _hasResolvedIcon = icon != null;
-            AppIcon = icon ?? AppIcon ?? await loader.GetFallbackIconAsync();
+            var icon = await Services.IconLoader.Instance.GetIconAsync(liveRecord ?? this);
+            if (icon != null)
+            {
+                _hasResolvedIcon = true;
+                AppIcon = icon;
+            }
         }
         catch { /* ignore icon failures */ }
         finally

@@ -11,10 +11,6 @@ public enum PersistenceHealthStatus
     DamagedHistory
 }
 
-public enum ChartViewMode { Hourly, Daily }
-
-public enum TimePeriod { Daily, Weekly, Custom }
-
 public static class StartupLaunchPolicy
 {
     public static bool ShouldShowWindow(bool startedFromWindowsStartup, bool isFirstRun) =>

@@ -1,10 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
-using System.Text;
 using Microsoft.UI.Xaml.Media.Imaging;
 using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
@@ -21,7 +19,6 @@ public sealed class IconLoader
     private readonly object _processSnapshotLock = new();
     private Dictionary<string, List<int>> _runningProcesses = new(StringComparer.OrdinalIgnoreCase);
     private long _processSnapshotExpires;
-    private Task<BitmapImage?>? _fallbackIcon;
 
     private IconLoader() { }
 
@@ -49,9 +46,6 @@ public sealed class IconLoader
             _extractionSlots.Release();
         }
     }
-
-    internal Task<BitmapImage?> GetFallbackIconAsync()
-        => _fallbackIcon ??= CreateSimpleAppIconAsync(CancellationToken.None);
 
     private Bitmap? ExtractIcon(IntPtr window, int processId, string processName)
     {
@@ -100,9 +94,8 @@ public sealed class IconLoader
             await bmpImage.SetSourceAsync(ras);
             return bmpImage;
         }
-        catch (Exception ex)
+        catch
         {
-            Debug.WriteLine($"IconLoader – bitmap conversion failed: {ex.Message}");
             return null;
         }
     }
@@ -134,17 +127,10 @@ public sealed class IconLoader
 
     private static Bitmap? TryExtractExecutableIcon(int processId, string processName)
     {
-        if (processId <= 0) return null;
-        var process = Win32Interop.OpenProcess(Win32Interop.PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
-        if (process == IntPtr.Zero) return null;
-
         try
         {
-            var buffer = new StringBuilder(32768);
-            int length = buffer.Capacity;
-            if (!Win32Interop.QueryFullProcessImageName(process, 0, buffer, ref length)) return null;
-            var path = buffer.ToString();
-            if (ExecutableFilePath.GetDriveType(path) is null or DriveType.Network ||
+            var path = Win32Interop.TryGetProcessImagePath(processId);
+            if (path == null || ExecutableFilePath.GetDriveType(path) is null or DriveType.Network ||
                 !ApplicationNameNormalizer.NormalizeProcessName(Path.GetFileNameWithoutExtension(path))
                     .Equals(processName, StringComparison.OrdinalIgnoreCase))
                 return null;
@@ -156,19 +142,5 @@ public sealed class IconLoader
             finally { Win32Interop.DestroyIcon(handle); }
         }
         catch (Exception ex) when (ex is ArgumentException or ExternalException) { return null; }
-        finally { Win32Interop.CloseHandle(process); }
-    }
-
-    private static async Task<BitmapImage?> CreateSimpleAppIconAsync(CancellationToken ct)
-    {
-        using var bitmap = new Bitmap(32, 32);
-        using var g = Graphics.FromImage(bitmap);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.FillEllipse(Brushes.LightSteelBlue, 2, 2, 28, 28);
-        g.DrawEllipse(Pens.SteelBlue, 2, 2, 28, 28);
-        g.FillRectangle(Brushes.White, 8, 10, 16, 12);
-        g.DrawRectangle(Pens.DarkBlue, 8, 10, 16, 12);
-        g.FillRectangle(Brushes.CornflowerBlue, 8, 10, 16, 3);
-        return await ConvertBitmapToBitmapImageAsync(bitmap, ct);
     }
 }

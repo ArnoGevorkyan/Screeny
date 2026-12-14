@@ -26,9 +26,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public DateTime SelectedDate { get; set; } = DateTime.Today;
     public DateTime? SelectedEndDate { get; set; }
     public bool IsDateRangeSelected => SelectedEndDate.HasValue;
-    public TimePeriod CurrentTimePeriod => IsDateRangeSelected ? TimePeriod.Weekly : TimePeriod.Daily;
-    public ChartViewMode CurrentChartViewMode => IsDateRangeSelected ? ChartViewMode.Daily : ChartViewMode.Hourly;
-    public string ChartViewModeLabel => CurrentChartViewMode == ChartViewMode.Hourly ? "Hourly View" : "Daily View";
 
     private bool _isTracking;
     public bool IsTracking

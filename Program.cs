@@ -1,14 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
-using Microsoft.Win32.SafeHandles;
 using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Services;
 using Windows.ApplicationModel.Activation;
@@ -128,10 +126,10 @@ internal static class Program
             return ActivationAttemptResult.Rejected;
         }
 
-        if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint ownerPid))
+        if (!Win32Interop.GetNamedPipeServerProcessId(client.SafePipeHandle, out uint ownerPid))
             return ActivationAttemptResult.OwnerLookupFailed;
 
-        AllowSetForegroundWindow(ownerPid);
+        Win32Interop.AllowSetForegroundWindow(ownerPid);
         return SingleInstanceActivation.ExchangeClient(client, ioTimeout);
     }
 
@@ -194,20 +192,11 @@ internal static class Program
     {
         uint length = 65;
         var family = new StringBuilder((int)length);
-        return GetCurrentPackageFamilyName(ref length, family) switch
+        return Win32Interop.GetCurrentPackageFamilyName(ref length, family) switch
         {
             0 => family.ToString(),
             NoPackage => string.Empty,
             int error => throw new Win32Exception(error)
         };
     }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern int GetCurrentPackageFamilyName(ref uint length, StringBuilder family);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint processId);
-
-    [DllImport("user32.dll")]
-    private static extern bool AllowSetForegroundWindow(uint processId);
 }
