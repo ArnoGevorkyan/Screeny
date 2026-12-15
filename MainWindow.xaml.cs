@@ -356,7 +356,7 @@ public sealed partial class MainWindow : Window, IDisposable
         if ((_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) != 0) return;
 
         if (!_trackingService.IsTracking && CanRefreshHistory) CleanupSystemProcesses();
-        DoChartRefresh();
+        RefreshReport();
     }
 
     private async void DatePickerPopup_SingleDateSelected(object? sender, DateTime selectedDate) =>
@@ -391,8 +391,8 @@ public sealed partial class MainWindow : Window, IDisposable
             UpdatePeriodCaptions();
 
             await Task.Delay(50);
-            if (IsCurrentUsageView(revision) && IsDashboardVisible)
-                await LoadCurrentSelectionAsync(restoring: false);
+            if (IsCurrentUsageView(revision))
+                RefreshReport();
         }
         catch (Exception ex)
         {
@@ -473,7 +473,7 @@ public sealed partial class MainWindow : Window, IDisposable
                 {
                     _exitCommitted = false;
                     SetTrackingPauseReason(TrackingPauseReason.Exiting, false);
-                    if (!_viewModel.IsTracking) DoChartRefresh();
+                    if (!_viewModel.IsTracking) RefreshReport();
                 }
             }
         });
@@ -525,7 +525,7 @@ public sealed partial class MainWindow : Window, IDisposable
                     SetTrackingPauseReason(TrackingPauseReason.Resetting, false);
                     if (!ok && !_disposed && !_viewModel.IsTracking &&
                         (_historicalReport.IsDirty || _terminalReportSlices.Count > 0))
-                        DoChartRefresh();
+                        RefreshReport();
                 }
 
                 title = ok ? "Current usage history deleted" : "Deletion failed";

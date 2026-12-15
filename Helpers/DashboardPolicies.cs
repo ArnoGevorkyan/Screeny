@@ -86,6 +86,24 @@ internal sealed class HistoricalReportRefreshState
     }
 }
 
+internal readonly record struct ReportRefreshPlan(bool Rows, bool Reconcile, bool IncludeLive, bool ReadRangeRows, bool UseEvidence)
+{
+    public static ReportRefreshPlan Create(
+        bool firstLoad, bool reportLoaded, bool isRange, bool showAppTotals, bool rangeVisitsLoaded,
+        bool todayOnly, bool historyDirty, bool hasRefused, bool hasUnconfirmed)
+    {
+        bool individualVisits = isRange && !showAppTotals;
+        bool rows = !reportLoaded || todayOnly || historyDirty || (individualVisits && !rangeVisitsLoaded);
+        bool reconcile = historyDirty || hasRefused;
+        return new(
+            rows,
+            reconcile,
+            IncludeLive: !(firstLoad && isRange),
+            ReadRangeRows: individualVisits && (rows || reconcile),
+            UseEvidence: rows || reconcile || hasUnconfirmed || (isRange && showAppTotals));
+    }
+}
+
 internal readonly record struct CaptionColor(byte A, byte R, byte G, byte B);
 
 internal readonly record struct TitleBarCaptionPalette(

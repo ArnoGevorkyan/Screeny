@@ -21,9 +21,8 @@ public sealed partial class MainWindow
 
     private volatile int _usageViewRevision;
     private int _finalizedReportRevision;
-    private int _chartRevision;
-    private bool _chartRefreshPending;
-    private bool _chartRefreshRequested;
+    private bool _reportRefreshPending;
+    private bool _reportRefreshRequested;
     private readonly DashboardLiveUpdateGate _liveGate = new();
     private readonly HistoricalReportRefreshState _historicalReport = new();
     private bool _liveUpdatesSubscribed;
@@ -35,7 +34,6 @@ public sealed partial class MainWindow
     private DateTime _dateLabelsDay;
     private (DateTime Start, DateTime End, DashboardReport Report)? _loadedDashboardReport;
     private bool _rangeVisitsLoaded;
-    private int _rangeVisitsRequestId;
     private readonly UISettings _chartColors = new();
     private ThemeSettings? _windowTheme;
 
@@ -52,7 +50,6 @@ public sealed partial class MainWindow
     {
         _loadedDashboardReport = null;
         _rangeVisitsLoaded = false;
-        _rangeVisitsRequestId++;
         ResetReportSliceTracking(pendingKeys: null, listedOpenVisit: null);
     }
 
@@ -60,7 +57,6 @@ public sealed partial class MainWindow
     {
         if (!_viewModel.ShowAppTotals || !_rangeVisitsLoaded) return;
         _rangeVisitsLoaded = false;
-        _rangeVisitsRequestId++;
         _viewModel.Records.Clear();
     }
 
@@ -79,7 +75,9 @@ public sealed partial class MainWindow
     private bool IsDashboardVisible => AppWindow.IsVisible && AppWindow.Presenter is not
         OverlappedPresenter { State: OverlappedPresenterState.Minimized };
 
-    private bool CanRefreshHistory => IsDashboardVisible && !_isReloading && HistoryDashboard.Visibility == Visibility.Visible;
+    private bool CanReadHistory => IsDashboardVisible && (_isReloading || HistoryDashboard.Visibility == Visibility.Visible);
+
+    private bool CanRefreshHistory => CanReadHistory && !_isReloading;
 
     private bool CanRefreshAfterDrain => !_exitCommitted &&
         (_trackingPauseReasons & (TrackingPauseReason.Resetting | TrackingPauseReason.Exiting)) == 0;
@@ -104,7 +102,6 @@ public sealed partial class MainWindow
         if (!_liveGate.SetVisible(visible)) return;
         SetLiveUpdatesSubscribed(visible);
         ++_usageViewRevision;
-        _chartRefreshRequested = false;
         _historicalReport.Reset();
         UpdateDashboardTimer();
         if (!visible)
@@ -114,8 +111,7 @@ public sealed partial class MainWindow
         }
 
         RefreshPeriodCaptionsForNewDay();
-        if (_isReloading || CanRefreshHistory)
-            _ = LoadCurrentSelectionAsync(restoring: !_isReloading);
+        RefreshReport();
     }
 
     private void TrimHiddenDashboardMemory()
@@ -130,10 +126,7 @@ public sealed partial class MainWindow
     {
         var (start, end) = GetCurrentViewDateRange();
         if (report != null)
-        {
-            _chartRevision++;
             _loadedDashboardReport = (start, end, report);
-        }
         if (!IsDashboardVisible) return;
 
         var activeReport = _loadedDashboardReport is { } loaded && loaded.Start == start && loaded.End == end
@@ -355,7 +348,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private async void UpdateTimer_Tick(object? sender, object e)
+    private void UpdateTimer_Tick(object? sender, object e)
     {
         try
         {
@@ -367,9 +360,9 @@ public sealed partial class MainWindow
             if (CanRefreshHistory)
             {
                 int chartRefreshInterval = _viewModel.IsDateRangeSelected ? 10 : 5;
-                if (_tickCount % chartRefreshInterval == 0 && _liveGate.IsChartDirty) DoChartRefresh();
+                if (_tickCount % chartRefreshInterval == 0 && _liveGate.IsChartDirty) RefreshReport();
                 if (_tickCount % 30 == 0) DoIconRetry();
-                if (_tickCount % 300 == 0) await DoPeriodicDashboardRefreshAsync();
+                if (_tickCount % 300 == 0) DoPeriodicDashboardRefresh();
             }
         }
         catch (Exception ex)
@@ -378,127 +371,157 @@ public sealed partial class MainWindow
         }
     }
 
-    private async Task DoPeriodicDashboardRefreshAsync()
+    private void DoPeriodicDashboardRefresh()
     {
-        if (!CanRefreshHistory) return;
         CleanupSystemProcesses();
         if (_viewModel.SelectedDate.Date == DateTime.Today && !_viewModel.IsDateRangeSelected)
-        {
-            ++_usageViewRevision;
-            await LoadCurrentSelectionAsync(restoring: true);
-        }
+            RefreshReport();
         else
-        {
             UpdateUsageChart();
-        }
     }
 
-    private async Task LoadCurrentSelectionAsync(bool restoring)
+    private void RefreshReport()
+    {
+        if (_disposed || !_liveGate.IsDashboardVisible || !CanReadHistory) return;
+
+        _liveGate.ClearChartDirty();
+        if (_reportRefreshPending)
+        {
+            _reportRefreshRequested = true;
+            return;
+        }
+
+        _reportRefreshPending = true;
+        _reportRefreshRequested = false;
+        if (DispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Low, ReadAndPublishReport) != true)
+            _reportRefreshPending = false;
+    }
+
+    private async void ReadAndPublishReport()
     {
         var revision = _usageViewRevision;
-        var chartRevision = _chartRevision;
         var (start, end) = GetCurrentViewDateRange();
         var isRange = _viewModel.IsDateRangeSelected;
-        var hasPreviousView = restoring && _hasShownHistory;
-        var includeLive = !isRange || restoring;
-        var today = DateTime.Today;
-        var readLive = includeLive && today >= start && today <= end;
+        var showAppTotals = isRange && _viewModel.ShowAppTotals;
+        var firstLoad = !_hasShownHistory;
+
+        bool IsStillCurrent() =>
+            IsCurrentUsageView(revision) && CanReadHistory && !_reportRefreshRequested &&
+            GetCurrentViewDateRange() == (start, end) && _viewModel.IsDateRangeSelected == isRange;
 
         try
         {
             for (var attempt = 0; ; attempt++)
             {
-                var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
+                if (!IsStillCurrent()) return;
+
+                var refused = _terminalReportSlices.ToArray();
                 var historicalVersion = _historicalReport.CaptureVersion();
-                var showAppTotals = isRange && _viewModel.ShowAppTotals;
-                var evidence = new UsageReportEvidence();
-                var loaded = await Task.Run(() => ReadSelectedReport(
-                    start, end, isRange, includeLive, evidence, readRangeRows: isRange && !showAppTotals))
-                    ?? throw new InvalidOperationException("History storage is unavailable.");
-                if (!IsCurrentUsageView(revision)) return;
-                if (hasPreviousView && _chartRevision != chartRevision) return;
+                var plan = ReportRefreshPlan.Create(
+                    firstLoad,
+                    reportLoaded: _loadedDashboardReport != null,
+                    isRange,
+                    showAppTotals,
+                    _rangeVisitsLoaded,
+                    todayOnly: !isRange && start == DateTime.Today,
+                    _historicalReport.IsDirty,
+                    hasRefused: refused.Length > 0,
+                    hasUnconfirmed: _unconfirmedReportSlices.Count > 0);
+                if (plan.Reconcile && !CanRefreshAfterDrain) return;
+
+                var evidence = plan.UseEvidence ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
+                var today = DateTime.Today;
+                var readLive = plan.IncludeLive && today >= start && today <= end;
+                var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
+                _reconcilingReport = plan.Reconcile;
+
+                var report = await Task.Run(() => _liveGate.IsDashboardVisible && IsCurrentUsageView(revision)
+                    ? ReadSelectedReport(start, end, isRange, plan, evidence)
+                    : null);
+
+                if (showAppTotals != (isRange && _viewModel.ShowAppTotals))
+                    _reportRefreshRequested = true;
+                if (!IsStillCurrent() || (plan.Reconcile && !CanRefreshAfterDrain)) return;
+                if (report is not { } loaded)
+                {
+                    if (firstLoad) throw new InvalidOperationException("History storage is unavailable.");
+                    return;
+                }
                 if (readLive && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision)
                 {
                     _liveGate.MarkChartDirty();
-                    if (hasPreviousView) return;
+                    if (!firstLoad)
+                    {
+                        _reportRefreshRequested = true;
+                        return;
+                    }
                     if (attempt == 0) continue;
                 }
 
-                if (!TryPublishRows(loaded, evidence, isRange))
+                _terminalReportSlices.ExceptWith(refused);
+                if (!isRange && loaded.Report.DetailRows is { } dailyRows)
+                    PublishDailyRows(dailyRows, evidence!);
+                else if (loaded.RangeRows is { } rangeRows)
+                    PublishRangeRows(rangeRows, loaded.Report.PendingReportKeys);
+                else if (plan.Rows || evidence?.HasMissing == true)
                 {
                     ResetReportSliceTracking(loaded.Report.PendingReportKeys, listedOpenVisit: null);
                     UnloadRangeVisits();
                 }
+                else
+                {
+                    if (evidence != null)
+                        _unconfirmedReportSlices.ExceptWith(evidence.Committed);
+                    if (loaded.Report.PendingReportKeys is { } pendingKeys)
+                        _unconfirmedReportSlices.UnionWith(pendingKeys);
+                }
+                _historicalReport.MarkClean(historicalVersion);
 
                 UpdateUsageChart(loaded.Report);
-                ShowHistory(HistoryState.Ready);
-                _historicalReport.MarkClean(historicalVersion);
-                if (isRange && !_viewModel.ShowAppTotals && !_rangeVisitsLoaded)
-                    _ = LoadRangeVisitsAsync();
-                if (_historicalReport.IsDirty && CanRefreshAfterDrain) DoChartRefresh();
+                if (firstLoad) ShowHistory(HistoryState.Ready);
+                if (_historicalReport.IsDirty && CanRefreshAfterDrain)
+                    _reportRefreshRequested = true;
                 return;
             }
         }
         catch (Exception ex)
         {
-            App.LogException("Loading the selected usage report failed", ex);
-            if (!IsCurrentUsageView(revision)) return;
-            if (!hasPreviousView) ShowHistory(HistoryState.Failed);
-            else if (_loadedDashboardReport is { Report.HasNoUsage: true }) UpdateUsageChart();
-            else DoIconRetry();
+            App.LogException("Refreshing the usage report failed", ex);
+            if (firstLoad && IsCurrentUsageView(revision)) ShowHistory(HistoryState.Failed);
+        }
+        finally
+        {
+            _reconcilingReport = false;
+            _reportRefreshPending = false;
+            if (_reportRefreshRequested && !_disposed)
+                RefreshReport();
         }
     }
 
     private (DashboardReport Report, List<AppUsageRecord>? RangeRows)? ReadSelectedReport(
-        DateTime start, DateTime end, bool isRange, bool includeLive, UsageReportEvidence? evidence,
-        bool readRangeRows = false, bool onlyListIfMissing = false)
+        DateTime start, DateTime end, bool isRange, ReportRefreshPlan plan, UsageReportEvidence? evidence)
     {
         var now = DateTime.Now;
-        var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, end, includeLive, evidence);
+        var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, end, plan.IncludeLive, evidence);
         if (!isRange)
         {
             return _databaseService.GetDailyReportWithLive(
-                start, snapshot, now, requireHistory: true, onlyListIfMissing: onlyListIfMissing, includeHourly: true) is { } daily
+                start, snapshot, now, requireHistory: true, onlyListIfMissing: !plan.Rows, includeHourly: true) is { } daily
                 ? (daily, null)
                 : null;
         }
 
-        var rowsLive = readRangeRows ? snapshot.Live?.Clone() : null;
+        var rowsLive = plan.ReadRangeRows ? snapshot.Live?.Clone() : null;
         var report = _databaseService.GetRangeReportWithLive(start, end, snapshot, now);
         if (report == null) return null;
+        if (!plan.ReadRangeRows || (!plan.Rows && evidence?.HasMissing != true)) return (report, null);
 
-        List<AppUsageRecord>? rangeRows = null;
-        if (readRangeRows && (!onlyListIfMissing || evidence?.HasMissing == true))
-        {
-            rangeRows = ReadRangeVisitRows(start, end, snapshot.Pending, rowsLive);
-            if (rangeRows == null) return null;
-        }
-
-        return (report, rangeRows);
-    }
-
-    private bool TryPublishRows(
-        (DashboardReport Report, List<AppUsageRecord>? RangeRows) loaded, UsageReportEvidence? evidence, bool isRange)
-    {
-        if (!isRange && loaded.Report.DetailRows is { } dailyRows)
-            PublishDailyRows(dailyRows, evidence!);
-        else if (isRange && loaded.RangeRows is { } rangeRows && !_viewModel.ShowAppTotals)
-            PublishRangeRows(rangeRows, loaded.Report.PendingReportKeys, replaceTracking: true);
-        else
-            return false;
-        return true;
-    }
-
-    private List<AppUsageRecord>? ReadRangeVisitRows(
-        DateTime start, DateTime end, UsageSlice[] pending, UsageReportSnapshot.LiveVisit? live,
-        UsageReportEvidence? evidence = null)
-    {
-        var snapshot = new UsageReportSnapshot(pending, live, evidence);
-        var records = _databaseService.GetDashboardRecordsWithLive(start, end, snapshot, includeAllStoredRows: true);
-        if (records == null) return null;
-        foreach (var record in records)
+        var rows = _databaseService.GetDashboardRecordsWithLive(
+            start, end, new UsageReportSnapshot(snapshot.Pending, rowsLive, null), includeAllStoredRows: true);
+        if (rows == null) return null;
+        foreach (var record in rows)
             ApplicationProcessingHelper.ProcessApplicationRecord(record);
-        return records;
+        return (report, rows);
     }
 
     private void PublishDailyRows(List<AppUsageRecord> records, UsageReportEvidence evidence)
@@ -514,8 +537,7 @@ public sealed partial class MainWindow
         }
     }
 
-    private void PublishRangeRows(
-        List<AppUsageRecord> records, List<StoredUsageSliceKey>? reportPendingKeys, bool replaceTracking)
+    private void PublishRangeRows(List<AppUsageRecord> records, List<StoredUsageSliceKey>? reportPendingKeys)
     {
         var displayed = _viewModel.Records;
         displayed.Clear();
@@ -530,11 +552,7 @@ public sealed partial class MainWindow
         }
 
         CleanupSystemProcesses();
-        if (replaceTracking)
-            ResetReportSliceTracking(reportPendingKeys, listedOpenVisit: null);
-        else if (reportPendingKeys != null)
-            _unconfirmedReportSlices.UnionWith(reportPendingKeys);
-
+        ResetReportSliceTracking(reportPendingKeys, listedOpenVisit: null);
         foreach (var row in records)
         {
             if (row.PendingReportKeys is not { } keys) continue;
@@ -544,7 +562,6 @@ public sealed partial class MainWindow
         }
 
         _rangeVisitsLoaded = true;
-        _rangeVisitsRequestId++;
     }
 
     private void ResetReportSliceTracking(
@@ -555,102 +572,6 @@ public sealed partial class MainWindow
         _listedOpenVisit = listedOpenVisit;
         if (pendingKeys != null)
             _unconfirmedReportSlices.UnionWith(pendingKeys);
-    }
-
-    private void DoChartRefresh()
-    {
-        if (_disposed || !_liveGate.IsDashboardVisible || !CanRefreshHistory) return;
-
-        _liveGate.ClearChartDirty();
-        if (_chartRefreshPending)
-        {
-            _chartRefreshRequested = true;
-            return;
-        }
-
-        _chartRefreshPending = true;
-        _chartRefreshRequested = false;
-        var revision = _usageViewRevision;
-        var chartRevision = _chartRevision;
-        var (start, end) = GetCurrentViewDateRange();
-        var isRange = _viewModel.IsDateRangeSelected;
-
-        bool IsStillCurrent() =>
-            IsCurrentUsageView(revision) && CanRefreshHistory && !_chartRefreshRequested &&
-            _chartRevision == chartRevision && GetCurrentViewDateRange() == (start, end) &&
-            _viewModel.IsDateRangeSelected == isRange;
-
-        if (DispatcherQueue?.TryEnqueue(DispatcherQueuePriority.Low, async () =>
-        {
-            try
-            {
-                if (!IsStillCurrent()) return;
-
-                var refused = _terminalReportSlices.ToArray();
-                var refreshDay = !isRange && start == DateTime.Today;
-                var historicalVersion = _historicalReport.CaptureVersion();
-                var refreshHistory = _historicalReport.IsDirty;
-                var refreshRows = refreshDay || refreshHistory;
-                var reconcile = refreshHistory || refused.Length > 0;
-                if (reconcile && !CanRefreshAfterDrain) return;
-
-                var showAppTotals = isRange && _viewModel.ShowAppTotals;
-                var readRangeRows = isRange && !showAppTotals && (refreshRows || reconcile);
-                var evidence = refreshRows || reconcile || _unconfirmedReportSlices.Count > 0 || showAppTotals
-                    ? new UsageReportEvidence(_unconfirmedReportSlices, refused) : null;
-                var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
-                _reconcilingReport = reconcile;
-
-                var report = await Task.Run(() => _liveGate.IsDashboardVisible && IsCurrentUsageView(revision)
-                    ? ReadSelectedReport(start, end, isRange, includeLive: true, evidence,
-                        readRangeRows: readRangeRows, onlyListIfMissing: !refreshRows)
-                    : null);
-
-                if (!IsStillCurrent() || (reconcile && !CanRefreshAfterDrain) || report is not { } loaded)
-                    return;
-
-                if ((isRange && showAppTotals != _viewModel.ShowAppTotals && (refreshRows || reconcile)) ||
-                    (refreshDay && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision))
-                {
-                    _chartRefreshRequested = true;
-                    return;
-                }
-
-                _terminalReportSlices.ExceptWith(refused);
-                if (TryPublishRows(loaded, evidence, isRange))
-                {
-                    _historicalReport.MarkClean(historicalVersion);
-                }
-                else if (isRange && showAppTotals && (refreshRows || evidence?.HasMissing == true))
-                {
-                    ResetReportSliceTracking(loaded.Report.PendingReportKeys, listedOpenVisit: null);
-                    UnloadRangeVisits();
-                    _historicalReport.MarkClean(historicalVersion);
-                }
-                else
-                {
-                    if (evidence != null)
-                        _unconfirmedReportSlices.ExceptWith(evidence.Committed);
-                    if (loaded.Report.PendingReportKeys is { } pendingKeys)
-                        _unconfirmedReportSlices.UnionWith(pendingKeys);
-                }
-                UpdateUsageChart(loaded.Report);
-                if (_historicalReport.IsDirty && CanRefreshAfterDrain)
-                    _chartRefreshRequested = true;
-            }
-            catch (Exception ex)
-            {
-                App.LogException("Refreshing the usage chart failed", ex);
-            }
-            finally
-            {
-                _reconcilingReport = false;
-                _chartRefreshPending = false;
-                if (_chartRefreshRequested && !_disposed)
-                    DoChartRefresh();
-            }
-        }) != true)
-            _chartRefreshPending = false;
     }
 
     private void RangeListMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -665,41 +586,7 @@ public sealed partial class MainWindow
             if (_rangeVisitsLoaded)
                 DoIconRetry();
             else
-                _ = LoadRangeVisitsAsync();
-        }
-    }
-
-    private async Task LoadRangeVisitsAsync()
-    {
-        var revision = _usageViewRevision;
-        var requestId = ++_rangeVisitsRequestId;
-        var (start, end) = GetCurrentViewDateRange();
-        var today = DateTime.Today;
-        var readLive = today >= start && today <= end;
-        try
-        {
-            for (var attempt = 0; ; attempt++)
-            {
-                var finalizedRevision = Volatile.Read(ref _finalizedReportRevision);
-                var evidence = new UsageReportEvidence();
-                var rows = await Task.Run(() =>
-                {
-                    var snapshot = UsageReportSnapshot.Capture(_trackingService, _sliceWriter, start, end, includeLive: true, evidence);
-                    return ReadRangeVisitRows(start, end, snapshot.Pending, snapshot.Live, snapshot.Evidence);
-                });
-                if (!IsCurrentUsageView(revision) || _rangeVisitsRequestId != requestId ||
-                    !_viewModel.IsDateRangeSelected || _viewModel.ShowAppTotals || rows == null)
-                    return;
-                if (readLive && Volatile.Read(ref _finalizedReportRevision) != finalizedRevision && attempt == 0)
-                    continue;
-
-                PublishRangeRows(rows, reportPendingKeys: null, replaceTracking: false);
-                return;
-            }
-        }
-        catch (Exception ex)
-        {
-            App.LogException("Loading individual range visits failed", ex);
+                RefreshReport();
         }
     }
 
@@ -786,7 +673,7 @@ public sealed partial class MainWindow
                 {
                     _liveGate.MarkChartDirty();
                     if (_reconcilingReport)
-                        _chartRefreshRequested = true;
+                        _reportRefreshRequested = true;
                 }
             }
             catch (Exception ex)
@@ -846,13 +733,13 @@ public sealed partial class MainWindow
 
         _liveGate.MarkChartDirty();
         if (_reconcilingReport && (existing == null || focusChanged || (finalized != null && contributes)))
-            _chartRefreshRequested = true;
+            _reportRefreshRequested = true;
         if (finalized != null && contributes)
         {
             _unconfirmedReportSlices.Add(finalized.StorageKey);
             if (_sliceWriter.WasTerminallyRefused(finalized) && _terminalReportSlices.Add(finalized.StorageKey) &&
                 !_viewModel.IsTracking && !_reconcilingReport && CanRefreshAfterDrain)
-                DoChartRefresh();
+                RefreshReport();
         }
     }
 
@@ -867,7 +754,7 @@ public sealed partial class MainWindow
             var (start, end) = GetCurrentViewDateRange();
             if (_historicalReport.RecordFinalizedSlice(
                     slice.Date, start, end, DateTime.Today, _liveGate.IsDashboardVisible, CanRefreshAfterDrain))
-                DoChartRefresh();
+                RefreshReport();
         });
     }
 
@@ -899,7 +786,7 @@ public sealed partial class MainWindow
                         refreshForLoss = refused.Date >= start && refused.Date <= end;
                     }
                     if (refreshForLoss || (drained && !_viewModel.IsTracking))
-                        DoChartRefresh();
+                        RefreshReport();
                 }
             }
             catch (Exception ex)
