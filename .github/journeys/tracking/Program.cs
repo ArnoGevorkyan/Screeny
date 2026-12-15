@@ -383,6 +383,7 @@ internal static partial class Probe
             Console.WriteLine(line);
             return true;
         }, "clockLedgerTimeout", 12000);
+        CheckRangeListModeToggle(screeny, a);
     }
 
     private static void SelectIndividualVisits(nint screeny)
@@ -400,44 +401,75 @@ internal static partial class Probe
             return true;
         }, "lastSevenDaysPreset", 5000);
         Wait(() => Id(screeny, "RangeListMode") is { Current.IsOffscreen: false }, "rangeListMode", 5000);
+        SelectRangeListMode(screeny, "Individual visits");
+    }
+
+    private static void SelectRangeListMode(nint screeny, string name)
+    {
+        var window = AutomationElement.FromHandle(screeny);
         var mode = Id(screeny, "RangeListMode")!;
         var dropdown = (ExpandCollapsePattern)mode.GetCurrentPattern(ExpandCollapsePattern.Pattern);
         dropdown.Expand();
         Wait(() =>
         {
-            if (Find("Individual visits", ControlType.ListItem) is not { Current.IsOffscreen: false } option) return false;
+            if (window.FindFirst(TreeScope.Descendants, new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, name),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)))
+                is not { Current.IsOffscreen: false } option) return false;
             ((SelectionItemPattern)option.GetCurrentPattern(SelectionItemPattern.Pattern)).Select();
             return true;
-        }, "individualVisitsOption", 5000);
+        }, $"rangeListOption:{name}", 5000);
         Wait(() => ((SelectionPattern)mode.GetCurrentPattern(SelectionPattern.Pattern)).Current.GetSelection()
-            .SingleOrDefault()?.Current.Name == "Individual visits", "individualVisitsSelected", 5000);
+            .SingleOrDefault()?.Current.Name == name, $"rangeListSelected:{name}", 5000);
         if (dropdown.Current.ExpandCollapseState == ExpandCollapseState.Expanded) dropdown.Collapse();
+    }
+
+    private static void CheckRangeListModeToggle(nint screeny, Process owner)
+    {
+        _stage = "rangeListModeToggle";
+        int visit = 0, ranked = 0;
+        Wait(() => TryReadRow(screeny, owner, out visit), "visitRowBeforeToggle", 5000);
+        SelectRangeListMode(screeny, "Time by app");
+        try
+        {
+            Wait(() => TryReadRow(screeny, owner, out ranked) && ranked == visit, "rankedRowMatchesVisit", 12000);
+        }
+        catch (Stop ex)
+        {
+            throw new Stop($"{ex.Message} visit={visit}s ranked={ranked}s");
+        }
+        SelectRangeListMode(screeny, "Individual visits");
+        Wait(() => TryReadRow(screeny, owner, out int kept) && kept == visit, "visitRowKeptAfterToggle", 5000);
+        Console.WriteLine($"PASS RangeListMode toggle visit={visit}s ranked={ranked}s");
     }
 
     private static int WaitForLiveRow(nint screeny, Process owner)
     {
+        int seconds = 0;
+        Wait(() => TryReadRow(screeny, owner, out seconds), "liveTargetRow", 5000);
+        return seconds;
+    }
+
+    private static bool TryReadRow(nint screeny, Process owner, out int seconds)
+    {
+        seconds = 0;
         var processName = owner.ProcessName;
         var productName = FileVersionInfo.GetVersionInfo(owner.MainModule!.FileName).ProductName;
-        int seconds = 0;
-        Wait(() =>
+        if (Id(screeny, "UsageListView") is not { } list) return false;
+        foreach (AutomationElement item in list.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)))
         {
-            if (Id(screeny, "UsageListView") is not { } list) return false;
-            foreach (AutomationElement item in list.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)))
-            {
-                var name = item.Current.Name;
-                if (!name.StartsWith(processName + ",", StringComparison.OrdinalIgnoreCase) &&
-                    (string.IsNullOrEmpty(productName) || !name.StartsWith(productName + ",", StringComparison.OrdinalIgnoreCase)))
-                    continue;
-                var duration = Regex.Match(name, @",\s*(?:(\d+)h )?(?:(\d+)m )?(-?\d+)s\s*$");
-                if (!duration.Success) continue;
-                int Part(int index) => int.TryParse(duration.Groups[index].Value, out int part) ? part : 0;
-                seconds = Part(1) * 3600 + Part(2) * 60 + Part(3);
-                return true;
-            }
-            return false;
-        }, "liveTargetRow", 5000);
-        return seconds;
+            var name = item.Current.Name;
+            if (!name.StartsWith(processName + ",", StringComparison.OrdinalIgnoreCase) &&
+                (string.IsNullOrEmpty(productName) || !name.StartsWith(productName + ",", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var duration = Regex.Match(name, @",\s*(?:(\d+)h )?(?:(\d+)m )?(-?\d+)s\s*$");
+            if (!duration.Success) continue;
+            int Part(int index) => int.TryParse(duration.Groups[index].Value, out int part) ? part : 0;
+            seconds = Part(1) * 3600 + Part(2) * 60 + Part(3);
+            return true;
+        }
+        return false;
     }
 
     private static void ObserveTimeZoneChange(string[] args, Process a, nint aw, Process b, nint bw,
