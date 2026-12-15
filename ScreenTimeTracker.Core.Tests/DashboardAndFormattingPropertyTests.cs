@@ -86,8 +86,8 @@ public sealed class DashboardAndFormattingPropertyTests
                 var now = testCase.RangeStart.AddDays(testCase.NowOffsetDays).AddHours(23).AddMinutes(59);
                 var records = testCase.Visits.Select(v => ToRecord(testCase.RangeStart, v)).ToList();
 
-                var report = DashboardUsage.Calculate(records, testCase.RangeStart, end, now);
-                var activeOnlyReport = DashboardUsage.Calculate(
+                var report = LegacyReport.Calculate(records, testCase.RangeStart, end, now);
+                var activeOnlyReport = LegacyReport.Calculate(
                     records.Where(r => !r.IsIdle), testCase.RangeStart, end, now);
 
                 // Away visits must never affect active Total, DailyAverage, or ActiveVisits ranking.
@@ -151,7 +151,7 @@ public sealed class DashboardAndFormattingPropertyTests
                     }
                 }
 
-                var fragmentedReport = DashboardUsage.Calculate(fragmented, testCase.RangeStart, end, now);
+                var fragmentedReport = LegacyReport.Calculate(fragmented, testCase.RangeStart, end, now);
                 Assert.AreEqual(report.Total, fragmentedReport.Total,
                     "Splitting visits into sub-5-second chunks across apps must not change Usage Time.");
                 Assert.AreEqual(report.DailyAverage, fragmentedReport.DailyAverage,
@@ -265,13 +265,13 @@ public sealed class DashboardAndFormattingPropertyTests
                     _accumulatedDuration = TimeSpan.FromHours(1)
                 });
 
-                var report = DashboardUsage.Calculate(records, today, today.AddDays(2), now);
+                var report = LegacyReport.Calculate(records, today, today.AddDays(2), now);
                 Assert.IsTrue(report.Visits.Contains(liveRecord), "Valid live visit on Today must never be dropped.");
                 Assert.AreEqual(TimeSpan.FromTicks(expectedActiveTicks), report.Total);
                 Assert.AreEqual(TimeSpan.FromTicks(expectedIdleTicks), report.IdleTotal);
                 Assert.HasCount(c.SavedCount + 1, report.Visits);
 
-                var listed = DashboardUsage.ListedApps(report.Visits).ToList();
+                var listed = LegacyReport.ListedApps(report.Visits).ToList();
                 Assert.IsTrue(listed.Any(x => x.ProcessName == liveRecord.ProcessName && x.Duration == liveDur));
             },
             trials: 250);
@@ -308,8 +308,8 @@ public sealed class DashboardAndFormattingPropertyTests
                     _accumulatedDuration = TimeSpan.FromMilliseconds(item.Ms),
                 }).ToList();
 
-                var ranked = DashboardUsage.RankApps(records).ToList();
-                var listed = DashboardUsage.ListedApps(records).ToList();
+                var ranked = LegacyReport.RankApps(records).ToList();
+                var listed = LegacyReport.ListedApps(records).ToList();
 
                 // Conservation of total duration across RankApps.
                 Assert.AreEqual(

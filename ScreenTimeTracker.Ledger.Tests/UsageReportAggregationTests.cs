@@ -99,9 +99,9 @@ public sealed class UsageReportAggregationTests : LedgerFixture
             foreach (var visits in new[] { hourly, range })
             {
                 Assert.HasCount(2, visits);
-                var report = DashboardUsage.Calculate(visits, day, day, day.AddDays(1));
+                var report = LegacyReport.Calculate(visits, day, day, day.AddDays(1));
                 Assert.AreEqual(expected, report.Total);
-                var bins = UsageIntervals.HourlyHours(report.Visits, TimeZoneInfo.Utc, day.AddDays(1));
+                var bins = LegacyReport.HourlyHours(report.Visits, TimeZoneInfo.Utc, day.AddDays(1));
                 Assert.AreEqual(expected.TotalHours, bins.Values.Sum(), 1e-12);
             }
         }
@@ -192,9 +192,9 @@ public sealed class UsageReportAggregationTests : LedgerFixture
         {
             var copy = visits.Single().CreateSnapshot();
             Assert.AreEqual((start, end), copy.CapturedInterval);
-            var report = DashboardUsage.Calculate([copy], day, day, day.AddDays(1));
+            var report = LegacyReport.Calculate([copy], day, day, day.AddDays(1));
             Assert.AreEqual(TimeSpan.FromHours(18), report.Total);
-            var bins = UsageIntervals.HourlyHours(report.Visits, eastern, day.AddDays(1));
+            var bins = LegacyReport.HourlyHours(report.Visits, eastern, day.AddDays(1));
             Assert.AreEqual(1d, bins[(1, false)]);
             Assert.AreEqual(1d, bins[(1, true)]);
             Assert.AreEqual(18d, bins.Values.Sum());
@@ -359,9 +359,9 @@ public sealed class UsageReportAggregationTests : LedgerFixture
             var snapshot = new UsageReportSnapshot(pending, live, null);
             var hourlyRecords = new List<AppUsageRecord>();
             var listRows = db.GetDetailRecordsWithLive(today, snapshot, hourlyRecords, requireHistory: true)!;
-            var dashboard = DashboardUsage.Calculate(hourlyRecords, today, today, wall.DateTime);
-            var hourlyBins = ChartHelper.CalculateHourlyHours(dashboard.ActiveVisits, zone, wall.DateTime, out _);
-            var dailyBars = ChartHelper.CalculateDailyHours(dashboard.ActiveVisits, today, 1, wall.DateTime);
+            var dashboard = LegacyReport.Calculate(hourlyRecords, today, today, wall.DateTime);
+            var hourlyBins = LegacyReport.CalculateHourlyHours(dashboard.ActiveVisits, zone, wall.DateTime, out _);
+            var dailyBars = LegacyReport.CalculateDailyHours(dashboard.ActiveVisits, today, 1, wall.DateTime);
 
             Assert.IsTrue(listRows.Any(r => r.ProcessName == "AppB"));
             Assert.IsTrue(dashboard.Visits.Any(r => r.ProcessName == "AppB"));
@@ -413,11 +413,11 @@ public sealed class UsageReportAggregationTests : LedgerFixture
             var activeSnap = new UsageReportSnapshot(writer.SnapshotPending(today, today), tracker.CaptureLiveVisit(today), null);
             var activeHourly = new List<AppUsageRecord>();
             var activeList = db.GetDetailRecordsWithLive(today, activeSnap, activeHourly, requireHistory: true)!;
-            var activeUsage = DashboardUsage.Calculate(activeHourly, today, today, wall.DateTime);
+            var activeUsage = LegacyReport.Calculate(activeHourly, today, today, wall.DateTime);
             Assert.AreEqual(15.0, activeList.Sum(r => r.Duration.TotalSeconds), 0.001);
             Assert.AreEqual(15.0, activeUsage.Total.TotalSeconds, 0.001);
-            Assert.AreEqual(15.0 / 3600.0, ChartHelper.CalculateHourlyHours(activeUsage.ActiveVisits, zone, wall.DateTime, out _).Sum(), 1e-9);
-            Assert.AreEqual(15.0 / 3600.0, ChartHelper.CalculateDailyHours(activeUsage.ActiveVisits, today, 1, wall.DateTime)[0], 1e-9);
+            Assert.AreEqual(15.0 / 3600.0, LegacyReport.CalculateHourlyHours(activeUsage.ActiveVisits, zone, wall.DateTime, out _).Sum(), 1e-9);
+            Assert.AreEqual(15.0 / 3600.0, LegacyReport.CalculateDailyHours(activeUsage.ActiveVisits, today, 1, wall.DateTime)[0], 1e-9);
 
             // Enter Idle / Away (live _idleRecord has Id == 0 and IsFocused == false) while wall clock is still stepped back.
             mono += TimeSpan.FromSeconds(305);
@@ -428,7 +428,7 @@ public sealed class UsageReportAggregationTests : LedgerFixture
             var idleSnap = new UsageReportSnapshot(writer.SnapshotPending(today, today), tracker.CaptureLiveVisit(today), null);
             var idleHourly = new List<AppUsageRecord>();
             var idleList = db.GetDetailRecordsWithLive(today, idleSnap, idleHourly, requireHistory: true)!;
-            var idleUsage = DashboardUsage.Calculate(idleHourly, today, today, wall.DateTime);
+            var idleUsage = LegacyReport.Calculate(idleHourly, today, today, wall.DateTime);
             Assert.IsTrue(idleList.Any(r => r.IsIdle && r.Duration >= TimeSpan.FromSeconds(300)));
             Assert.AreEqual(idleList.Where(r => r.IsIdle).Sum(r => r.Duration.TotalSeconds), idleUsage.IdleTotal.TotalSeconds, 0.001);
             Assert.AreEqual(15.0, idleUsage.Total.TotalSeconds, 0.001);
@@ -461,7 +461,7 @@ public sealed class UsageReportAggregationTests : LedgerFixture
                     _accumulatedDuration = TimeSpan.FromHours(1)
                 }
             };
-            var rejected = DashboardUsage.Calculate(invalid, today, today.AddDays(2), wall.DateTime);
+            var rejected = LegacyReport.Calculate(invalid, today, today.AddDays(2), wall.DateTime);
             Assert.AreEqual(TimeSpan.Zero, rejected.Total);
             Assert.IsEmpty(rejected.Visits);
         }

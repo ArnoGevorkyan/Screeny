@@ -87,7 +87,7 @@ public sealed class UsageLedgerTests : LedgerFixture
         Assert.HasCount(2, visits);
         Assert.IsTrue(visits.All(visit => visit.Date == Start.Date));
 
-        var report = DashboardUsage.Calculate(visits, Start.Date, Start.Date, Start.AddDays(2));
+        var report = LegacyReport.Calculate(visits, Start.Date, Start.Date, Start.AddDays(2));
         Assert.AreEqual(TimeSpan.FromSeconds(11), report.Total);
         CollectionAssert.AreEqual(
             new[] { TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(7) },

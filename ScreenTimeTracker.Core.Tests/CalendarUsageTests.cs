@@ -36,7 +36,7 @@ public sealed class CalendarUsageTests : LedgerFixture
         void AssertReport(DateTime start, DateTime end, DateTime[] expectedDays, int totalMinutes, int averageMinutes)
         {
             var records = db.GetRawRecordsForDateRange(start, end);
-            var report = DashboardUsage.Calculate(records, start, end, today.AddHours(23));
+            var report = LegacyReport.Calculate(records, start, end, today.AddHours(23));
             CollectionAssert.AreEqual(expectedDays, records.Select(record => record.Date).ToArray());
             Assert.AreEqual(TimeSpan.FromMinutes(totalMinutes), report.Total);
             Assert.AreEqual(TimeSpan.FromMinutes(averageMinutes), report.DailyAverage);
@@ -86,7 +86,7 @@ public sealed class CalendarUsageTests : LedgerFixture
             Assert.AreEqual((midnight, midnight, now, TimeSpan.FromSeconds(19)),
                 (after.Date, after.StartTime, after.EndTime!.Value, after.Duration));
 
-            var report = DashboardUsage.Calculate([before, after], previousDay, midnight, now);
+            var report = LegacyReport.Calculate([before, after], previousDay, midnight, now);
             Assert.AreEqual(TimeSpan.FromSeconds(30), report.Total);
             Assert.AreEqual(TimeSpan.FromSeconds(15), report.DailyAverage);
         }

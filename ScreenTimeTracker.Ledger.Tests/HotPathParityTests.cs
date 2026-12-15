@@ -113,7 +113,7 @@ public sealed class HotPathParityTests : LedgerFixture
         var rows = db.GetRawRecordsForDateRange(Start.Date, Start.Date);
         // '+' (0x2B) < '-' (0x2D) < 'Z' (0x5A) for identical wall time 09:00:00.0000000, then 09:00:00.500
         CollectionAssert.AreEqual(new[] { "p-plus", "p-minus", "p-z", "p-short" }, rows.Select(r => r.ProcessName).ToArray());
-        Assert.IsTrue(rows.All(r => r.CapturedInterval.HasValue && r.LastUpdated.HasValue));
+        Assert.IsTrue(rows.All(r => r.CapturedInterval.HasValue));
         Assert.AreEqual(TimeSpan.FromMinutes(330), rows[0].CapturedInterval!.Value.Start.Offset);
         Assert.AreEqual(TimeSpan.FromHours(-5), rows[1].CapturedInterval!.Value.Start.Offset);
         Assert.AreEqual(TimeSpan.Zero, rows[2].CapturedInterval!.Value.Start.Offset);
