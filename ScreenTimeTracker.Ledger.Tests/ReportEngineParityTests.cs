@@ -79,10 +79,10 @@ public sealed class ReportEngineParityTests : LedgerFixture
         // Compare Range: Legacy vs Cold vs Warm (with evidence observation).
         var evLegacy = new UsageReportEvidence([d4Saved.StorageKey], [d4Saved.StorageKey, d4PendingNew.StorageKey]);
         var legacyRows = db.GetDashboardRecordsWithLive(day1, day4, MakeSnap(evLegacy))!;
-        var legacyUsage = DashboardUsage.Calculate(legacyRows, day1, day4, now);
-        var legacyListed = DashboardUsage.ListedApps(legacyUsage.Visits).ToArray();
-        var legacyMost = DashboardUsage.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
-        var legacyDaily = ChartHelper.CalculateDailyHours(legacyUsage.ActiveVisits, day1, 4, now);
+        var legacyUsage = LegacyReport.Calculate(legacyRows, day1, day4, now);
+        var legacyListed = LegacyReport.ListedApps(legacyUsage.Visits).ToArray();
+        var legacyMost = LegacyReport.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
+        var legacyDaily = LegacyReport.CalculateDailyHours(legacyUsage.ActiveVisits, day1, 4, now);
 
         for (int pass = 0; pass < 2; pass++)
         {
@@ -101,10 +101,10 @@ public sealed class ReportEngineParityTests : LedgerFixture
             var legacyHourly = new List<AppUsageRecord>();
             var evLegD = new UsageReportEvidence([d4Saved.StorageKey]);
             var legDetail = db.GetDetailRecordsWithLive(targetDay, MakeSnap(evLegD), legacyHourly, requireHistory: true)!;
-            var legUsageD = DashboardUsage.Calculate(legacyHourly, targetDay, targetDay, now);
-            var legListedD = DashboardUsage.ListedApps(legUsageD.Visits).ToArray();
-            var legMostD = DashboardUsage.RankApps(legUsageD.ActiveVisits).FirstOrDefault();
-            var legHoursD = ChartHelper.CalculateHourlyHours(legUsageD.ActiveVisits, Eastern, now, out var legHasD);
+            var legUsageD = LegacyReport.Calculate(legacyHourly, targetDay, targetDay, now);
+            var legListedD = LegacyReport.ListedApps(legUsageD.Visits).ToArray();
+            var legMostD = LegacyReport.RankApps(legUsageD.ActiveVisits).FirstOrDefault();
+            var legHoursD = LegacyReport.CalculateHourlyHours(legUsageD.ActiveVisits, Eastern, now, out var legHasD);
 
             for (int pass = 0; pass < 2; pass++)
             {
@@ -268,7 +268,7 @@ public sealed class ReportEngineParityTests : LedgerFixture
         foreach (var zone in new[] { Eastern, TimeZoneInfo.Utc, Tokyo, Eastern })
         {
             var raw = db.GetRawRecordsForDateRange(day, day);
-            var expectedHours = ChartHelper.CalculateHourlyHours(raw, zone, now, out var expectedHas);
+            var expectedHours = LegacyReport.CalculateHourlyHours(raw, zone, now, out var expectedHas);
             var rep = db.GetDailyReportWithLive(day, snap, now, zone, requireHistory: true)!;
             AssertHourlyParity(expectedHours, expectedHas, rep.HourlyHours!, rep.HasHourlySlot!);
         }
@@ -276,7 +276,7 @@ public sealed class ReportEngineParityTests : LedgerFixture
         // Clearing TimeZoneInfo cache replaces TimeZoneInfo.Local instance and must cleanly invalidate.
         TimeZoneInfo.ClearCachedData();
         var afterClear = db.GetDailyReportWithLive(day, snap, now, TimeZoneInfo.Local, requireHistory: true)!;
-        var expectedLocal = ChartHelper.CalculateHourlyHours(db.GetRawRecordsForDateRange(day, day), TimeZoneInfo.Local, now, out var expectedLocalHas);
+        var expectedLocal = LegacyReport.CalculateHourlyHours(db.GetRawRecordsForDateRange(day, day), TimeZoneInfo.Local, now, out var expectedLocalHas);
         AssertHourlyParity(expectedLocal, expectedLocalHas, afterClear.HourlyHours!, afterClear.HasHourlySlot!);
     }
 
@@ -324,10 +324,10 @@ public sealed class ReportEngineParityTests : LedgerFixture
         // Verify range parity Cold & Warm across spring -> fall
         var emptySnap = new UsageReportSnapshot([], null, null);
         var legRows = db.GetDashboardRecordsWithLive(springDay, fallDay, emptySnap)!;
-        var legUsage = DashboardUsage.Calculate(legRows, springDay, fallDay, now);
-        var legListed = DashboardUsage.ListedApps(legUsage.Visits).ToArray();
-        var legMost = DashboardUsage.RankApps(legUsage.ActiveVisits).FirstOrDefault();
-        var legDaily = ChartHelper.CalculateDailyHours(legUsage.ActiveVisits, springDay, (fallDay - springDay).Days + 1, now);
+        var legUsage = LegacyReport.Calculate(legRows, springDay, fallDay, now);
+        var legListed = LegacyReport.ListedApps(legUsage.Visits).ToArray();
+        var legMost = LegacyReport.RankApps(legUsage.ActiveVisits).FirstOrDefault();
+        var legDaily = LegacyReport.CalculateDailyHours(legUsage.ActiveVisits, springDay, (fallDay - springDay).Days + 1, now);
 
         for (int pass = 0; pass < 2; pass++)
         {
@@ -338,8 +338,8 @@ public sealed class ReportEngineParityTests : LedgerFixture
         // Verify fall-back day hourly parity in Eastern (repeated 1 AM hour!) Cold & Warm
         var legFallHourly = new List<AppUsageRecord>();
         var legFallDetail = db.GetDetailRecordsWithLive(fallDay, emptySnap, legFallHourly, requireHistory: true)!;
-        var legFallUsage = DashboardUsage.Calculate(legFallHourly, fallDay, fallDay, now);
-        var legFallHours = ChartHelper.CalculateHourlyHours(legFallUsage.ActiveVisits, Eastern, now, out var legFallHas);
+        var legFallUsage = LegacyReport.Calculate(legFallHourly, fallDay, fallDay, now);
+        var legFallHours = LegacyReport.CalculateHourlyHours(legFallUsage.ActiveVisits, Eastern, now, out var legFallHas);
         Assert.IsTrue(legFallHas[(1 << 1) | 1], "Expected repeated 1 AM slot on fall-back day.");
 
         for (int pass = 0; pass < 2; pass++)
@@ -347,8 +347,8 @@ public sealed class ReportEngineParityTests : LedgerFixture
             var rep = db.GetDailyReportWithLive(fallDay, emptySnap, now, Eastern, requireHistory: true)!;
             AssertDailyParity(
                 legFallUsage,
-                DashboardUsage.ListedApps(legFallUsage.Visits).ToArray(),
-                DashboardUsage.RankApps(legFallUsage.ActiveVisits).FirstOrDefault(),
+                LegacyReport.ListedApps(legFallUsage.Visits).ToArray(),
+                LegacyReport.RankApps(legFallUsage.ActiveVisits).FirstOrDefault(),
                 legFallHours, legFallHas, legFallDetail, rep);
         }
 
@@ -389,13 +389,13 @@ public sealed class ReportEngineParityTests : LedgerFixture
             null);
 
         var legSkewRows = db.GetDashboardRecordsWithLive(fallDay, fallDay, skewedSnap)!;
-        var legSkewUsage = DashboardUsage.Calculate(legSkewRows, fallDay, fallDay, skewedNow);
-        var legSkewDaily = ChartHelper.CalculateDailyHours(legSkewUsage.ActiveVisits, fallDay, 1, skewedNow);
+        var legSkewUsage = LegacyReport.Calculate(legSkewRows, fallDay, fallDay, skewedNow);
+        var legSkewDaily = LegacyReport.CalculateDailyHours(legSkewUsage.ActiveVisits, fallDay, 1, skewedNow);
         var repSkewRange = db.GetRangeReportWithLive(fallDay, fallDay, skewedSnap, skewedNow)!;
         AssertRangeParity(
             legSkewUsage,
-            DashboardUsage.ListedApps(legSkewUsage.Visits).ToArray(),
-            DashboardUsage.RankApps(legSkewUsage.ActiveVisits).FirstOrDefault(),
+            LegacyReport.ListedApps(legSkewUsage.Visits).ToArray(),
+            LegacyReport.RankApps(legSkewUsage.ActiveVisits).FirstOrDefault(),
             legSkewDaily,
             repSkewRange);
         Assert.IsTrue(repSkewRange.ListedApps.Any(a => a.ProcessName == "skewed-app"));
@@ -483,10 +483,10 @@ public sealed class ReportEngineParityTests : LedgerFixture
                         null);
 
                     var legRows = db.GetDashboardRecordsWithLive(startDay, endDay, CloneSnap())!;
-                    var legUsage = DashboardUsage.Calculate(legRows, startDay, endDay, now);
-                    var legListed = DashboardUsage.ListedApps(legUsage.Visits).ToArray();
-                    var legMost = DashboardUsage.RankApps(legUsage.ActiveVisits).FirstOrDefault();
-                    var legDaily = ChartHelper.CalculateDailyHours(legUsage.ActiveVisits, startDay, spec.days, now);
+                    var legUsage = LegacyReport.Calculate(legRows, startDay, endDay, now);
+                    var legListed = LegacyReport.ListedApps(legUsage.Visits).ToArray();
+                    var legMost = LegacyReport.RankApps(legUsage.ActiveVisits).FirstOrDefault();
+                    var legDaily = LegacyReport.CalculateDailyHours(legUsage.ActiveVisits, startDay, spec.days, now);
 
                     // Cold then Warm
                     for (int pass = 0; pass < 2; pass++)
@@ -615,10 +615,10 @@ public sealed class ReportEngineParityTests : LedgerFixture
             db.SaveSliceWithResult(MakeSlice("code", "VS Code", new DateTime(2025, 1, 10, 10, 0, 0), 7200, TimeSpan.Zero)));
 
         var legacyRows = db.GetDashboardRecordsWithLive(start2025, end2025, emptySnap)!;
-        var legacyUsage = DashboardUsage.Calculate(legacyRows, start2025, end2025, today);
-        var legacyListed = DashboardUsage.ListedApps(legacyUsage.Visits).ToArray();
-        var legacyMost = DashboardUsage.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
-        var legacyDaily = ChartHelper.CalculateDailyHours(legacyUsage.ActiveVisits, start2025, 365, today);
+        var legacyUsage = LegacyReport.Calculate(legacyRows, start2025, end2025, today);
+        var legacyListed = LegacyReport.ListedApps(legacyUsage.Visits).ToArray();
+        var legacyMost = LegacyReport.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
+        var legacyDaily = LegacyReport.CalculateDailyHours(legacyUsage.ActiveVisits, start2025, 365, today);
 
         // Warm 800 days so a subsequent 365-day query crosses the 1,096-day cache cap mid-stream.
         _ = db.GetRangeReportWithLive(new DateTime(2020, 1, 1), new DateTime(2022, 3, 10), emptySnap, today);
@@ -666,10 +666,10 @@ public sealed class ReportEngineParityTests : LedgerFixture
         var report = freshDb.GetRangeReportWithLive(rangeStart, rangeEnd, emptySnap, today)!;
 
         var legacyRows = freshDb.GetDashboardRecordsWithLive(rangeStart, rangeEnd, emptySnap)!;
-        var legacyUsage = DashboardUsage.Calculate(legacyRows, rangeStart, rangeEnd, today);
-        var legacyListed = DashboardUsage.ListedApps(legacyUsage.Visits).ToArray();
-        var legacyMost = DashboardUsage.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
-        var legacyDaily = ChartHelper.CalculateDailyHours(legacyUsage.ActiveVisits, rangeStart, 1100, today);
+        var legacyUsage = LegacyReport.Calculate(legacyRows, rangeStart, rangeEnd, today);
+        var legacyListed = LegacyReport.ListedApps(legacyUsage.Visits).ToArray();
+        var legacyMost = LegacyReport.RankApps(legacyUsage.ActiveVisits).FirstOrDefault();
+        var legacyDaily = LegacyReport.CalculateDailyHours(legacyUsage.ActiveVisits, rangeStart, 1100, today);
 
         AssertRangeParity(legacyUsage, legacyListed, legacyMost, legacyDaily, report);
         Assert.AreEqual(TimeSpan.FromHours(5), report.Summary.Total);
@@ -869,7 +869,7 @@ public sealed class ReportEngineParityTests : LedgerFixture
     }
 
     private static void AssertRangeParity(
-        DashboardUsage legUsage,
+        LegacyUsage legUsage,
         (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] legListed,
         (string ProcessName, AppUsageRecord Record, TimeSpan Duration) legMost,
         double[] legDaily,
@@ -895,7 +895,7 @@ public sealed class ReportEngineParityTests : LedgerFixture
     }
 
     private static void AssertDailyParity(
-        DashboardUsage legUsage,
+        LegacyUsage legUsage,
         (string ProcessName, AppUsageRecord Record, TimeSpan Duration)[] legListed,
         (string ProcessName, AppUsageRecord Record, TimeSpan Duration) legMost,
         double[] legHours,

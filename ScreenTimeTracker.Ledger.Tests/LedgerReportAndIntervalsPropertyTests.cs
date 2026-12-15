@@ -256,7 +256,7 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                     using var db = OpenDatabaseAt(dbPath);
                     var raw = db.GetRawRecordsForDateRange(day, day);
                     var detail = db.GetDetailRecordsWithLive(day, new([], null, null), requireHistory: true)!;
-                    var calc = DashboardUsage.Calculate(raw, day, day, day.AddDays(1));
+                    var calc = LegacyReport.Calculate(raw, day, day, day.AddDays(1));
 
                     for (int i = 0; i < rows.Length; i++)
                     {
@@ -438,7 +438,7 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
             property: testCase =>
             {
                 var input = testCase.Intervals.Select(x => (day.AddSeconds(x.StartSec), day.AddSeconds(x.EndSec))).ToList();
-                var merged = UsageIntervals.Merge(input);
+                var merged = LegacyReport.Merge(input);
 
                 // Sorted, strictly disjoint, non-adjacent.
                 for (int i = 0; i < merged.Count; i++)
@@ -449,12 +449,12 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                 }
 
                 // Idempotence.
-                CollectionAssert.AreEqual(merged, UsageIntervals.Merge(merged));
+                CollectionAssert.AreEqual(merged, LegacyReport.Merge(merged));
 
                 // Permutation invariance under a deterministic random shuffle.
                 var shuffled = input.ToList();
                 new PropertyRandom(testCase.ShuffleSeed).Shuffle(shuffled);
-                CollectionAssert.AreEqual(merged, UsageIntervals.Merge(shuffled));
+                CollectionAssert.AreEqual(merged, LegacyReport.Merge(shuffled));
 
                 // Exact point coverage at every boundary and midpoint.
                 var probes = new HashSet<DateTime>();
@@ -547,7 +547,7 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                     });
                 }
 
-                var bins = UsageIntervals.HourlyHours(records, scenario.Zone, scenario.LocalDay.AddDays(1));
+                var bins = LegacyReport.HourlyHours(records, scenario.Zone, scenario.LocalDay.AddDays(1));
 
                 foreach (var (key, value) in bins)
                 {
@@ -639,7 +639,7 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                     });
                 }
 
-                var bins = UsageIntervals.HourlyHours(records, scenario.ViewZone, scenario.LocalDay.AddDays(2));
+                var bins = LegacyReport.HourlyHours(records, scenario.ViewZone, scenario.LocalDay.AddDays(2));
                 foreach (var (key, value) in bins)
                 {
                     Assert.IsGreaterThan(0.0, value, $"Bin {key} must be strictly positive.");
@@ -649,7 +649,7 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                 Assert.AreEqual(expectedTotalHours, bins.Values.Sum(), 1e-9,
                     "Hourly chart bins must conserve elapsed hours across midnight-DST boundaries and cross-timezone views.");
 
-                var chartHours = ChartHelper.CalculateHourlyHours(records, scenario.ViewZone, scenario.LocalDay.AddDays(2), out var hasSlot);
+                var chartHours = LegacyReport.CalculateHourlyHours(records, scenario.ViewZone, scenario.LocalDay.AddDays(2), out var hasSlot);
                 for (int idx = 0; idx < 48; idx++)
                 {
                     var key = (idx >> 1, (idx & 1) == 1);
@@ -785,13 +785,13 @@ public sealed class LedgerReportAndIntervalsPropertyTests : LedgerFixture
                 }
 
                 var now = scenario.RangeStart.AddDays(scenario.Days + 1);
-                var fromList = ChartHelper.CalculateDailyHours(records, scenario.RangeStart, scenario.Days, now);
-                var fromArray = ChartHelper.CalculateDailyHours(records.ToArray(), scenario.RangeStart, scenario.Days, now);
-                var fromEnumerable = ChartHelper.CalculateDailyHours(records.Select(r => r), scenario.RangeStart, scenario.Days, now);
+                var fromList = LegacyReport.CalculateDailyHours(records, scenario.RangeStart, scenario.Days, now);
+                var fromArray = LegacyReport.CalculateDailyHours(records.ToArray(), scenario.RangeStart, scenario.Days, now);
+                var fromEnumerable = LegacyReport.CalculateDailyHours(records.Select(r => r), scenario.RangeStart, scenario.Days, now);
 
                 var shuffled = records.ToList();
                 new PropertyRandom(scenario.ShuffleSeed).Shuffle(shuffled);
-                var fromShuffled = ChartHelper.CalculateDailyHours(shuffled, scenario.RangeStart, scenario.Days, now);
+                var fromShuffled = LegacyReport.CalculateDailyHours(shuffled, scenario.RangeStart, scenario.Days, now);
 
                 for (int d = 0; d < scenario.Days; d++)
                 {

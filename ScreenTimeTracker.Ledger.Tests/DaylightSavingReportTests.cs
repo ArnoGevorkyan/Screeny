@@ -32,10 +32,10 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         var refresh = db.GetDashboardRecordsWithLive(day, day, SnapshotWithCopies());
         foreach (var input in new[] { hourly, refresh! })
         {
-            var report = DashboardUsage.Calculate(input, day, day, day.AddDays(1));
+            var report = LegacyReport.Calculate(input, day, day, day.AddDays(1));
             Assert.HasCount(1, report.Visits);
             Assert.AreEqual(TimeSpan.FromMinutes(20), report.Total);
-            var plotted = UsageIntervals.HourlyHours(report.Visits, Eastern, day.AddDays(1));
+            var plotted = LegacyReport.HourlyHours(report.Visits, Eastern, day.AddDays(1));
             Assert.HasCount(2, plotted);
             Assert.AreEqual(10, plotted[(1, false)] * 60, 0.0001);
             Assert.AreEqual(10, plotted[(secondHour, repeated)] * 60, 0.0001);
@@ -62,7 +62,7 @@ public sealed class DaylightSavingReportTests : LedgerFixture
 
         var hourly = new List<AppUsageRecord>();
         db.GetDetailRecordsWithLive(first.Date, new([], null, null), hourly, requireHistory: true);
-        var plotted = UsageIntervals.HourlyHours(hourly, Eastern, first.Date.AddDays(1));
+        var plotted = LegacyReport.HourlyHours(hourly, Eastern, first.Date.AddDays(1));
         Assert.HasCount(2, plotted);
         Assert.AreEqual(25, plotted[(1, false)] * 60, 0.0001);
         Assert.AreEqual(20, plotted[(1, true)] * 60, 0.0001);
@@ -84,14 +84,14 @@ public sealed class DaylightSavingReportTests : LedgerFixture
 
         var hourly = new List<AppUsageRecord>();
         db.GetDetailRecordsWithLive(day, new([], null, null), hourly, requireHistory: true);
-        var report = DashboardUsage.Calculate(hourly, day, day, day.AddDays(1));
+        var report = LegacyReport.Calculate(hourly, day, day, day.AddDays(1));
         Assert.AreEqual(TimeSpan.FromMinutes(20), report.Total);
-        var plotted = UsageIntervals.HourlyHours(report.Visits, Eastern, day.AddDays(1));
+        var plotted = LegacyReport.HourlyHours(report.Visits, Eastern, day.AddDays(1));
         Assert.HasCount(3, plotted);
         Assert.AreEqual(10, plotted[(1, false)] * 60, 0.0001);
         Assert.AreEqual(60, plotted[(2, false)] * 60, 0.0001);
         Assert.AreEqual(10, plotted[(3, false)] * 60, 0.0001);
-        var daily = ChartHelper.CalculateDailyHours(report.Visits, day, 1, day.AddDays(1));
+        var daily = LegacyReport.CalculateDailyHours(report.Visits, day, 1, day.AddDays(1));
         Assert.AreEqual(20.0 / 60.0, daily[0], 1e-9);
     }
 
@@ -112,8 +112,8 @@ public sealed class DaylightSavingReportTests : LedgerFixture
             rows[0].StartTime = fallShortStart.DateTime;
             rows[0].EndTime = fallShortEnd.DateTime;
 
-            var usage = DashboardUsage.Calculate(rows, fallBackDay, fallBackDay, fallBackDay.AddDays(1));
-            var daily = ChartHelper.CalculateDailyHours(usage.ActiveVisits, fallBackDay, 1, fallBackDay.AddDays(1));
+            var usage = LegacyReport.Calculate(rows, fallBackDay, fallBackDay, fallBackDay.AddDays(1));
+            var daily = LegacyReport.CalculateDailyHours(usage.ActiveVisits, fallBackDay, 1, fallBackDay.AddDays(1));
             Assert.AreEqual(20.0 / 60.0, daily[0], 1e-9);
         }
 
@@ -139,8 +139,8 @@ public sealed class DaylightSavingReportTests : LedgerFixture
                 new DateTimeOffset(2026, 3, 8, 3, 30, 0, TimeSpan.FromHours(-4))),
             _accumulatedDuration = TimeSpan.FromHours(1)
         };
-        Assert.AreEqual(2.0, ChartHelper.CalculateDailyHours([fallSpan], fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
-        Assert.AreEqual(1.0, ChartHelper.CalculateDailyHours([springSpan], springDay, 1, springDay.AddDays(1))[0], 1e-9);
+        Assert.AreEqual(2.0, LegacyReport.CalculateDailyHours([fallSpan], fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
+        Assert.AreEqual(1.0, LegacyReport.CalculateDailyHours([springSpan], springDay, 1, springDay.AddDays(1))[0], 1e-9);
 
         // Two disjoint 20m visits at the same wall clock (01:10..01:30) in 1st and 2nd occurrence of 1 AM,
         // plus one real 15m overlap in the 1st occurrence (01:15..01:35 -> 25m merged + 20m disjoint = 45m).
@@ -171,7 +171,7 @@ public sealed class DaylightSavingReportTests : LedgerFixture
                 _accumulatedDuration = TimeSpan.FromMinutes(20)
             }
         };
-        Assert.AreEqual(45.0 / 60.0, ChartHelper.CalculateDailyHours(repeatedRows, fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
+        Assert.AreEqual(45.0 / 60.0, LegacyReport.CalculateDailyHours(repeatedRows, fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
 
         // Offset-less legacy fall-back rows (no CapturedInterval) must still use stored Duration.
         var legacyFallShort = new AppUsageRecord
@@ -188,8 +188,8 @@ public sealed class DaylightSavingReportTests : LedgerFixture
             EndTime = new DateTime(2026, 11, 1, 2, 0, 0),
             _accumulatedDuration = TimeSpan.FromHours(2)
         };
-        Assert.AreEqual(20.0 / 60.0, ChartHelper.CalculateDailyHours([legacyFallShort], fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
-        Assert.AreEqual(2.0, ChartHelper.CalculateDailyHours([legacyFallSpan], fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
+        Assert.AreEqual(20.0 / 60.0, LegacyReport.CalculateDailyHours([legacyFallShort], fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
+        Assert.AreEqual(2.0, LegacyReport.CalculateDailyHours([legacyFallSpan], fallBackDay, 1, fallBackDay.AddDays(1))[0], 1e-9);
     }
 
     [TestMethod]
@@ -206,7 +206,7 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         rows[0].StartTime = start.UtcDateTime;
         rows[0].EndTime = end.UtcDateTime;
 
-        var bars = ChartHelper.CalculateDailyHours(rows, recordedDay, 2, recordedDay.AddDays(2));
+        var bars = LegacyReport.CalculateDailyHours(rows, recordedDay, 2, recordedDay.AddDays(2));
         Assert.AreEqual(2.0, bars[0], 1e-9);
         Assert.AreEqual(0.0, bars[1], 1e-9);
     }
@@ -230,20 +230,20 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         using var db = OpenDatabase();
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(slice));
         var rows = db.GetRawRecordsForDateRange(day, day);
-        var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
+        var report = LegacyReport.Calculate(rows, day, day, day.AddDays(1));
         Assert.AreEqual(TimeSpan.FromMinutes(10), report.Total);
 
-        var inZone = UsageIntervals.HourlyHours(report.ActiveVisits, zone, day.AddDays(1));
+        var inZone = LegacyReport.HourlyHours(report.ActiveVisits, zone, day.AddDays(1));
         Assert.HasCount(1, inZone);
         Assert.AreEqual(10, inZone[(23, false)] * 60, 0.0001);
-        var chartInZone = ChartHelper.CalculateHourlyHours(report.ActiveVisits, zone, day.AddDays(1), out var chartHasZone);
+        var chartInZone = LegacyReport.CalculateHourlyHours(report.ActiveVisits, zone, day.AddDays(1), out var chartHasZone);
         Assert.IsTrue(chartHasZone[23 << 1]);
         Assert.AreEqual(10, chartInZone[23 << 1] * 60, 0.0001);
         Assert.AreEqual(10, chartInZone.Sum() * 60, 0.0001);
 
-        var inUtc = UsageIntervals.HourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
+        var inUtc = LegacyReport.HourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
         Assert.AreEqual(10, inUtc.Values.Sum() * 60, 0.0001);
-        var chartInUtc = ChartHelper.CalculateHourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1), out _);
+        var chartInUtc = LegacyReport.CalculateHourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1), out _);
         Assert.AreEqual(10, chartInUtc.Sum() * 60, 0.0001);
     }
 
@@ -271,13 +271,13 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         using var db = OpenDatabase();
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(start, end)));
         var rows = db.GetRawRecordsForDateRange(day, day);
-        var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
-        var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, midnightDst, day.AddDays(1));
+        var report = LegacyReport.Calculate(rows, day, day, day.AddDays(1));
+        var plotted = LegacyReport.HourlyHours(report.ActiveVisits, midnightDst, day.AddDays(1));
 
         Assert.HasCount(2, plotted);
         Assert.AreEqual(10, plotted[(0, false)] * 60, 0.0001);
         Assert.AreEqual(10, plotted[(0, true)] * 60, 0.0001);
-        var chartPlotted = ChartHelper.CalculateHourlyHours(report.ActiveVisits, midnightDst, day.AddDays(1), out var chartHasSlot);
+        var chartPlotted = LegacyReport.CalculateHourlyHours(report.ActiveVisits, midnightDst, day.AddDays(1), out var chartHasSlot);
         Assert.IsTrue(chartHasSlot[0]);
         Assert.IsTrue(chartHasSlot[1]);
         Assert.AreEqual(10, chartPlotted[0] * 60, 0.0001);
@@ -296,26 +296,26 @@ public sealed class DaylightSavingReportTests : LedgerFixture
         using var db = OpenDatabase();
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(start, end)));
         var rows = db.GetRawRecordsForDateRange(day, day);
-        var report = DashboardUsage.Calculate(rows, day, day, day.AddDays(1));
+        var report = LegacyReport.Calculate(rows, day, day, day.AddDays(1));
         Assert.AreEqual(TimeSpan.FromHours(2), report.Total);
 
-        var plotted = UsageIntervals.HourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
+        var plotted = LegacyReport.HourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
         Assert.HasCount(2, plotted);
         Assert.AreEqual(1.0, plotted[(23, false)], 0.0001);
         Assert.AreEqual(1.0, plotted[(0, false)], 0.0001);
-        var chartPlotted = ChartHelper.CalculateHourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1), out var chartHasSlot);
+        var chartPlotted = LegacyReport.CalculateHourlyHours(report.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1), out var chartHasSlot);
         Assert.IsTrue(chartHasSlot[23 << 1] && chartHasSlot[0]);
         Assert.AreEqual(1.0, chartPlotted[23 << 1], 0.0001);
         Assert.AreEqual(1.0, chartPlotted[0], 0.0001);
 
         Assert.AreEqual(PersistenceResult.Saved, db.SaveSliceWithResult(MakeSlice(overlapStart, overlapEnd)));
-        var mergedReport = DashboardUsage.Calculate(db.GetRawRecordsForDateRange(day, day), day, day, day.AddDays(1));
-        var merged = UsageIntervals.HourlyHours(mergedReport.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
+        var mergedReport = LegacyReport.Calculate(db.GetRawRecordsForDateRange(day, day), day, day, day.AddDays(1));
+        var merged = LegacyReport.HourlyHours(mergedReport.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1));
         Assert.HasCount(3, merged);
         Assert.AreEqual(1.0, merged[(23, false)], 0.0001);
         Assert.AreEqual(1.0, merged[(0, false)], 0.0001);
         Assert.AreEqual(0.5, merged[(1, false)], 0.0001);
-        var chartMerged = ChartHelper.CalculateHourlyHours(mergedReport.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1), out _);
+        var chartMerged = LegacyReport.CalculateHourlyHours(mergedReport.ActiveVisits, TimeZoneInfo.Utc, day.AddDays(1), out _);
         Assert.AreEqual(1.0, chartMerged[23 << 1], 0.0001);
         Assert.AreEqual(1.0, chartMerged[0], 0.0001);
         Assert.AreEqual(0.5, chartMerged[1 << 1], 0.0001);
@@ -344,9 +344,9 @@ public sealed class DaylightSavingReportTests : LedgerFixture
             _accumulatedDuration = end > start ? end - start : TimeSpan.Zero
         };
 
-        var plotted = UsageIntervals.HourlyHours([record], zone, start.Date.AddDays(2));
+        var plotted = LegacyReport.HourlyHours([record], zone, start.Date.AddDays(2));
         Assert.IsEmpty(plotted);
-        var chartPlotted = ChartHelper.CalculateHourlyHours([record], zone, start.Date.AddDays(2), out var chartHasSlot);
+        var chartPlotted = LegacyReport.CalculateHourlyHours([record], zone, start.Date.AddDays(2), out var chartHasSlot);
         Assert.IsTrue(chartHasSlot.All(s => !s));
         Assert.AreEqual(0.0, chartPlotted.Sum(), 0.0);
     }

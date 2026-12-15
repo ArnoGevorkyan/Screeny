@@ -1,4 +1,5 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using ScreenTimeTracker.Tests;
 using ScreenTimeTracker.Helpers;
 using ScreenTimeTracker.Models;
 using ScreenTimeTracker.Services;
@@ -52,17 +53,17 @@ public sealed class HotPathParityTests
         };
 
         // Pass as non-List IEnumerable to exercise fallback enumerable path too
-        var report = DashboardUsage.Calculate(records.Select(r => r), start, end, now);
+        var report = LegacyReport.Calculate(records.Select(r => r), start, end, now);
         Assert.AreEqual(TimeSpan.FromSeconds(50), report.Total);
         Assert.AreEqual(TimeSpan.FromSeconds(25), report.DailyAverage);
         Assert.AreEqual(TimeSpan.FromSeconds(60), report.IdleTotal);
         Assert.HasCount(3, report.Visits);
 
-        var listed = DashboardUsage.ListedApps(report.Visits).ToList();
+        var listed = LegacyReport.ListedApps(report.Visits).ToList();
         CollectionAssert.AreEqual(new[] { "Idle / Away", "Code" }, listed.Select(x => x.ProcessName).ToArray());
         Assert.AreSame(preferred, listed[1].Record);
 
-        var mostUsed = DashboardUsage.RankApps(report.ActiveVisits).First();
+        var mostUsed = LegacyReport.RankApps(report.ActiveVisits).First();
         Assert.AreEqual("Code", mostUsed.ProcessName);
         Assert.AreEqual(TimeSpan.FromSeconds(50), mostUsed.Duration);
         Assert.AreSame(preferred, mostUsed.Record);
